@@ -6,9 +6,11 @@ New configs open in the `varin.bot` shell ("Varin") and auto-create a default ge
 
 ## Group chats
 
+When a user message has one recipient, the composer can override that Bot’s thinking level for this message. The Host checks the choice against the recipient and model and retains it through queued delivery and retries. With multiple recipients, each Bot uses its own conversation or profile setting.
+
 The Bot sidebar can open a shared timeline with several Bots. Explicit mentions and replies address the selected members. An ordinary user post reaches the members who have enabled listening in that group. Bots can read published posts and shared files on demand, change their own listening setting, and address another member through native collaboration. Group schedules run in the owning member's room conversation, under that member's existing Calendar scope.
 
-The Host coordinates room membership and publication through a revisioned kernel storage record. Each participant has a private native Thread for group execution. File bytes use the existing blob and attachment owners. The group timeline publishes assistant replies and explicitly shared tasks, while approvals and questions refer to the original operation. [Group chat design](design/bot-group-chat.md) · [Host service](../packages/web/application-host/lib/bots/bot-group-chat.ts)
+The Host coordinates room membership and publication through a revisioned kernel storage record. Each participant has a private native Thread for group execution. File bytes use the existing blob and attachment owners. The group timeline publishes assistant replies and explicitly shared tasks, while approvals and questions refer to the original operation. [Host service](../packages/web/application-host/lib/bots/bot-group-chat.ts)
 
 ## Profile, Model Resolution & Sessions
 
@@ -16,7 +18,7 @@ The Host coordinates room membership and publication through a revisioned kernel
 - **Model and thinking.** Choosing either in a Bot conversation saves the pair to that Thread immediately, including an empty conversation. Its branches share the choice. Direct messages, queued turns and background wakes use it after reopening or restarting the Host.
 - Conversations without a saved choice inherit the Bot profile, then the shared conversation default. Changes take effect at the next model-request boundary. An already dispatched request and its tool results finish with their original model.
 - **Sessions & branches**: A Bot owns multiple independent native Threads (`thread:bot:<botId>:<uuid>`, created via `POST /api/harness/bots/:botId/sessions` while awake) sharing identity, profile, home dir, memory, and schedules. `POST /api/harness/bots/:botId/entry` resolves the actual active entry Thread atomically in Catalog.
-- **Sidebar organization**: Bot folders live in Rust Storage (`bot.organization:sidebar`, CAS-checked, pushed via `varin:bot-organization-changed`), separate from shared conversation organization (`organization` tool / Catalog).
+- **Sidebar organization**: A Bot's row menu opens a local conversation draft or its conversation directory. The first send creates the conversation. The directory and sidebar read the Catalog's conversation visibility, including readable legacy public sessions. Bot folders live in Rust Storage (`bot.organization:sidebar`, CAS-checked, pushed via `varin:bot-organization-changed`), separate from shared conversation organization (`organization` tool / Catalog).
 - **Direct follow-up default**: Bot direct sessions use `botFollowUpBehavior` (default `steer`), determined by `bot_id` + parent relation (shell-independent). `Alt+Enter` / button action queues after the current turn.
 
 ## Schedules, Event Watches & Follow-Ups
