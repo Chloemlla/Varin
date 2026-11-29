@@ -1074,7 +1074,9 @@ export class AgentRuntimeClient {
     return this.kernel.agentRuntimeRequest('runtime.bot.matters.list', { botId, ...(principalId === undefined ? {} : { principalId }) }, signal);
   }
   pendingBotWork(signal?: AbortSignal, inactivityMinutes?: number): Promise<import('./protocol.generated.js').ColdBotWork[]> {
-    return this.kernel.agentRuntimeRequest('runtime.bot.work.pending', inactivityMinutes === undefined ? {} : { inactivityMinutes }, signal);
+    return this.kernel.agentRuntimeRequest('runtime.bot.work.pending', {
+      ...(inactivityMinutes === undefined ? {} : { inactivityMinutes }),
+    }, signal);
   }
   holdColdWork(input: import('./protocol.generated.js').BotWorkHoldParams, signal?: AbortSignal): Promise<unknown> {
     return this.kernel.agentRuntimeRequest('runtime.bot.work.hold', input, signal);
@@ -1090,6 +1092,9 @@ export class AgentRuntimeClient {
   }
   resolveBotEntry(botId: string, threadId: string, branchId: string, signal?: AbortSignal, principalId?: string | null): Promise<{threadId:string;branchId:string}> {
     return this.kernel.agentRuntimeRequest('runtime.bot.entry.resolve', {botId,threadId,branchId, ...(principalId === undefined ? {} : {principalId})}, signal);
+  }
+  recentBotSession(botId: string, principalId: string | null): Promise<{ threadId: string; branchId: string } | null> {
+    return this.kernel.agentRuntimeRequest('runtime.bot.session.recent', { botId, principalId });
   }
   botHistory(input: import('./protocol.generated.js').BotHistoryReadParams, signal?: AbortSignal): Promise<HistoryItem> {
     return this.kernel.agentRuntimeRequest('runtime.bot.history.read', input, signal);

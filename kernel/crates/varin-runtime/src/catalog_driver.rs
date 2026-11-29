@@ -490,15 +490,11 @@ impl DriverContentPreparation {
         })?;
         let tools: Vec<crate::execution::ToolSchema> =
             serde_json::from_value(self.content.load(&authority.launch.selection.tools_ref)?)?;
-        let agent = authority.launch.selection.agent.as_ref();
-        let focus = agent
-            .map(|agent| agent.work_focus.as_str())
-            .unwrap_or("general");
         if frozen.run_id != authority.launch.run_id
             || !crate::tool_disclosure::launch_request_tools(&tools, authority.has_goal, Some(&authority.launch.selection))
                 .eq(frozen.tools.iter())
             || frozen.direct_tools.is_some()
-                && frozen.direct_tools != crate::tool_disclosure::direct_tools(&frozen.tools, focus)
+                && frozen.direct_tools != crate::tool_disclosure::direct_tools(&frozen.tools, authority.launch.tool_presentation())
         {
             return Err(RuntimeError::Conflict(
                 "driver tools differ from the admitted capability selection".into(),
@@ -665,11 +661,7 @@ impl DriverInputRead {
         .expect("uncancelled history read");
         let mut items = Vec::new();
         for item in history {
-            items.extend(super::execution_persistence::history_input_items(
-                &item.id,
-                item.source,
-                &item.content,
-            )?);
+            items.extend(super::execution_persistence::history_entry_items(&item)?);
         }
         Ok(ExecutionInput {
             run_id: self.run.id,
@@ -1404,6 +1396,7 @@ impl Catalog {
             source: HistorySource::Assistant,
             content: prepared.reference,
             provider: None,
+            delivered_time: None,
         };
         tx.execute(
             "INSERT INTO history(id,thread_id,parent,body,run_id) VALUES(?1,?2,?3,?4,?5)",

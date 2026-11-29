@@ -90,6 +90,7 @@ fn optional_record<T: DeserializeOwned>(
         Err(e) => Err(e),
     }
 }
+
 fn put<T: Serialize>(db: &Connection, table: &str, key: &str, v: &T) -> Result<()> {
     if matches!(table,"run_launches"|"delegated_executions"|"external_conversations"|"external_children") {
         source_retention::assert_record_available(db,table,&serde_json::to_value(v)?)?;
@@ -327,6 +328,7 @@ fn initialize_metadata(
 /// Its database is separate from the replaceable system-kernel cache and is never recreated on error.
 pub struct Catalog {
     db: Connection,
+    message_time: crate::message_time::MessageTime,
     content: crate::content::ContentStore,
     resource_admission: std::sync::Arc<crate::resource_admission::ResourceAdmission>,
     nested_tools: std::sync::Arc<crate::nested_tools::NestedTools>,
@@ -344,11 +346,13 @@ impl Catalog {
         Self::open_with_resource_admission(
             root,
             std::sync::Arc::new(crate::resource_admission::ResourceAdmission::default()),
+            crate::message_time::MessageTime::default(),
         )
     }
     pub fn open_with_resource_admission(
         root: impl AsRef<Path>,
         resource_admission: std::sync::Arc<crate::resource_admission::ResourceAdmission>,
+        message_time: crate::message_time::MessageTime,
     ) -> Result<Self> {
         std::fs::create_dir_all(root.as_ref())?;
         let owner = OpenOptions::new()
@@ -383,6 +387,7 @@ impl Catalog {
         let epoch = initialize_metadata(&mut db, if version == 0 { 0 } else { FORMAT }, &content)?;
         let mut this = Self {
             db,
+            message_time,
             content,
             resource_admission,
             nested_tools: std::sync::Arc::new(crate::nested_tools::NestedTools::default()),
@@ -449,13 +454,14 @@ impl Catalog {
         context_job: Option<&context_jobs::ContextJobAdmission>,
     ) -> Result<Receipt> {
         let tx = self.db.transaction()?;
-        let receipt = Self::submit_admission_tx(&tx, self.epoch, &prepared, context_job)?;
+        let receipt = Self::submit_admission_tx(&tx, self.epoch, &self.message_time, &prepared, context_job)?;
         tx.commit()?;
         Ok(receipt)
     }
     pub(super) fn submit_admission_tx(
         tx: &Transaction<'_>,
         catalog_epoch: u64,
+        message_time: &crate::message_time::MessageTime,
         prepared: &submissions::PreparedSubmission,
         context_job: Option<&context_jobs::ContextJobAdmission>,
     ) -> Result<Receipt> {
@@ -652,20 +658,29 @@ impl Catalog {
         }
         let input_id = prepared.input_id.clone();
         let run_id = prepared.run_id.clone();
+        let source = if let submissions::SubmissionOrigin::Ingress { input, .. } = origin {
+            input.origin.history_source()
+        } else if matches!(origin, submissions::SubmissionOrigin::Child { user: false, .. }) {
+            HistorySource::Agent
+        } else {
+            HistorySource::User
+        };
+        let delivered_time = if source != HistorySource::User
+            && !matches!(origin, submissions::SubmissionOrigin::Summary { .. })
+        {
+            message_time.delivery_timestamp()?
+        } else {
+            None
+        };
         let history = HistoryItem {
             run_id: run_id.to_owned(),
             id: input_id.clone(),
             thread_id: thread.clone(),
             parent: head,
-            source: if let submissions::SubmissionOrigin::Ingress { input, .. } = origin {
-                input.origin.history_source()
-            } else if matches!(origin, submissions::SubmissionOrigin::Child { user: false, .. }) {
-                HistorySource::Agent
-            } else {
-                HistorySource::User
-            },
+            source,
             content: history_content,
             provider: None,
+            delivered_time,
         };
         tx.execute(
             "INSERT INTO history(id,thread_id,parent,body,run_id) VALUES(?1,?2,?3,?4,?5)",
@@ -703,7 +718,7 @@ impl Catalog {
         let mut parent = input_id.clone();
         for reference in &prepared.environment {
             let item = HistoryItem { id: id(), run_id: run_id.clone(), thread_id: run.thread_id.clone(),
-                parent: Some(parent), source: HistorySource::Environment, content: reference.clone(), provider: None };
+                parent: Some(parent), source: HistorySource::Environment, content: reference.clone(), provider: None, delivered_time: None };
             tx.execute("INSERT INTO history(id,thread_id,parent,body,run_id) VALUES(?1,?2,?3,?4,?5)",
                 params![item.id,item.thread_id,item.parent,encode(&item)?,run_id])?;
             parent = item.id;
@@ -717,6 +732,7 @@ impl Catalog {
                 launches::validate_environment_source(&tx, &run.thread_id, source)?;
             }
             let intent = launch_content::LaunchMetadata {
+                bot_conversation: bot::direct_bot(tx, &run.thread_id)?.is_some(),
                 extension_admission: prepared.extension_admission.clone(),
                 dispatch_context_ref: None,
                 policy_generation: 0,
@@ -774,6 +790,19 @@ impl Catalog {
     }
     pub fn run(&self, id: &str) -> Result<Run> {
         record(&self.db, "runs", id)
+    }
+    pub fn configure_message_time(
+        &mut self,
+        config: crate::message_time::MessageTimeConfig,
+    ) -> Result<()> {
+        self.message_time = crate::message_time::MessageTime::new(config)?;
+        Ok(())
+    }
+    pub fn message_time_zone(&self) -> &str {
+        self.message_time.zone_name()
+    }
+    pub fn format_local_time(&self, at_ms: u64) -> Result<String> {
+        self.message_time.format(at_ms)
     }
     pub fn transition_run(
         &mut self,
@@ -853,7 +882,7 @@ impl Catalog {
             if next == RunState::Cancelled {
                 inputs::cancel_current(&tx, id)?;
             }
-            inputs::promote_next(&tx, &run.branch_id)?;
+            inputs::promote_next(&tx, &run.branch_id, &self.message_time)?;
         }
         event(
             &tx,
@@ -906,6 +935,7 @@ impl Catalog {
             source,
             content: body_reference,
             provider: None,
+            delivered_time: None,
         };
         tx.execute(
             "INSERT INTO history(id,thread_id,parent,body,run_id) VALUES(?1,?2,?3,?4,?5)",

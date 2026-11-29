@@ -62,6 +62,8 @@ import { createMediaResourceStore } from './lib/harness/media-resources.js';
 import { createResearchDiscoveryRuntime, RESEARCH_DISCOVERY_CAPABILITY } from './lib/kernel/research-discovery.js';
 import { ModelsExtensionOwner } from './lib/models/extensions.js';
 import { ModelsService } from './lib/models/service.js';
+import { AgentSettingsService } from './lib/models/settings.js';
+import { createRuntimeMessageTime } from './lib/kernel/thread-message-time.js';
 import { registerModelRoutes } from './lib/models/routes.js';
 import { registerUsageRoutes } from './lib/models/usage-routes.js';
 import { registerModelTestRoute } from './lib/models/test-route.js';
@@ -283,7 +285,7 @@ import { createThreadFileTargetResolver } from './lib/kernel/thread-file-target.
 import { createResourceFilesOwner } from './lib/workspace/resource-files.js';
 import { createResourceFileTransfer, registerResourceFileRoutes } from './lib/workspace/resource-file-routes.js';
 
-import { THINKING_LEVELS, resolveHarnessModelSlot, resolveMessageTimeSettings } from '@varin/protocol';
+import { THINKING_LEVELS, resolveHarnessModelSlot } from '@varin/protocol';
 import { createSettingsService, settingsDocumentRevision } from './lib/harness/settings-service.js';
 
 import { createClientSurfaceBridge } from './lib/harness/client-surfaces.js';
@@ -1180,11 +1182,16 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
     });
   }
   const cacheRoot = deploymentCacheRoot(process.env.VARIN_CACHE_DIR, extensionRuntime.services.hostId);
+  const projectTrust = new ProjectTrustService(VARIN_DATA_DIR, (id, signal) => documentsAuthority.admitWorkspaceRegistration(id, signal));
+  const agentSettings = new AgentSettingsService(VARIN_DATA_DIR, cwd => projectTrust.trusted(cwd));
+  const messageTime = createRuntimeMessageTime(agentSettings.global,
+    error => console.error('[Context] Message time configuration failed', error));
   kernelClient = createKernelClient({
     hostId: extensionRuntime.services.hostId,
     storageRoot: path.join(VARIN_DATA_DIR, 'kernel', extensionRuntime.services.hostId),
     buildVersion: VARIN_VERSION,
     kernelBuildIdentity: VARIN_VERSION,
+    readInitialMessageTime: messageTime.readInitial,
     env: {
       ...(denyLocalExecution && { VARIN_KERNEL_LOCAL_EXECUTION: 'none' }),
       ...(deployment?.egress && { VARIN_KERNEL_DEPLOYMENT_EGRESS: JSON.stringify(deployment.egress) }),
@@ -1200,6 +1207,7 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   await kernelClient.agentRuntimeRequest('runtime.principals.initialize', {
     ownerPrincipalId: await hostPrincipals().ownerId(), claimLegacy: gatewayOnly || uiAuthController.enabled,
   });
+  const unsubscribeMessageTime = messageTime.bind(kernelClient);
   const scopeDirectory = async (scopeId: string): Promise<string> => { if (isBotScopeId(scopeId)) return botScopeRoot(scopeId); return (await documentsAuthority.inspectWorkspace(scopeId)).root; };
   const scopeDocumentWorkspace = async (scopeId: string): Promise<string> => isBotScopeId(scopeId) ? (await documentsAuthority.resolveWorkspace({ path: await scopeDirectory(scopeId) })).workspaceId : scopeId;
   const { kernelStorageAdapter, kernelFileResources, kernelRecoveryFileResources, kernelRecoveryContentStore,
@@ -1918,9 +1926,8 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   void computerService.reconcileControlEvents().catch((error) => {
     console.error('[Computer] Handback delivery will retry:', errorMessage(error));
   });
-  const projectTrust = new ProjectTrustService(VARIN_DATA_DIR, (id, signal) => documentsAuthority.admitWorkspaceRegistration(id, signal));
   registerProjectTrustRoutes(app, projectTrust, uiAuthController.requireAuth);
-  const modelsService = new ModelsService(VARIN_DATA_DIR, { projectTrusted: cwd => projectTrust.trusted(cwd), fetch: egressRuntime.fetch as typeof globalThis.fetch,
+  const modelsService = new ModelsService(VARIN_DATA_DIR, { settings: agentSettings, fetch: egressRuntime.fetch as typeof globalThis.fetch,
     directorySnapshot: modelDirectorySnapshot,
     ...(cacheRoot && { cacheRoot }),
     ...(deployment?.localInference && { localInference: deployment.localInference }),
@@ -2390,11 +2397,25 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   const threadResources = createThreadResourceScope({ ...threadResourceOwners, remote: managedSourceConsumers.resources });
   const threadContext = createThreadContext({ personalization: agentPersonalization,
       botForThread: async threadId => {
-        const botId = (await agentRuntime.thread(threadId)).bot_id;
-        if (!botId) return null;
-        const bot = await botService.get(botId);
+        const thread = await agentRuntime.thread(threadId);
+        if (!thread.bot_id || thread.parent_thread_id) return null;
+        const bot = await botService.get(thread.bot_id);
         if (!bot) throw new Error('Bot profile is unavailable');
         return { id: bot.id, name: bot.name, instructions: bot.instructions, revision: (await botService.executionGate(bot.id)).profileRevision };
+      },
+      botLineageForThread: async threadId => {
+        const thread = await agentRuntime.thread(threadId);
+        if (!thread.bot_id || !thread.parent_thread_id) return null;
+        const [bot, parent] = await Promise.all([
+          botService.get(thread.bot_id),
+          agentRuntime.thread(thread.parent_thread_id).catch(() => null),
+        ]);
+        if (!bot) throw new Error('Bot profile is unavailable');
+        const revision = (await botService.executionGate(bot.id)).profileRevision;
+        return {
+          bot: { id: bot.id, name: bot.name, instructions: bot.instructions, revision },
+          directChildOfBot: Boolean(parent?.bot_id && !parent.parent_thread_id),
+        };
       },
       resources: threadResources,
       composition: createContextComposition(extensionRuntime),
@@ -2626,7 +2647,7 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   threads.bindContentMaintenance(contentMaintenance.request);
   externalAgents.bindContentMaintenance(contentMaintenance.request);
   const userFileTarget = createThreadFileTargetResolver({ storageRoot: kernelClient.handshake!.storageRoot,
-    documents: documentsAuthority, validateLiveSource: liveSources.validate, resolveRemoteSource: managedSourceConsumers.threads.resolve, nativeWorkspaces });
+    documents: documentsAuthority, validateLiveSource: liveSources.validate, resolveLocation: sourceDirectory.resolve, nativeWorkspaces });
   threads.bindFileResolver(userFileTarget);
   // User mutations share Documents' native gate and its lease context.
   const catalogFileSearch = createFsSearchRuntimeFactory({ compute: kernelCompute });
@@ -2653,10 +2674,7 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
     botInactivityMinutes = minutes;
     void agentRuntime.pendingBotWork(undefined, minutes).catch(error => console.error('[Bots] Inactivity configuration failed', error));
   });
-  threads.bindMessageTime(async () => {
-    const settings = await modelsService.readGlobalInferenceSettings();
-    return resolveMessageTimeSettings((settings.harness as { context?: { messageTime?: unknown } } | undefined)?.context?.messageTime);
-  });
+  threads.bindMessageTime(messageTime.read);
   threads.bindCompaction(contextCompaction);
   threads.bindContextAgent(contextAgent);
   scheduledTaskService.bindSourceDirectory(sourceDirectory);
@@ -3901,6 +3919,7 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
         await shutdown.run('externalAgents.close', () => externalAgents.close());
         await shutdown.run('externalAgentProcesses.dispose', () => externalAgentProcesses.dispose());
         await shutdown.run('unsubscribeModelSettings', () => unsubscribeModelSettings());
+        await shutdown.run('unsubscribeMessageTime', unsubscribeMessageTime);
         await shutdown.run('unsubscribeModels', () => unsubscribeModels());
         await shutdown.run('stopModelDirectory', () => stopModelDirectory());
         await shutdown.run('modelsService.authorizations.close', () => modelsService.authorizations.close());

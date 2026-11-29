@@ -31,6 +31,7 @@ pub(crate) const KERNEL_READ_METHODS: &[&str] = &[
     "runtime.observer.read",
     "runtime.bot.matters.list",
     "runtime.bot.scope.inspect",
+    "runtime.bot.session.recent",
     "runtime.admission.inspect",
     "runtime.events.read",
     "runtime.operation.inspect",
@@ -182,6 +183,7 @@ pub(crate) const KERNEL_CONTROL_METHODS: &[&str] = &[
     "runtime.bot.matters.list",
     "runtime.bot.matters.update",
     "runtime.bot.scope.inspect",
+    "runtime.bot.session.recent",
     "runtime.bot.gate.publish",
     "runtime.bot.thread.create",
     "runtime.bot.entry.resolve",
@@ -283,6 +285,7 @@ pub(crate) const KERNEL_CONTROL_RESPONSE_METHODS: &[&str] = &[
     "runtime.bot.matters.list",
     "runtime.bot.matters.update",
     "runtime.bot.scope.inspect",
+    "runtime.bot.session.recent",
     "runtime.bot.gate.publish",
     "runtime.bot.thread.create",
     "runtime.bot.entry.resolve",
@@ -1856,6 +1859,14 @@ pub(crate) struct ModelPresentationParams {
 
 pub(crate) type ThreadCatalogQuery = varin_runtime::catalog::threads::ThreadListQuery;
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BotRecentSessionParams {
+    pub(crate) bot_id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub(crate) principal_id: RequiredNullable<String>,
+}
+
 pub(crate) type PrincipalQuery = varin_runtime::catalog::principals::PrincipalQuery;
 
 pub(crate) type SetBranchWorkspace = varin_runtime::catalog::branch_workspace::SetBranchWorkspace;
@@ -2217,6 +2228,14 @@ pub(crate) struct PrincipalInitializeParams {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MessageTimeConfigParams {
+    pub(crate) enabled: bool,
+    #[serde(default, deserialize_with = "present_nullable")]
+    pub(crate) time_zone: Option<RequiredNullable<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RunResumeParams {
     pub(crate) run_id: String,
     pub(crate) wait_id: String,
@@ -2400,6 +2419,7 @@ pub(crate) struct KernelHandshakeParams {
     pub(crate) host_generation: String,
     pub(crate) storage_root: String,
     pub(crate) capabilities: Vec<String>,
+    pub(crate) message_time: Option<varin_runtime::message_time::MessageTimeConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -5752,6 +5772,11 @@ pub(crate) fn validate_generated_method_params(method: &str, params: &Value) -> 
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }
+        "runtime.bot.session.recent" => {
+            serde_json::from_value::<BotRecentSessionParams>(params.clone())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
         "runtime.thread.attention.read" => serde_json::from_value::<PrincipalQuery>(params.clone())
             .map(|_| ())
             .map_err(|error| error.to_string()),
@@ -5963,6 +5988,11 @@ pub(crate) fn validate_generated_method_params(method: &str, params: &Value) -> 
             .map_err(|error| error.to_string()),
         "runtime.principals.initialize" => {
             serde_json::from_value::<PrincipalInitializeParams>(params.clone())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        "runtime.context.message_time.configure" => {
+            serde_json::from_value::<MessageTimeConfigParams>(params.clone())
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }

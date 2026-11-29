@@ -11,13 +11,23 @@ import { EmbeddedUiContent } from './EmbeddedUiContent';
 import { NativeObjectContent } from './NativeObjectContent';
 import { useNativeObjectActions } from '@/lib/interactive-ui/native-object-actions';
 import { InteractionDisclosure } from './InteractionDisclosure';
+import { InteractionTabs } from './InteractionTabs';
 import { UiRevisionLink } from './UiRevisionLink';
 import { Icon } from '@/components/icon/Icon';
 import { QuestionChoices, QuestionSupplement } from '@/components/ui/question-controls';
+import { PresentationCards } from './PresentationCards';
 
 const controlClass = 'conversation-ui-control min-w-0 max-w-full rounded-md border border-border bg-background px-3 py-2 text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary';
 const buttonClass = 'conversation-ui-action rounded-md border border-border px-3 py-2 text-sm hover:bg-interactive-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50';
 export const DeclarativeUiContent = React.memo(function DeclarativeUiContent(props: DeclarativeUiSource) {
+  if (props.node.type === 'cards') return <PresentationCards node={props.node} renderObject={ref => <NativeObjectContent refValue={ref} />} />;
+  return <StatefulDeclarativeUiContent {...props} />;
+}, (before, after) => before.node === after.node && before.sourceKey === after.sourceKey && before.session === after.session
+  && before.source === after.source && before.isStreaming === after.isStreaming
+  && before.fragment?.messageId === after.fragment?.messageId && before.fragment?.fragmentKey === after.fragment?.fragmentKey
+  && before.fragment?.contentIndex === after.fragment?.contentIndex && before.fragment?.contentVersion === after.fragment?.contentVersion);
+
+function StatefulDeclarativeUiContent(props: DeclarativeUiSource) {
   const [shown, setShown] = React.useState(props.node);
   const focused = React.useRef(false);
   React.useEffect(() => { if (!focused.current) setShown(props.node); }, [props.node]);
@@ -95,22 +105,13 @@ export const DeclarativeUiContent = React.memo(function DeclarativeUiContent(pro
     const inputProps = { id: fieldId, value: String(value ?? ''), placeholder: field.placeholder, required: field.required,
       className: `block w-full mt-1 ${controlClass}`, onInput: (event: React.FormEvent<HTMLInputElement | HTMLTextAreaElement>) => { view.setValue(field.key, event.currentTarget.value); setStatus(''); } };
     if (field.inputType === 'range') {
-      const min = field.min ?? 0, max = field.max ?? 100;
-      const number = Number(value ?? min), current = Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : min;
-      const progress = max > min ? (current - min) / (max - min) * 100 : 0;
-      return <div key={field.key} className="question-field conversation-ui-range">
-        <div className="conversation-ui-range-heading"><label htmlFor={fieldId} className="question-field-title">
-          {fields.length > 1 && <span className="question-field-number">{String(index + 1).padStart(2, '0')}</span>}<span>{field.label ?? field.key}{field.required ? ' *' : ''}</span>
-        </label><output htmlFor={fieldId}>{current}{field.unit && <span> {field.unit}</span>}</output></div>
-        <input {...inputProps} className="conversation-ui-range-input" type="range" value={String(current)} min={min} max={max} step={field.step}
-          style={{ '--range-progress': `${progress}%` } as React.CSSProperties} />
-      </div>;
+      return <RangeField key={field.key} field={field} id={fieldId} value={Number(value ?? field.min ?? 0)}
+        heading={heading} onChange={next => { view.setValue(field.key, next); setStatus(''); }} />;
     }
     return <div key={field.key} className="question-field"><label htmlFor={fieldId} className="question-field-title">{heading}</label>
       {field.inputType === 'textarea' ? <textarea {...inputProps} className="question-text-input" rows={3} /> : <input {...inputProps} type={field.inputType} min={field.min} max={field.max} step={field.step} />}
     </div>;
   };
-  const selectedTab = shown.type === 'tabs' ? shown.tabs.find(tab => tab.key === view.state.controls.tab) ?? shown.tabs[0] : undefined;
   const Surface = shown.type === 'embed' ? 'div' : 'form';
   return <Surface ref={(element: HTMLDivElement | HTMLFormElement | null) => { surface.current = element; }} onSubmit={event => event.preventDefault()} data-conversation-ui-fragment={props.sourceKey} data-chat-view-ref={view.session?.viewRef} data-chat-revision-ref={props.source?.ref} className="conversation-ui-fragment my-3 min-w-0 space-y-3 text-foreground" aria-label={shown.label}
     onFocusCapture={() => { focused.current = true; }} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { focused.current = false; setShown(props.node); } }}>
@@ -122,14 +123,7 @@ export const DeclarativeUiContent = React.memo(function DeclarativeUiContent(pro
     {shown.type === 'disclosure' && <InteractionDisclosure open={view.state.controls.open === true} onOpenChange={open => view.setControl('open', open)} title={shown.label ?? t('ui.fragment.details')}>
       <SimpleMarkdownRenderer content={shown.content} variant="tool" />
     </InteractionDisclosure>}
-    {shown.type === 'tabs' && <div><div role="tablist" aria-label={shown.label} className="conversation-ui-tablist">{shown.tabs.map(tab => <button type="button" key={tab.key} role="tab" id={`${id}:tab:${tab.key}`} aria-controls={`${id}:panel:${tab.key}`} aria-selected={selectedTab?.key === tab.key} tabIndex={selectedTab?.key === tab.key ? 0 : -1}
-      className="conversation-ui-tab" onClick={() => view.setControl('tab', tab.key)} onKeyDown={event => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return; event.preventDefault();
-        const index = shown.tabs.findIndex(item => item.key === tab.key), next = event.key === 'Home' ? 0 : event.key === 'End' ? shown.tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + shown.tabs.length) % shown.tabs.length;
-        view.setControl('tab', shown.tabs[next]!.key); document.getElementById(`${id}:tab:${shown.tabs[next]!.key}`)?.focus();
-      }}>{tab.label}</button>)}</div>
-      <div className="conversation-ui-tabs">{shown.tabs.map(tab => <div key={tab.key} className="conversation-ui-reveal" data-open={selectedTab?.key === tab.key} role="tabpanel" id={`${id}:panel:${tab.key}`} aria-labelledby={`${id}:tab:${tab.key}`} aria-hidden={selectedTab?.key !== tab.key} inert={selectedTab?.key !== tab.key}><div><div className="conversation-ui-tab-content"><SimpleMarkdownRenderer content={tab.content} /></div></div></div>)}</div>
-    </div>}
+    {shown.type === 'tabs' && <InteractionTabs node={shown} selected={typeof view.state.controls.tab === 'string' ? view.state.controls.tab : undefined} onSelect={tab => view.setControl('tab', tab)} />}
     {shown.type === 'embed' && <EmbeddedUiContent refValue={shown.ref} sourceKey={props.sourceKey} />}
     {shown.type === 'object' && <NativeObjectContent refValue={shown.ref} />}
     {action && <div className="conversation-ui-actions" data-choice={fields.length === 1 && fields[0]?.type === 'choice' || undefined}>
@@ -150,7 +144,40 @@ export const DeclarativeUiContent = React.memo(function DeclarativeUiContent(pro
     {view.error && <p role="alert" className="text-sm text-destructive">{t('ui.fragment.unsaved')}: {view.error} <button type="button" className={buttonClass} onClick={view.retry}>{t('ui.fragment.retry')}</button></p>}
     {!props.session && shown.type !== 'embed' && shown.type !== 'object' && view.session && <UiRevisionLink session={view.session} />}
   </Surface>;
-}, (before, after) => before.node === after.node && before.sourceKey === after.sourceKey && before.session === after.session
-  && before.source === after.source && before.isStreaming === after.isStreaming
-  && before.fragment?.messageId === after.fragment?.messageId && before.fragment?.fragmentKey === after.fragment?.fragmentKey
-  && before.fragment?.contentIndex === after.fragment?.contentIndex && before.fragment?.contentVersion === after.fragment?.contentVersion);
+}
+
+function RangeField({ field, id, value, heading, onChange }: {
+  field: Extract<ConversationUiField, { type: 'input' }>; id: string; value: number; heading: React.ReactNode; onChange(value: string): void;
+}) {
+  const { t } = useI18n();
+  const min = field.min ?? 0, max = field.max ?? 100;
+  const current = Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
+  const [draft, setDraft] = React.useState<string>();
+  const slider = React.useRef<HTMLInputElement>(null);
+  const cancelled = React.useRef(false);
+  const finish = (value: string) => {
+    const numeric = value.trim() ? Number(value) : NaN;
+    if (!cancelled.current && Number.isFinite(numeric) && numeric !== current && slider.current) {
+      // The native slider handles both clamping and fractional step alignment.
+      slider.current.value = String(numeric);
+      onChange(slider.current.value);
+    }
+    cancelled.current = false;
+    setDraft(undefined);
+  };
+  return <div className="question-field conversation-ui-range">
+    <div className="conversation-ui-range-heading"><label htmlFor={id} className="question-field-title">{heading}</label>
+      <span className="conversation-ui-range-value">
+        <input aria-label={t('ui.fragment.numericValue', { label: field.label ?? field.key })} type="number" step="any" inputMode="decimal"
+          value={draft ?? String(current)} onFocus={event => event.currentTarget.select()} onInput={event => setDraft(event.currentTarget.value)} onBlur={event => finish(event.currentTarget.value)}
+          onKeyDown={event => {
+            if (event.key !== 'Enter' && event.key !== 'Escape') return;
+            event.preventDefault(); event.stopPropagation(); cancelled.current = event.key === 'Escape'; event.currentTarget.blur();
+          }} />
+        {field.unit && <span>{field.unit}</span>}
+      </span>
+    </div>
+    <input ref={slider} id={id} className="conversation-ui-range-input" type="range" value={current} min={min} max={max} step={field.step}
+      onInput={event => onChange(event.currentTarget.value)} style={{ '--range-progress': `${max > min ? (current - min) / (max - min) * 100 : 0}%` } as React.CSSProperties} />
+  </div>;
+}

@@ -27,9 +27,23 @@ export function resourceSections(snapshot: PromptResources, runtimePreamble: str
   return sections;
 }
 
+/** Used when no system file is selected. A Bot conversation states its own identity instead. */
+export const DEFAULT_AGENT_PREAMBLE = 'You are Varin, a personal assistant working in a conversation.';
+
+/** Replaces the presentation sections for delegated work, whose final reply is read by the requesting Agent. */
+export const SUBTASK_SITUATION_PROMPT = 'Another Agent delegated this task. Your final reply returns to it as a report; it continues from what the report says, and anything left out it would have to look up in this conversation. '
+  + 'The user can open this conversation and join in, but may never see it. render_ui describes inline interaction and HTML works for when someone reads this conversation directly.';
+
 /** Shared by ordinary execution and the current settings preview. */
-export function agentSystemSections(resources: PromptResources): Record<string, string> {
-  const { preamble, ...sections } = resourceSections(resources, 'You are Varin, a personal assistant working in a conversation.', 'resource_read');
+export function agentSystemSections(resources: PromptResources, options?: { userFacing?: boolean }): Record<string, string> {
+  const { preamble, ...sections } = resourceSections(resources, DEFAULT_AGENT_PREAMBLE, 'resource_read');
+  if (options?.userFacing === false) {
+    return {
+      preamble: preamble!,
+      task_situation: SUBTASK_SITUATION_PROMPT,
+      ...sections,
+    };
+  }
   return {
     preamble: preamble!,
     conversation_content: 'Assistant replies can mix Markdown, images and inline interaction. A top-level varin-ui code fence can contain a simple choice: {"type":"choice","label":"Style","options":["Short","Long"],"action":"Continue with this style"}. '

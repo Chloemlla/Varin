@@ -81,6 +81,12 @@ pub(super) fn thread_bot(db: &Connection, thread_id: &str) -> Result<Option<Stri
     Ok(thread_owner(db, thread_id)?.map(|owner| owner.bot_id))
 }
 
+/// The conversation itself owns the Bot profile. Its children only inherit execution ownership.
+pub(super) fn direct_bot(db: &Connection, thread_id: &str) -> Result<Option<String>> {
+    Ok(db.prepare_cached("SELECT bot_id FROM bot_thread_bindings WHERE thread_id=?1")?
+        .query_row([thread_id], |row| row.get(0)).optional()?)
+}
+
 /// The Bot and, when one exists, the directly bound session whose execution ancestry
 /// contains this Thread. MemoryWork helpers belong to a Bot scope without a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,13 +104,7 @@ pub(super) fn thread_owner(db: &Connection, thread_id: &str) -> Result<Option<Th
                 "Bot execution ancestry is cyclic".into(),
             ));
         }
-        let direct: Option<String> = db
-            .prepare_cached("SELECT bot_id FROM bot_thread_bindings WHERE thread_id=?1")?
-            .query_row([&current],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(bot_id) = direct {
+        if let Some(bot_id) = direct_bot(db, &current)? {
             return Ok(Some(ThreadOwner { bot_id, session_thread_id: Some(current) }));
         }
         let parent: Option<String> = db.prepare_cached(
@@ -457,6 +457,17 @@ impl Catalog {
         thread_bot(&self.db, thread_id)
     }
 
+    pub fn direct_bot_for_thread(&self, thread_id: &str) -> Result<Option<String>> {
+        direct_bot(&self.db, thread_id)
+    }
+
+    pub fn parent_direct_bot_for_thread(&self, thread_id: &str) -> Result<Option<String>> {
+        match self.child_task_for_thread(thread_id)? {
+            Some(child) => direct_bot(&self.db, &child.parent_thread_id),
+            None => Ok(None),
+        }
+    }
+
     pub fn publish_bot_gate(&mut self, gate: BotGate) -> Result<()> {
         if gate.bot_id.trim().is_empty()
             || gate.profile_revision == 0
@@ -518,6 +529,33 @@ impl Catalog {
     pub fn resolve_bot_entry(&mut self, thread_id: &str, branch_id: &str, bot_id: &str) -> Result<forks::BranchForkReceipt> {
         self.resolve_bot_entry_with_principal(thread_id,branch_id,bot_id,None)
     }
+    /// Sidebar navigation uses visible activity and can also open readable legacy
+    /// public conversations. Independent calendar runs have no direct Bot binding.
+    pub fn recent_bot_session(&self, bot_id: &str, principal: Option<&str>) -> Result<Option<forks::BranchForkReceipt>> {
+        if let Some(principal) = principal {
+            principals::validate(principal)?;
+        }
+        Ok(self.db.prepare_cached(
+            "SELECT t.id,b.id
+             FROM bot_thread_bindings binding
+             JOIN threads t ON t.id=binding.thread_id
+             JOIN branches b ON b.thread_id=t.id
+             LEFT JOIN events activity ON activity.cursor=t.activity_cursor AND activity.thread_id=t.id
+             LEFT JOIN thread_creations creation ON creation.thread_id=t.id
+             WHERE binding.bot_id=?1 AND (t.principal_id IS NULL OR t.principal_id=?2)
+               AND t.deleted_at_ms IS NULL AND t.archived=0 AND t.hidden_kind IS NULL
+               AND t.activity_cursor>0 AND t.id NOT GLOB 'thread:bot-group:*'
+               AND NOT EXISTS(SELECT 1 FROM child_tasks c WHERE c.child_thread_id=t.id)
+               AND NOT EXISTS(SELECT 1 FROM events e WHERE e.subject=b.id AND e.kind='branch.deleted')
+             ORDER BY t.activity_cursor DESC, (b.id IS activity.branch_id) DESC,
+                      (b.id IS creation.initial_branch_id) DESC, b.rowid
+             LIMIT 1",
+        )?.query_row(params![bot_id, principal], |row| Ok(forks::BranchForkReceipt {
+            thread_id: row.get(0)?,
+            branch_id: row.get(1)?,
+        })).optional()?)
+    }
+
     /// An HTTP principal is exact, including public null. A shared Bot's profile
     /// entry may name another principal's session; never claim that identity.
     pub fn resolve_bot_entry_scoped(&mut self, thread_id: &str, branch_id: &str, bot_id: &str, principal: Option<String>) -> Result<forks::BranchForkReceipt> {
