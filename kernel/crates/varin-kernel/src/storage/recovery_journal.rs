@@ -11,39 +11,66 @@ struct FileJournalBinding {
     before_owner_id: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExternalFileJournalBinding {
+    conversation_id: String,
+    turn_id: String,
+    before_owner_id: Option<String>,
+}
+
+enum JournalBinding {
+    Thread(FileJournalBinding),
+    External(ExternalFileJournalBinding),
+}
+
 impl Storage {
     /// Integration already owns durable before/after objects. Attach its original
     /// Catalog input to the same file.apply transaction, including compensation.
     pub(super) fn journal_for_file_reservation(&mut self, input: &Value, grant: &Grant) -> Result<Option<Value>,KernelError> {
-        if let Some(binding) = input.get("journalBinding") {
+        let binding = match (input.get("journalBinding"), input.get("externalJournalBinding")) {
+            (Some(binding), None) => Some(JournalBinding::Thread(serde_json::from_value(binding.clone())?)),
+            (None, Some(binding)) => Some(JournalBinding::External(serde_json::from_value(binding.clone())?)),
+            (None, None) => None,
+            _ => return Err(KernelError::Operation("File apply has two journal owners".into())),
+        };
+        if let Some(binding) = binding {
             if input.get("reservationOperationId").is_some() {
                 return Err(KernelError::Operation("File apply has two journal owners".into()));
             }
-            let binding: FileJournalBinding = serde_json::from_value(binding.clone())?;
             let field = |name: &str| input[name].as_str().ok_or_else(|| KernelError::Operation(format!("File {name} is missing")));
             let workspace = field("workspaceId")?;
             let root = field("rootId")?;
             let operation = field("operationId")?;
-            if binding.tool.trim().is_empty() || binding.source_mode == varin_runtime::SourceMode::FixedBranch {
-                return Err(KernelError::Operation("Journalled file writes require a tool and a physical source".into()));
-            }
+            let (tool, before_owner) = match &binding {
+                JournalBinding::Thread(binding) => {
+                    if binding.tool.trim().is_empty() || binding.source_mode == varin_runtime::SourceMode::FixedBranch {
+                        return Err(KernelError::Operation("Journalled file writes require a tool and a physical source".into()));
+                    }
+                    (binding.tool.as_str(), &binding.before_owner_id)
+                }
+                JournalBinding::External(binding) => ("acp_write", &binding.before_owner_id),
+            };
             let expected: Value = serde_json::from_str(field("expectedJson")?)?;
             Self::validate_recovery_state(&expected, "before")?;
             // A committed intent owns its before-image. Replay checks its unchanged
             // argument hash in file.apply, after the original temporary owner was consumed.
             if self.operation_get(&json!({"operationId":operation}))?.is_null() {
-                match (expected["objectHash"].as_str(), binding.before_owner_id.as_ref()) {
+                match (expected["objectHash"].as_str(), before_owner.as_ref()) {
                     (Some(hash), Some(owner)) => self.validate_object_owners(workspace, &grant.grant_id,
                         &BTreeMap::from([(owner.clone(), hash.to_owned())]))?,
                     (None, None) => {},
                     _ => return Err(KernelError::Authorization("File before-image must belong to the original captured object owner".into())),
                 }
             }
-            let turn = self.prepare_journal_turn(workspace, root, &binding.anchor, binding.source_mode, grant)?;
+            let turn = match &binding {
+                JournalBinding::Thread(binding) => self.prepare_journal_turn(workspace, root, &binding.anchor, binding.source_mode, grant)?,
+                JournalBinding::External(binding) => self.prepare_external_journal_turn(workspace, root, binding, grant)?,
+            };
             let mut journalled = input.clone();
             journalled["__recoveryTurn"] = turn;
-            journalled["__recoveryBeforeOwner"] = json!(binding.before_owner_id);
-            journalled["__recoveryTool"] = json!(binding.tool);
+            journalled["__recoveryBeforeOwner"] = json!(before_owner);
+            journalled["__recoveryTool"] = json!(tool);
             journalled["__artifactGrantId"] = json!(grant.grant_id);
             return Ok(Some(journalled));
         }
@@ -64,6 +91,33 @@ impl Storage {
         journalled["__recoveryTurn"]=turn;
         journalled["__recoveryTool"]=json!("integrate_child");
         Ok(Some(journalled))
+    }
+
+    fn prepare_external_journal_turn(
+        &mut self, workspace: &str, root_id: &str, binding: &ExternalFileJournalBinding, grant: &Grant,
+    ) -> Result<Value, KernelError> {
+        if !binding.turn_id.starts_with("external-turn:") || grant.external_transport_id.is_none()
+            || grant.thread_id.as_deref() != Some(&binding.conversation_id)
+        {
+            return Err(KernelError::Authorization("External file journal requires its original conversation and execution".into()));
+        }
+        let root = self.admitted_file_root(root_id, grant)?;
+        let conversation = json!({"kind":"external","conversationId":binding.conversation_id});
+        let file_target = json!({"kind":"physical","workspaceId":workspace,"conversationId":binding.conversation_id,"rootId":root_id,
+            "canonicalRoot":root.canonical_root,"executionWorkspaceId":root.execution_workspace_id});
+        let execution = &binding.turn_id;
+        let checkpoint = format!("recovery.checkpoint:{workspace}:{execution}");
+        if let Some(turn) = self.recovery_turn_value(workspace, execution)? {
+            if turn["conversation"] != conversation || turn["userEntryId"] != *execution || turn["fileTarget"] != file_target {
+                return Err(KernelError::Operation("External file journal scope changed".into()));
+            }
+        } else {
+            self.recovery_turn_start(&json!({"operationId":format!("recovery-turn-start:{workspace}:{execution}"),
+                "workspaceId":workspace,"executionId":execution,"conversation":conversation,"userEntryId":execution,
+                "workerId":"external-acp","activeWriterScopes":[],"provenance":"caused-by","fileTarget":file_target}), &grant.grant_id)?;
+        }
+        Ok(json!({"workspaceId":workspace,"executionId":execution,"checkpointId":checkpoint,
+            "conversation":conversation,"fileTarget":file_target}))
     }
 
     pub(super) fn prepare_journal_turn(
@@ -125,11 +179,19 @@ impl Storage {
                 .ok_or_else(|| KernelError::Storage("journal before-state missing".into()))?,
         )?;
         Self::validate_recovery_state(&before, "before")?;
+        if turn["conversation"]["kind"] == "external" {
+            self.conn.execute("UPDATE recovery_turns SET status='pending',revision=revision+1 WHERE workspace_id=?1 AND execution_id=?2 AND status='ready'",params![workspace,execution])?;
+            self.conn.execute("UPDATE recovery_checkpoints SET state='pending' WHERE workspace_id=?1 AND id=?2 AND state='ready'",params![workspace,checkpoint])?;
+        }
         let existing:Option<(String,Option<String>)>=self.conn.query_row("SELECT before_json,after_json FROM recovery_changes WHERE workspace_id=?1 AND checkpoint_id=?2 AND path=?3",params![workspace,checkpoint,path],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((_, after)) = &existing {
-            if after.as_ref().is_none_or(|after| {
-                serde_json::from_str::<Value>(after).ok().as_ref() != Some(&before)
-            }) {
+            let continuous = match after {
+                Some(after) if intent["textChoice"].is_boolean() =>
+                    super::text_commit::same_content(&serde_json::from_str(after)?, &serde_json::from_value(before.clone())?),
+                Some(after) => serde_json::from_str::<Value>(after)? == before,
+                None => false,
+            };
+            if !continuous {
                 self.conn.execute("UPDATE recovery_turns SET status='incomplete',failure_json=?3,unrecorded_resource_ids_json=json_insert(unrecorded_resource_ids_json,'$[#]',?4),revision=revision+1 WHERE workspace_id=?1 AND execution_id=?2",params![workspace,execution,json!({"code":"checkpoint-incomplete","message":"The file changed outside its controlled turn journal","retryable":false}).to_string(),path])?;
             }
         } else {
@@ -208,6 +270,15 @@ impl Storage {
         self.conn.execute(
             "UPDATE recovery_checkpoints SET changed_path_count=changed_path_count+?3,byte_length=byte_length+?4,revision=revision+1 WHERE workspace_id=?1 AND id=?2",
             params![workspace,checkpoint,new.0-old.0,new.1-old.1])?;
+        if turn["conversation"]["kind"] == "external" {
+            self.conn.execute(
+                "UPDATE recovery_turns SET status='ready',revision=revision+1 WHERE workspace_id=?1 AND checkpoint_id=?2 AND status='pending'
+                 AND NOT EXISTS(SELECT 1 FROM recovery_changes WHERE workspace_id=?1 AND checkpoint_id=?2 AND after_json IS NULL)",
+                params![workspace,checkpoint])?;
+            self.conn.execute(
+                "UPDATE recovery_checkpoints SET state=(SELECT status FROM recovery_turns WHERE workspace_id=?1 AND checkpoint_id=?2)
+                 WHERE workspace_id=?1 AND id=?2",params![workspace,checkpoint])?;
+        }
         Ok(())
     }
 }
@@ -280,8 +351,7 @@ mod tests {
         };
         let first = write(&mut storage, "write-1", "B", &anchor);
         let first_attachment=storage.operation_get(&json!({"operationId":"write-1"})).unwrap()["result"]["attachment"].clone();
-        assert_eq!(first_attachment["byteLength"],1);
-        let first_reference=first_attachment["ref"].as_str().expect("applied write produces a fixed attachment").to_owned();
+        assert!(first_attachment.is_null(), "workspace writes only pin attachments on explicit delivery");
         let again = storage
             .file_mutate(
                 "workspace",
@@ -321,13 +391,10 @@ mod tests {
             changes["changes"][1]["before"]["objectHash"],
             json!(format!("sha256-{}", hex::encode(Sha256::digest(b"D"))))
         );
-        let original_record=storage.domain_record_get(&json!({"workspaceId":"workspace","recordId":first_reference}),"actor").unwrap();
-        let original_hash=original_record["references"][0]["objectHash"].as_str().unwrap().to_owned();
-        assert_eq!(fs::read(super::object_path(&storage.root,&original_hash).unwrap()).unwrap(),b"B");
+        let final_hash = changes["changes"][0]["after"]["objectHash"].as_str().unwrap().to_owned();
         drop(storage);
         let storage = Storage::open(&root.join("storage"), "host").unwrap();
-        assert_eq!(storage.domain_record_get(&json!({"workspaceId":"workspace","recordId":first_reference}),"actor").unwrap(),original_record);
-        assert_eq!(fs::read(super::object_path(&storage.root,&original_hash).unwrap()).unwrap(),b"B");
+        assert_eq!(fs::read(super::object_path(&storage.root,&final_hash).unwrap()).unwrap(),b"D");
         assert_eq!(
             storage
                 .recovery_turn_value("workspace", "run:input-1")

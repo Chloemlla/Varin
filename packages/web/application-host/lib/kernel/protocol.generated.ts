@@ -661,6 +661,7 @@ export interface ModelReferenceRegisterParams {
 export interface ModelReferenceResolveParams {
   kind: ModelReferenceKind;
   reference: string;
+  holderRunId?: string;
 }
 
 export interface ModelReferenceTargetParams {
@@ -5276,8 +5277,15 @@ export interface KernelFileJournalBinding {
   beforeOwnerId?: string;
 }
 
+export interface KernelExternalFileJournalBinding {
+  conversationId: string;
+  turnId: string;
+  beforeOwnerId?: string;
+}
+
 export interface KernelFileApplyParams {
   journalBinding?: KernelFileJournalBinding;
+  externalJournalBinding?: KernelExternalFileJournalBinding;
   operationId: string;
   workspaceId: string;
   reservationOperationId?: string;
@@ -5871,7 +5879,7 @@ export interface KernelPinReadParams {
   pageSize?: number;
 }
 
-export type RecoveryConversation = {kind:"thread";threadId:string;branchId:string};
+export type RecoveryConversation = {kind:"thread";threadId:string;branchId:string} | {kind:"external";conversationId:string};
 
 export interface KernelFileRecoveryParams {
   workspaceId: string;

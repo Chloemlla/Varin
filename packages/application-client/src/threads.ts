@@ -170,6 +170,8 @@ export interface ThreadResolvedSource {
   path: string;
 }
 export interface ThreadSourcesAPI {
+  /** Names the writable location for a directory import without replacing a running Source. */
+  directoryImportTarget?(identity: ThreadIdentity, request: { key: string; source?: ThreadSource | null }, signal?: AbortSignal): Promise<ThreadPreparedSource>;
   /** Confirm the default for subsequent native work. A conflict requires a fresh branch view. */
   setDefault?(identity: ThreadIdentity, request: { expectedRevision: number; source: ThreadSource | null }, signal?: AbortSignal): Promise<import('@varin/protocol').BranchWorkspace>;
   /** Metadata only from the current branch Source or an explicitly prepared replacement. */
@@ -650,7 +652,7 @@ export interface ThreadsAPI {
   list(options?: ThreadListOptions, signal?: AbortSignal): Promise<ThreadSummary[]>;
   /** Complete native attention metadata; never hydrates history, arguments or request bodies. */
   attention(signal?: AbortSignal): Promise<ThreadAttentionSnapshot>;
-  /** One Catalog command; an uncertain retry retains its key, patch and original revision. */
+  /** Retry with the original key and patch. Model-only choices apply to the current Thread; metadata edits check the original revision. */
   update(input: ThreadUpdate): Promise<ThreadSummary>;
   /** Hide this Thread and close fresh user admission. Existing work and its resources continue. */
   delete(input: ThreadDelete): Promise<ThreadSummary>;

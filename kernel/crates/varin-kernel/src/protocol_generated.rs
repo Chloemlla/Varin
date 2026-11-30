@@ -544,6 +544,7 @@ pub(crate) struct ModelReferenceRegisterParams {
 pub(crate) struct ModelReferenceResolveParams {
     pub(crate) kind: varin_runtime::catalog::model_references::ReferenceKind,
     pub(crate) reference: String,
+    pub(crate) holder_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2658,6 +2659,7 @@ pub(crate) struct KernelFileCaptureBatchParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct KernelFileApplyParams {
     pub(crate) journal_binding: Option<KernelFileJournalBinding>,
+    pub(crate) external_journal_binding: Option<KernelExternalFileJournalBinding>,
     pub(crate) operation_id: String,
     pub(crate) workspace_id: String,
     pub(crate) reservation_operation_id: Option<String>,
@@ -4555,6 +4557,14 @@ pub(crate) struct KernelFileJournalBinding {
     pub(crate) anchor: RecoveryAnchor,
     pub(crate) source_mode: varin_runtime::SourceMode,
     pub(crate) tool: String,
+    pub(crate) before_owner_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct KernelExternalFileJournalBinding {
+    pub(crate) conversation_id: String,
+    pub(crate) turn_id: String,
     pub(crate) before_owner_id: Option<String>,
 }
 
