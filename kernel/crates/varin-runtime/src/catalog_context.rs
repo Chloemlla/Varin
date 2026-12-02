@@ -475,6 +475,7 @@ impl Catalog {
                     .path()
                     .ok_or_else(|| RuntimeError::Invalid("Catalog has no database".into()))?
                     .into(),
+                readers: self.read_connections.clone(),
                 _publication: self.content.begin_publication(),
             })
         };
@@ -636,6 +637,7 @@ pub struct ContextRead {
     kind: ContextReadKind,
     reuse_allowed: bool,
     database: std::path::PathBuf,
+    readers: std::sync::Arc<super::reads::ReadConnections>,
     _publication: crate::content::ContentPublication,
 }
 
@@ -695,6 +697,7 @@ impl ContextRead {
         let Self {
             kind,
             database,
+            readers,
             _publication,
             reuse_allowed,
         } = self;
@@ -735,10 +738,7 @@ impl ContextRead {
             .as_mut()
             .and_then(|reuse| reuse.prefix.take())
             .filter(|prefix| prefix.identity == identity);
-        let database = Connection::open_with_flags(
-            database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let database = readers.checkout(&database, owner_generation)?;
         let trusted_receipts =
             super::memory::trusted_memory_receipts(&database, &content, &thread_id)?;
         let memory = memory
@@ -847,6 +847,7 @@ impl ContextRead {
                 }
             }
         };
+        drop(database);
         for metadata in suffix.history {
             let item = content.hydrate_history(metadata)?;
             prefix

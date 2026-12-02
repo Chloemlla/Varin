@@ -333,6 +333,7 @@ pub struct Catalog {
     content: crate::content::ContentStore,
     resource_admission: std::sync::Arc<crate::resource_admission::ResourceAdmission>,
     nested_tools: std::sync::Arc<crate::nested_tools::NestedTools>,
+    live_tool_bindings: std::sync::Arc<tool_content::LiveToolBindings>,
     _owner: Option<std::sync::Arc<File>>,
     database_path: std::path::PathBuf,
     epoch: u64,
@@ -341,6 +342,7 @@ pub struct Catalog {
     event_observers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::sync::mpsc::SyncSender<()>>>>,
     attention_cache: attention::AttentionCache,
     context_inspections: context_inspection::InspectionCache,
+    read_connections: std::sync::Arc<reads::ReadConnections>,
 }
 impl Catalog {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -392,6 +394,7 @@ impl Catalog {
             content,
             resource_admission,
             nested_tools: std::sync::Arc::new(crate::nested_tools::NestedTools::default()),
+            live_tool_bindings: Default::default(),
             _owner: Some(std::sync::Arc::new(owner)),
             database_path,
             epoch,
@@ -399,6 +402,7 @@ impl Catalog {
             event_observers: Default::default(),
             attention_cache: Default::default(),
             context_inspections: Default::default(),
+            read_connections: Default::default(),
             plan_cursor_key: {
                 let mut key = [0; 32];
                 key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -2179,6 +2183,9 @@ pub mod policy_switch;
 
 impl Drop for Catalog {
     fn drop(&mut self) {
+        if self._owner.is_some() {
+            self.read_connections.close();
+        }
         self.content.cancel_collection();
     }
 }

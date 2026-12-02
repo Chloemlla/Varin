@@ -44,13 +44,39 @@ pub(crate) const CATALOG_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS metadata (ke
      CREATE INDEX IF NOT EXISTS domain_records_thread ON domain_records(workspace_id, thread_id, record_type);
      CREATE INDEX IF NOT EXISTS domain_record_refs_hash ON domain_record_refs(object_hash);";
 
-pub(crate) const CATALOG_USER_VERSION: i64 = 16;
+pub(crate) const LEGACY_CATALOG_USER_VERSION: i64 = 16;
+pub(crate) const TYPED_METADATA_USER_VERSION: i64 = 17;
+pub(crate) const METADATA_ROOTS_USER_VERSION: i64 = 18;
+pub(crate) const CATALOG_USER_VERSION: i64 = 19;
+pub(crate) const WORKSPACE_METADATA_SCHEMA: &str =
+    "CREATE TABLE workspace_file_metadata (
+        node_hash TEXT PRIMARY KEY REFERENCES trie_nodes(hash) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('binding', 'inode', 'directory', 'links')),
+        payload BLOB NOT NULL
+    )";
+
+// Only private filesystem receipts can resolve these aliases. The replacement
+// root is owned by its branch or pins, so an alias never retains a tree by itself.
+pub(crate) const WORKSPACE_METADATA_ROOTS_SCHEMA: &str =
+    "CREATE TABLE workspace_metadata_roots (
+        old_root TEXT PRIMARY KEY,
+        root_hash TEXT NOT NULL REFERENCES trie_nodes(hash) ON DELETE CASCADE
+    );
+    CREATE INDEX workspace_metadata_roots_target ON workspace_metadata_roots(root_hash)";
 
 // Rebuildable query accelerators do not change stored records or their format.
 // Root admission must visit pending file work, not every historical pipe write.
 // Run retirement addresses that Run's grants, excluding the unrelated Host-read
 // ledger from its index and from the shared Storage control path.
 pub(crate) const CATALOG_QUERY_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS recovery_turns_conversation ON recovery_turns(workspace_id, conversation_json);
+    CREATE INDEX IF NOT EXISTS recovery_turns_pending ON recovery_turns(workspace_id, run_id, checkpoint_id)
+    WHERE run_id<>'' AND session_id IS NULL
+      AND (settled_at IS NULL OR json_extract(CASE WHEN json_valid(failure_json) THEN failure_json END,'$.message')='Original input work is not settled');
+    CREATE INDEX IF NOT EXISTS domain_records_type_state ON domain_records(record_type, state, record_id);
+    CREATE INDEX IF NOT EXISTS domain_records_legacy_session ON domain_records(workspace_id, record_type) WHERE session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS source_authority_grant ON domain_records(json_extract(payload_json,'$.result.grantId')) WHERE record_type='source.authority';
+    CREATE INDEX IF NOT EXISTS source_authority_run ON domain_records(json_extract(payload_json,'$.result.scope.runId')) WHERE record_type='source.authority';
     CREATE INDEX IF NOT EXISTS experiment_recovery_attempts ON domain_records(workspace_id,record_id)
     WHERE record_type='experiment.attempt' AND (state IN ('submitted','queued','running','stopping')
       OR (state IN ('completed','failed','cancelled') AND
@@ -93,6 +119,8 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "root_blobs",
     "root_parents",
     "trie_nodes",
+    "workspace_file_metadata",
+    "workspace_metadata_roots",
 ];
 
 pub(crate) const REQUIRED_INDEXES: &[&str] = &[
@@ -114,9 +142,12 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "recovery_turns_workspace",
     "revisions_root",
     "root_blobs_blob",
+    "workspace_metadata_roots_target",
 ];
 
 pub(crate) const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+    ("workspace_file_metadata", &["node_hash", "kind", "payload"]),
+    ("workspace_metadata_roots", &["old_root", "root_hash"]),
     (
         "process_records",
         &[

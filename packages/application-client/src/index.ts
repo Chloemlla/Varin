@@ -9,6 +9,7 @@ export * from "./chat-memory.js";
 export * from "./chat-layout.js";
 export * from "./speech-models.js";
 export * from "./settings-catalog.js";
+export { createSettingsHttpClient } from './settings-http.js';
 export { AGENT_PROFILE_CONFIG_SCHEMA, HARNESS_MODEL_BINDING_SCHEMA } from "./settings-value-schemas.js";
 export { settingsSearchTranslations } from './settings-search-translations.js';
 export * from "./thread-history.js";
@@ -81,6 +82,7 @@ export * from './managed-terminal.js';
 export type { NativeResourceManagementCommand, ProjectTrustSnapshot } from './resource-management.js';
 
 export * from './git-http.js';
+export * from './workspace-http.js';
 export * from './project-git.js';
 
 export * from './git-integration.js';

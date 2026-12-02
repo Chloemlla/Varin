@@ -351,6 +351,10 @@ export class KernelScopedClient {
     return this.owner.fileApply(params, this.grant, signal);
   }
 
+  fileWriteText(params: KernelMethodParams['file.writeText'], signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.owner.fileWriteText(params, this.grant, signal);
+  }
+
   fileMkdir(params: KernelMethodParams["file.mkdir"], signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.owner.fileMkdir(params, this.grant, signal);
   }
@@ -479,6 +483,10 @@ export class KernelScopedClient {
 
   recoveryTurnGet(params: KernelMethodParams["recovery.turn.get"], signal?: AbortSignal): Promise<Record<string, unknown> | null> {
     return this.owner.recoveryTurnGet(params, this.grant, signal);
+  }
+
+  recoveryPendingTurnRuns(params: KernelMethodParams["recovery.turn.pending"], signal?: AbortSignal): Promise<{ runIds: string[] }> {
+    return this.owner.recoveryPendingTurnRuns(params, this.grant, signal);
   }
 
   recoveryTurnSettle(params: KernelMethodParams["recovery.turn.settle"], signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -702,6 +710,7 @@ export class KernelClient {
   private readonly resourceBridge: ResourceBridge;
   private readonly fileObservationBridge: FileObservationBridge;
   private readonly planBridge: PlanBridge;
+  private readonly reverseCallConsumers = new Map<string, { consume(value: unknown): boolean }>();
   private readonly issuedGrants = new Map<string, KernelGrantHandle>();
   private readonly policyBridge: AgentPolicyBridge;
   private readonly driverBridge: AgentDriverBridge;
@@ -769,6 +778,13 @@ export class KernelClient {
     this.credentialBridge = new CredentialBridge(() => this.epoch,
       response => this.write(response),
       () => this.failAll(new KernelClientError({ code: "credential-channel-failed", message: "Private credential channel failed", retryable: false }), true));
+    for (const bridge of [
+      this.modelProtocolBridge, this.managedSourceBridge, this.credentialBridge, this.fileObservationBridge,
+      this.resourceBridge, this.contextBridge, this.memoryBridge, this.planBridge, this.languageBridge,
+      this.toolBridge, this.policyBridge, this.driverBridge,
+    ]) {
+      for (const kind of bridge.frameKinds) this.reverseCallConsumers.set(kind, bridge);
+    }
   }
 
   get isReady(): boolean { return this.started && !this.closed; }
@@ -1190,7 +1206,7 @@ export class KernelClient {
         pending?.release();
         return;
       }
-      if (this.modelProtocolBridge.consume(response) || this.managedSourceBridge.consume(response) || this.credentialBridge.consume(response) || this.fileObservationBridge.consume(response) || this.resourceBridge.consume(response) || this.contextBridge.consume(response) || this.memoryBridge.consume(response) || this.planBridge.consume(response) || this.languageBridge.consume(response) || this.toolBridge.consume(response) || this.policyBridge.consume(response) || this.driverBridge.consume(response)) return;
+      if (this.reverseCallConsumers.get(response.kind)?.consume(response)) return;
       if (response.kind === "runtime-event") {
         const eventEpoch = this.epoch ?? (this.starting && response.stream === 'durable' ? this.transport?.kernelEpoch : null);
         if (response.v !== KERNEL_PROTOCOL_VERSION || response.kernelEpoch !== eventEpoch
@@ -1605,6 +1621,10 @@ export class KernelClient {
     return this.requestRaw<Record<string, unknown>>("file.apply", params, { signal, grant });
   }
 
+  async fileWriteText(params: KernelMethodParams['file.writeText'], grant: KernelGrantHandle, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.requestRaw<Record<string, unknown>>('file.writeText', params, { signal, grant });
+  }
+
   async fileMkdir(params: KernelMethodParams["file.mkdir"], grant: KernelGrantHandle, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.requestRaw<Record<string, unknown>>("file.mkdir", params, { signal, grant });
   }
@@ -1895,6 +1915,10 @@ export class KernelClient {
 
   async recoveryTurnGet(params: KernelMethodParams["recovery.turn.get"], grant: KernelGrantHandle, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
     return this.requestRaw<Record<string, unknown> | null>("recovery.turn.get", params, { signal, grant });
+  }
+
+  async recoveryPendingTurnRuns(params: KernelMethodParams["recovery.turn.pending"], grant: KernelGrantHandle, signal?: AbortSignal): Promise<{ runIds: string[] }> {
+    return this.requestRaw<{ runIds: string[] }>("recovery.turn.pending", params, { signal, grant });
   }
 
   async recoveryTurnSettle(params: KernelMethodParams["recovery.turn.settle"], grant: KernelGrantHandle, signal?: AbortSignal): Promise<Record<string, unknown>> {

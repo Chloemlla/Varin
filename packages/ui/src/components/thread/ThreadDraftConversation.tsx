@@ -1,10 +1,11 @@
-import { prepareQuotedFiles } from '@/lib/agent-runtime/quoteAttachments';
+import { prepareExternalDraft } from '@/lib/agent-runtime/prepareExternalDraft';
+import { captureDraftReceipt, submitDraftOnce } from '@/lib/agent-runtime/draftSubmission';
 import { freezeDraftContentReferences, insertDraftMarker, acknowledgeDraftMarkers, draftAttachmentImageReferences } from '@/lib/agent-editor/contentReferences';
 import { DraftContentReferences } from './DraftContentReferences';
 import { draftImageReferences } from '@/lib/images/references';
 import { externalAttachmentSupported } from './externalAttachments';
-import { selectComposerFile, removeComposerFile } from '@/components/chat/composer/submit/fileSelections';
-import { ComposerSelectedFiles } from './ComposerSelectedFiles';
+import { selectComposerFile } from '@/components/chat/composer/submit/fileSelections';
+import { DraftAttachmentTray } from './DraftAttachmentTray';
 import { composerInputReferences } from '@/components/chat/composer/submit/references';
 import React from 'react';
 import { createExternalAgentsHttpAPI, ExternalAgentError } from '@varin/application-client';
@@ -26,12 +27,9 @@ import { useProjectsStore } from '@/stores/useProjectsStore';
 import { projectModelSettingsId } from '@/lib/projectResolution';
 import { WorkOverviewControl } from './WorkOverviewControl';
 import { DraftPresetChips } from '@/components/chat/DraftPresetChips';
-import { ImageAttachmentStrip } from '@/components/chat/composer/ImageAttachmentStrip';
 import type { ComposerEditorHandle } from '@/components/chat/composer/editor/ComposerEditor';
-import { removeDraftFile, attachmentImageReferences, selectThreadFiles, prepareDraftFiles } from '@/lib/agent-runtime/fileAttachments';
-import { ThreadFileDrafts } from './ThreadAttachments';
-import { removeDraftImage, updateDraftImage } from '@/components/chat/composer/imageAttachments';
-import { prepareDraftMarkerImages, hasDraftInlineImages, convertDraftMarkerImagesToFiles } from '@/lib/agent-runtime/draftImages';
+import { selectThreadFiles } from '@/lib/agent-runtime/fileAttachments';
+import { hasDraftInlineImages, convertDraftMarkerImagesToFiles } from '@/lib/agent-runtime/draftImages';
 import { ActiveEditorSuggestion } from '@/components/conversation/ActiveEditorSuggestion';
 import { EditorContextAttachmentChips } from '@/components/workbench/EditorContextAttachmentChips';
 import { getEditorContextAttachmentsRevision, listEditorContextAttachments, subscribeEditorContextAttachments } from '@/lib/agent-editor/attachments';
@@ -40,7 +38,7 @@ import { appendInlineComments } from '@/lib/messages/inlineComments';
 import { sendThreadDraft } from '@/lib/agent-runtime/sendThreadDraft';
 import { subscribeVarinEvents } from '@/lib/varinEvents';
 import { setThreadComposerModel } from '@/lib/agent-runtime/threadComposerModel';
-import { threadHostKey } from '@/stores/useThreadStore';
+import { externalComposerKey, threadHostKey } from '@/stores/useThreadStore';
 import { EMPTY_THREAD_DRAFT, useThreadDraftStore, type DraftSourceSelection, type ThreadFirstSend } from '@/stores/useThreadDraftStore';
 import { useInlineCommentDraftStore } from '@/stores/useInlineCommentDraftStore';
 import { useUIStore } from '@/stores/useUIStore';
@@ -254,7 +252,7 @@ export function ThreadDraftConversation({ api, draftKey, handoff }: { api: Threa
           const owner = generation;
           const current = () => mounted.current && currentDraft.current === draftKey && owner === getRuntimeEndpointGeneration();
           externalSending.current = true; setExternalBusy(true); setError(undefined); setExternalFailure(undefined);
-          void (async () => {
+          void submitDraftOnce('external-first', draftKey, async () => {
             const externalApi = createExternalAgentsHttpAPI(owner);
             const ready = await prepare();
             if (!ready || !current()) return;
@@ -262,26 +260,24 @@ export function ThreadDraftConversation({ api, draftKey, handoff }: { api: Threa
             const conversation = ready.conversation;
             if (hasDraftInlineImages(draft) && !ready.capabilities.images) throw new Error(t('external.imagesUnsupported'));
             if (draft.files?.some(file => !externalAttachmentSupported(ready.capabilities, file))) throw new Error(t('external.filesUnsupported'));
-            const attachments = draft.externalInput ? [] : await prepareDraftFiles(draftKey, draft.files ?? [], `external:${conversation.id}`,
-              (file, signal) => externalApi.uploadAttachment(conversation.id, { key: file.uploadKey ?? file.id, filename: file.filename, mimeType: file.mimeType, data: file.data }, signal));
-            if (!current()) return;
-            const quotedFiles = draft.externalInput ? {} : await prepareQuotedFiles({ ...freezeDraftContentReferences(draft), attachments: attachments.map(({ ref }) => ({ ref })), attachmentImageReferences: { ...draftAttachmentImageReferences(draft), ...attachmentImageReferences(draft.files ?? [], attachments).attachmentImageReferences } }, undefined, input => externalApi.uploadAttachment(conversation.id, input), api, draft.markerObjects);
-            if (!current()) return;
-            const request = draft.externalInput ?? { key: crypto.randomUUID(), text: projectEditorContextAttachments(appendInlineComments(draft.text, inlineDrafts), editorContext), ...quotedFiles,
-              images: (await prepareDraftMarkerImages(draft, api)).map(image => ({ data: image.data, mimeType: image.mimeType, reference: image.reference })), ...externalSessionInput(normalizeExternalSessionChoice(externalChoice, ready.capabilities), ready.capabilities) };
-            if (!current()) return;
-            const captured = draft.externalInputSnapshot ?? { editorText: draft.text, markerObjectIds: draft.markerObjects?.map(object => object.id), markerOccurrenceIds: draft.references?.map(reference => reference.id), images: draft.images, fileIds: draft.files?.map(file => file.id) };
+            const prepared = await prepareExternalDraft({
+              draft, draftKey, conversationId: conversation.id, api: externalApi, nativeReader: api, isCurrent: current,
+              text: projectEditorContextAttachments(appendInlineComments(draft.text, inlineDrafts), editorContext),
+              selection: externalSessionInput(normalizeExternalSessionChoice(externalChoice, ready.capabilities), ready.capabilities),
+            });
+            if (!prepared) return;
+            const { request, captured } = prepared;
             patch({ externalInput: request, externalInputSnapshot: captured });
             await externalApi.send(conversation.id, request.key, request);
             if (!current()) return;
             await useExternalAgentStore.getState().refresh();
             if (current()) {
               const current = useThreadDraftStore.getState().drafts[draftKey];
-              useThreadDraftStore.getState().patch(`external-draft:${owner}:${conversation.id}`, { externalModels: { ...current?.externalModels, [draft.harnessId!]: externalChoice.model ?? '' }, externalOptions: { ...current?.externalOptions, [draft.harnessId!]: { thinking: externalChoice.thinking, mode: externalChoice.mode, config: externalChoice.config } },
+              useThreadDraftStore.getState().patch(externalComposerKey(owner, conversation.id), { externalModels: { ...current?.externalModels, [draft.harnessId!]: externalChoice.model ?? '' }, externalOptions: { ...current?.externalOptions, [draft.harnessId!]: { thinking: externalChoice.thinking, mode: externalChoice.mode, config: externalChoice.config } },
                 ...(current ? acknowledgeDraftMarkers(current, captured.editorText, captured.markerObjectIds, captured.markerOccurrenceIds, captured) : {}) });
               useExternalAgentStore.getState().select(conversation.id); useThreadDraftStore.getState().remove(draftKey);
             }
-          })().catch(error => { if (current()) {
+          }).catch(error => { if (current()) {
             if (error instanceof ExternalAgentError && error.status >= 400 && error.status < 500 && error.code !== 'host_changed' && error.code !== 'input_changed') patch({ externalInput: undefined, externalInputSnapshot: undefined });
             setExternalFailure(error);
           } }).finally(() => { if (current()) { externalSending.current = false; setExternalBusy(false); } });
@@ -290,9 +286,9 @@ export function ThreadDraftConversation({ api, draftKey, handoff }: { api: Threa
         try {
         const settings = useUIStore.getState();
         const request: ThreadFirstSend = draft.firstSend ?? { key: crypto.randomUUID(), status: 'sending',
-          ...composerInputReferences(draft.text, draft.references, referenceScope), editorText: draft.text, text: projectEditorContextAttachments(appendInlineComments(draft.text, inlineDrafts), editorContext), ...freezeDraftContentReferences(draft),
+          ...captureDraftReceipt(draft), ...composerInputReferences(draft.text, draft.references, referenceScope), text: projectEditorContextAttachments(appendInlineComments(draft.text, inlineDrafts), editorContext), ...freezeDraftContentReferences(draft),
           images: draft.images, imageObjects: draft.markerObjects, files: draft.files ?? [], directoryImportIds, selectedAttachments: draft.selectedAttachments, referenceScope, model: model!, ...(!draft.botId ? { agent: { profileId: null, workFocus } } : {}), workspacePath: draft.workspacePath, sourceSelection: draft.sourceSelection, sourceDisabled: draft.sourceDisabled,
-          attachmentImageReferences: draftAttachmentImageReferences(draft), editorContext, inlineContext, markerObjectIds: draft.markerObjects?.map(object => object.id), markerOccurrenceIds: draft.references?.filter(reference => reference.target.kind === 'quote' || reference.target.kind === 'image').map(reference => reference.id),
+          attachmentImageReferences: draftAttachmentImageReferences(draft), editorContext, inlineContext,
           ...(draft.goalArmed && draft.text.trim() ? { goalObjective: draft.text.trim(), ...(settings.sessionGoalDefaultBudgetEnabled ? { goalBudget: settings.sessionGoalDefaultBudget } : {}) } : {}),
         };
         tapHaptic();
@@ -348,12 +344,8 @@ export function ThreadDraftConversation({ api, draftKey, handoff }: { api: Threa
             <EditorContextAttachmentChips threadKey={draftKey} /><DraftContentReferences draftKey={draftKey} locked={locked} />
             {inlineDrafts.map(item => <Button key={item.id} type="button" size="sm" variant="outline" disabled={locked}
               onClick={() => { for (const bucket of inlineContext) useInlineCommentDraftStore.getState().acknowledgeDrafts(bucket.key, [item]); }}>{item.fileLabel} · {item.startLine}–{item.endLine} ×</Button>)}
-            <ImageAttachmentStrip key={draftKey} images={draft.images} removeLabel={t('chat.fileAttachment.actions.removeImage')}
-              onUpdate={locked ? undefined : (index,image)=>updateDraftImage(draftKey,index,image)}
-              onReference={locked ? undefined : insertImageReference}
-              onRemove={locked ? undefined : index => removeDraftImage(draftKey, index)} />
-            <ComposerSelectedFiles files={draft.selectedAttachments} locked={sending} onRemove={id => removeComposerFile(draftKey, id)} />
-          <ThreadFileDrafts draftKey={draftKey} onReference={insertImageReference} files={draft.files} locked={locked} onRemove={id => removeDraftFile(draftKey, id)} />
+            <DraftAttachmentTray draftKey={draftKey} images={draft.images} files={draft.files} selectedFiles={draft.selectedAttachments}
+              selectionLocked={sending} locked={locked} onReference={insertImageReference} />
             {readingFiles && <p role="status">{t('chat.fileAttachment.uploading')}</p>}
           </div>
         </ThreadComposer>

@@ -5,6 +5,8 @@ import {sameRecoveryFileTarget} from '../recovery/file-target.js';
 import { randomUUID } from "node:crypto";
 import type {
   RecoveryConversation,
+  WorkspaceRecoveryCheckpointPage,
+  WorkspaceRecoveryCheckpointQuery,
   WorkspaceRecoveryCheckpointSummary,
   WorkspaceRecoveryEntryBindingResult,
   WorkspaceRecoveryEntryTarget,
@@ -189,14 +191,16 @@ export class KernelRecoveryContentStore implements RecoveryFileStore {
       owners.add(captured.ownerId);
       this.owners.set(key, owners);
     }
-    return { path: captured.path, state: captured.state };
+    return { path: captured.path, state: captured.state, ...(captured.textFormat ? { textFormat: captured.textFormat } : {}) };
   }
 
-  async applyState(identity: RecoveryIdentity, _root: string, relativePath: string, state: RecoveryState, options: {reservationOperationId?:string} = {}): Promise<void> {
+  async applyState(identity: RecoveryIdentity, _root: string, relativePath: string, state: RecoveryState,
+    options: Parameters<RecoveryFileStore['applyState']>[4] = {}): Promise<RecoveryState> {
     const result = await (await this.resources(identity)).applyStateDetailed(identity, relativePath, state, options);
     if (result.status === "conflict") {
       throw new Error(`Kernel file apply conflicted after resource admission: ${relativePath}`);
     }
+    return result.state;
   }
 
   async assertApplyState(identity: RecoveryIdentity, relativePath: string, state: RecoveryState): Promise<void> {
@@ -399,22 +403,32 @@ export class KernelRecoveryStore {
   }
 
   async listCheckpoints(workspaceId: string, refresh = true): Promise<WorkspaceRecoveryCheckpointSummary[]> {
-    if (refresh) await this.refreshCheckpoints?.(workspaceId);
+    return (await this.readCheckpointPage({ workspaceId }, refresh)).checkpoints;
+  }
+
+  async pendingCheckpointRuns(workspaceId: string): Promise<string[]> {
     const client = await this.metadata(workspaceId);
-    const result: WorkspaceRecoveryCheckpointSummary[] = [];
-    let cursor: number | undefined;
+    return (await client.recoveryPendingTurnRuns({ workspaceId })).runIds;
+  }
+
+  async readCheckpointPage(input: WorkspaceRecoveryCheckpointQuery, refresh = true): Promise<WorkspaceRecoveryCheckpointPage> {
+    if (refresh) await this.refreshCheckpoints?.(input.workspaceId);
+    const client = await this.metadata(input.workspaceId);
+    const checkpoints: WorkspaceRecoveryCheckpointSummary[] = [];
+    const limit = input.limit ?? Infinity;
+    let cursor = input.cursor;
     do {
       const value = await client.recoveryCheckpointList({
-        workspaceId,
-        pageSize: 512,
+        workspaceId: input.workspaceId,
+        pageSize: Math.min(512, limit - checkpoints.length),
         ...(cursor === undefined ? {} : { cursor }),
       });
       if (Array.isArray(value.checkpoints)) {
-        result.push(...value.checkpoints.map((item) => this.summary(asObject(item))));
+        checkpoints.push(...value.checkpoints.map((item) => this.summary(asObject(item))));
       }
       cursor = typeof value.nextCursor === "number" ? value.nextCursor : undefined;
-    } while (cursor !== undefined);
-    return result.sort((a, b) => b.sequence - a.sequence);
+    } while (cursor !== undefined && checkpoints.length < limit);
+    return { checkpoints, nextCursor: cursor ?? null };
   }
 
   async createNamedCheckpoint(workspaceId: string, name: string): Promise<WorkspaceRecoveryCheckpointSummary> {

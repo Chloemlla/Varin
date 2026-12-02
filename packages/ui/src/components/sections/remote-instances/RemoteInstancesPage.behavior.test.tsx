@@ -44,6 +44,9 @@ vi.mock('@/components/ui/dialog', () => ({ Dialog: ({ open, children }: React.Pr
   DialogContent: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogHeader: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogTitle: ({ children }: React.PropsWithChildren) => <h2>{children}</h2>, DialogDescription: ({ children }: React.PropsWithChildren) => <p>{children}</p>,
 }));
 import { RemoteInstancesPage } from './RemoteInstancesPage';
+import { SshConnectionLogs } from './SshConnectionLogs';
+import { useSshConnectionActions } from './useSshConnectionActions';
+import type { DesktopSshInstance, DesktopSshInstanceStatus } from '@/lib/desktopSsh';
 
 let root: Root, container: HTMLDivElement;
 const existing: DesktopHostsConfig = { hosts: [{ id: 'kept', label: 'Existing resource', url: 'https://existing.example', apiUrl: 'https://existing.example' }], defaultHostId: 'kept', initialHostChoiceCompleted: false };
@@ -63,6 +66,82 @@ beforeEach(() => {
   container = document.createElement('div'); document.body.append(container); root = createRoot(container);
 });
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
+
+it('lets another connection work while the first connects and drops an old Host port retry', async () => {
+  const owner = new AbortController();
+  let failFirst!: (error: Error) => void;
+  const connect = vi.fn((id: string) => id === 'first'
+    ? new Promise<void>((_, reject) => { failFirst = reject; })
+    : Promise.resolve());
+  const upsertInstance = vi.fn(async () => {});
+  const confirm = vi.fn(() => true);
+  vi.stubGlobal('confirm', confirm);
+  const transport = { connect, disconnect: vi.fn(async () => {}), retry: vi.fn(async () => {}), upsertInstance };
+  function Controls({ id }: { id: string }) {
+    const actions = useSshConnectionActions({ id } as DesktopSshInstance, null, owner.signal, transport);
+    return <button onClick={actions.primary} disabled={actions.primaryBlocked}>Connect</button>;
+  }
+
+  await act(async () => root.render(<Controls id="first" />));
+  await act(async () => button('Connect').click());
+  expect(button('Connect').disabled).toBe(true);
+  await act(async () => root.render(<Controls id="second" />));
+  expect(button('Connect').disabled).toBe(false);
+  await act(async () => button('Connect').click());
+  expect(connect.mock.calls).toEqual([['first'], ['second']]);
+  await act(async () => {
+    owner.abort();
+    failFirst(new Error('Address already in use'));
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(upsertInstance).not.toHaveBeenCalled();
+});
+
+it('lets a visible cancellation supersede the pending connect and its port retry', async () => {
+  let failConnect!: (error: Error) => void;
+  const connect = vi.fn(() => new Promise<void>((_, reject) => { failConnect = reject; }));
+  const disconnect = vi.fn(async () => {});
+  const upsertInstance = vi.fn(async () => {});
+  const confirm = vi.fn(() => true);
+  vi.stubGlobal('confirm', confirm);
+  const signal = new AbortController().signal;
+  const transport = { connect, disconnect, retry: vi.fn(async () => {}), upsertInstance };
+  function Controls({ connecting }: { connecting: boolean }) {
+    const status = connecting ? { phase: 'forwarding' } as DesktopSshInstanceStatus : null;
+    const actions = useSshConnectionActions({ id: 'one' } as DesktopSshInstance, status, signal, transport);
+    return <button onClick={actions.primary} disabled={actions.primaryBlocked}>Action</button>;
+  }
+
+  await act(async () => root.render(<Controls connecting={false} />));
+  await act(async () => button('Action').click());
+  await act(async () => root.render(<Controls connecting />));
+  expect(button('Action').disabled).toBe(false);
+  await act(async () => button('Action').click());
+  expect(disconnect).toHaveBeenCalledWith('one');
+  await act(async () => failConnect(new Error('Address already in use')));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(upsertInstance).not.toHaveBeenCalled();
+});
+
+it('reads SSH logs once on open and discards a pending result when the connection owner changes', async () => {
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  let finishOldRead!: (lines: string[]) => void;
+  const readOld = vi.fn(() => new Promise<string[]>(resolve => { finishOldRead = resolve; }));
+  const readNew = vi.fn(async () => ['new owner output']);
+  const clear = vi.fn(async () => {});
+  const open = () => button('settings.remoteInstances.page.actions.logs').click();
+
+  await act(async () => root.render(<SshConnectionLogs key="old" connectionId="same-id" label="Old Host" readLogs={readOld} clearLogs={clear} />));
+  await act(async () => open());
+  expect(readOld).toHaveBeenCalledExactlyOnceWith('same-id');
+
+  await act(async () => root.render(<SshConnectionLogs key="new" connectionId="same-id" label="New Host" readLogs={readNew} clearLogs={clear} />));
+  expect(container.querySelector('aside')).toBeNull();
+  await act(async () => open());
+  await act(async () => finishOldRead(['old owner output']));
+  expect(readNew).toHaveBeenCalledExactlyOnceWith('same-id');
+  expect(container.querySelector('pre')?.textContent).toBe('new owner output');
+});
 
 it('cannot replace an unread Host connection collection, then preserves the loaded baseline on add', async () => {
   let finish!: (value: DesktopHostsConfig) => void;
@@ -124,4 +203,20 @@ it.each(['http://192.168.5.2:57123', null])('copies the Host-reported LAN addres
   }
   await act(async () => button('settings.common.actions.copyAll').click());
   expect(fixture.copy).toHaveBeenLastCalledWith(expect.stringMatching(/^varin:\/\/connect\?/));
+});
+
+it('revokes the selected Host’s desktop client without clearing this desktop’s credentials', async () => {
+  const revokeClient = vi.fn(async () => ({ revoked: true }));
+  fixture.runtimeAPIs.mockReturnValue({
+    clientAuth: {
+      listClients: async () => [{ id: 'remote-desktop', label: 'Their desktop', clientKind: 'desktop-local' }],
+      listPendingPairings: async () => [],
+      revokeClient,
+    },
+  });
+  await act(async () => root.render(<RemoteInstancesPage view="access" />));
+  expect(container.textContent).not.toContain('settings.remoteInstances.clientAuth.state.thisDevice');
+  await act(async () => button('settings.remoteInstances.clientAuth.actions.revoke').click());
+  expect(revokeClient).toHaveBeenCalledWith('remote-desktop');
+  expect(container.textContent).not.toContain('Client IPC must not be used');
 });

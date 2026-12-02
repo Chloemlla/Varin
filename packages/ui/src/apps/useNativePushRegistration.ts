@@ -1,9 +1,12 @@
 import React from 'react';
+import { getRuntimeEndpointGeneration, getRuntimeKey } from '@varin/application-client';
 
 import { getRegisteredRuntimeAPIs } from '@/lib/runtime-api/registry';
 import { getClientPlatform } from '@/lib/platform';
 import { useThreadStore } from '@/stores/useThreadStore';
 import { useUIStore } from '@/stores/useUIStore';
+import { threadDeepLinkHostKey } from './threadDeepLinkNavigation';
+import { readMobileSecret, removeMobileSecret, writeMobileSecret } from './mobileSecureStorage';
 
 /**
  * Registers the native push token with the connected server so the app can
@@ -51,11 +54,27 @@ const isNativePushAvailable = async (): Promise<boolean> => {
   return (await support.getAvailability()).available;
 };
 
+const pending = new Map<string, Promise<void>>();
+
+function updateRegistration(key: string, work: (tokens: Set<string>) => Promise<void>) {
+  const update = (pending.get(key) ?? Promise.resolve()).then(async () => {
+    const stored = await readMobileSecret('push', key);
+    if (stored === undefined) return;
+    const tokens: unknown = stored === null ? [] : JSON.parse(stored);
+    if (!Array.isArray(tokens) || !tokens.every(token => typeof token === 'string')) return;
+    await work(new Set<string>(tokens));
+  }).catch(() => undefined).finally(() => {
+    if (pending.get(key) === update) pending.delete(key);
+  });
+  pending.set(key, update);
+}
+
 export const useNativePushRegistration = (options: { enabled: boolean }): void => {
   const { enabled } = options;
   const hostKey = useThreadStore(state => state.hostKey);
   const nativeNotificationsEnabled = useUIStore((state) => state.nativeNotificationsEnabled);
-  const lastTokenRef = React.useRef<string | null>(null);
+  const generation = getRuntimeEndpointGeneration();
+  const registrationKey = JSON.stringify([getRuntimeKey(), hostKey]);
 
   React.useEffect(() => {
     if (!enabled || !nativeNotificationsEnabled || !isNativePushPlatform()) {
@@ -63,6 +82,7 @@ export const useNativePushRegistration = (options: { enabled: boolean }): void =
     }
 
     let disposed = false;
+    const isCurrent = () => !disposed && generation === getRuntimeEndpointGeneration() && hostKey === useThreadStore.getState().hostKey;
     const cleanup: Array<() => void> = [];
 
     void import('@capacitor/push-notifications')
@@ -79,37 +99,41 @@ export const useNativePushRegistration = (options: { enabled: boolean }): void =
           return;
         }
 
-        const registrationHandle = await PushNotifications.addListener('registration', (token) => {
-          if (disposed || hostKey !== useThreadStore.getState().hostKey) return;
-          lastTokenRef.current = token.value;
-          const apis = getRegisteredRuntimeAPIs();
-          void apis?.push?.registerApnsToken?.({
-            token: token.value,
-            hostKey,
-            platform: getClientPlatform(),
-            environment: getApnsEnvironment(),
+        const listen = async (handle: Promise<{ remove(): Promise<void> }>) => {
+          const listener = await handle;
+          if (disposed) await listener.remove();
+          else cleanup.push(() => void listener.remove());
+        };
+        await listen(PushNotifications.addListener('registration', (token) => {
+          if (!isCurrent()) return;
+          updateRegistration(registrationKey, async tokens => {
+            if (!isCurrent()) return;
+            if (!tokens.has(token.value)) {
+              // Record the intent before POST. The Host may accept it even if
+              // the mobile connection drops before the response comes back.
+              tokens.add(token.value);
+              if (!await writeMobileSecret('push', registrationKey, JSON.stringify([...tokens]))) return;
+            }
+            if (!isCurrent()) return;
+            await getRegisteredRuntimeAPIs()?.push?.registerApnsToken?.({
+              token: token.value,
+              hostKey: threadDeepLinkHostKey(hostKey),
+              platform: getClientPlatform(),
+              environment: getApnsEnvironment(),
+            });
           });
-        });
+        }));
 
-        const registrationErrorHandle = await PushNotifications.addListener('registrationError', (error) => {
+        if (!isCurrent()) return;
+        await listen(PushNotifications.addListener('registrationError', (error) => {
           console.warn('[Push] APNs registration error:', error);
-        });
+        }));
 
         // Note: notification-tap handling lives in the deep-link layer (`useDeepLinkSource`
         // in deepLinkNavigation), registered unconditionally so cold-launch taps aren't lost
         // while disconnected.
 
-        await PushNotifications.register().catch(() => undefined);
-
-        if (disposed) {
-          void registrationHandle.remove();
-          void registrationErrorHandle.remove();
-          return;
-        }
-        cleanup.push(
-          () => void registrationHandle.remove(),
-          () => void registrationErrorHandle.remove(),
-        );
+        if (isCurrent()) await PushNotifications.register();
       })
       .catch(() => undefined);
 
@@ -117,17 +141,34 @@ export const useNativePushRegistration = (options: { enabled: boolean }): void =
       disposed = true;
       cleanup.forEach((remove) => remove());
     };
-  }, [enabled, nativeNotificationsEnabled, hostKey]);
+  }, [enabled, nativeNotificationsEnabled, hostKey, generation, registrationKey]);
 
-  // When notifications are turned off, drop the token from the server so it stops
-  // pushing to this device. (Separate from the register effect so a transient
-  // disconnect doesn't unregister.)
+  // Reconcile on the original connection after an offline preference change,
+  // a cold launch, or when the connection becomes reachable again.
   React.useEffect(() => {
-    if (nativeNotificationsEnabled) return;
-    const token = lastTokenRef.current;
-    if (!token) return;
-    lastTokenRef.current = null;
-    const apis = getRegisteredRuntimeAPIs();
-    void apis?.push?.unregisterApnsToken?.({ token });
-  }, [nativeNotificationsEnabled]);
+    if (!enabled || nativeNotificationsEnabled || !isNativePushPlatform()) return;
+    let disposed = false;
+    const isCurrent = () => !disposed && generation === getRuntimeEndpointGeneration() && hostKey === useThreadStore.getState().hostKey;
+    const reconcile = () => updateRegistration(registrationKey, async tokens => {
+      if (!isCurrent() || !tokens.size) return;
+      const initialSize = tokens.size;
+      for (const token of tokens) {
+        if (!isCurrent()) break;
+        const removed = await getRegisteredRuntimeAPIs()?.push?.unregisterApnsToken?.({ token }).catch(() => null);
+        if (removed?.ok) tokens.delete(token);
+      }
+      if (tokens.size === initialSize) return;
+      if (tokens.size) await writeMobileSecret('push', registrationKey, JSON.stringify([...tokens]));
+      else await removeMobileSecret('push', registrationKey);
+    });
+    const foreground = () => { if (document.visibilityState === 'visible') reconcile(); };
+    reconcile();
+    window.addEventListener('online', reconcile);
+    document.addEventListener('visibilitychange', foreground);
+    return () => {
+      disposed = true;
+      window.removeEventListener('online', reconcile);
+      document.removeEventListener('visibilitychange', foreground);
+    };
+  }, [enabled, nativeNotificationsEnabled, hostKey, generation, registrationKey]);
 };

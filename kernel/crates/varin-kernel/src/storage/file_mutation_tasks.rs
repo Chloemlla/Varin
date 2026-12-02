@@ -4,7 +4,7 @@ use super::file_effects::Control;
 #[cfg(test)]
 use super::file_effects::Local;
 use super::file_mutations::{
-    located_edits, fixed_read_namespace, read_version, FileWriteMode, TextMutation,
+    located_edits, fixed_read_namespace, read_version, FileWriteArgs, FileWriteMode, TextMutation,
 };
 use super::file_resource_leases::{canonical_lease_path, FileLeaseRequest};
 use super::file_resources::{
@@ -12,7 +12,26 @@ use super::file_resources::{
 };
 use super::*;
 use crate::model::CanonicalFileLeaseResource;
+use std::borrow::Cow;
 use varin_runtime::catalog::journal::JournalAnchor;
+
+struct DocumentWrite {
+    expected_revision: Option<String>,
+    encoding: Option<String>,
+    default_encoding: Option<String>,
+    edits: Option<Vec<crate::text::Edit>>,
+    max_read_bytes: Option<u64>,
+}
+
+impl DocumentWrite {
+    fn matches(&self, state: &FileState) -> bool {
+        match (&self.expected_revision, state) {
+            (None, FileState::Missing) => true,
+            (Some(revision), _) => super::file_resources::matches_document_revision(state, revision),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Task {
@@ -22,6 +41,7 @@ pub(crate) struct Task {
     operation: String,
     mutation: Arc<TextMutation>,
     grant: Grant,
+    authority: Arc<super::authority_store::FileAuthority>,
     journal: Option<JournalAnchor>,
     source_mode: varin_runtime::SourceMode,
     baseline: Option<crate::tools::FixedFileSource>,
@@ -31,6 +51,7 @@ pub(crate) struct Task {
     text_policy:Option<crate::text::Policy>,
     text_branch:Option<String>,
     live_root: Option<varin_runtime::catalog::launches::LiveRoot>,
+    document: Option<Arc<DocumentWrite>>,
 }
 impl Task {
     pub(crate) fn with_text_branch(mut self,branch:Option<String>)->Self{self.text_branch=branch;self}
@@ -62,26 +83,17 @@ impl Task {
     }
     fn authorize(&self, s: &Storage) -> Result<Grant, KernelError> {
         self.check()?;
-        let grant = s.load_grant(&self.grant.grant_id)?;
-        if grant.state != crate::model::GrantState::Active
-            || grant.kernel_epoch != self.grant.kernel_epoch
-        {
-            return Err(KernelError::Authorization(
-                "Original text mutation grant is no longer active".into(),
-            ));
-        }
-        require_capability(&grant, "file.apply")?;
-        let root = s.admitted_file_root(&self.root.root_id, &grant)?;
+        let grant = self.authority.grant()?;
+        let root = s.admitted_file_root(&self.root.root_id, grant)?;
         if root.canonical_root != self.root.canonical_root
             || root.owning_workspace_id != self.workspace
             || root.execution_workspace_id != self.root.execution_workspace_id
-            || !path_allowed(&grant, self.mutation.path())
         {
             return Err(KernelError::Authorization(
                 "Original text mutation source changed".into(),
             ));
         }
-        Ok(grant)
+        Ok(grant.clone())
     }
     pub(crate) fn run(
         &self,
@@ -167,57 +179,76 @@ impl Task {
                 return Err(KernelError::Authorization("Canonical file resource changed after admission".into()));
             }
             let proof=canonical.clone();
-            let waiting=self.control(owner,move |t,s|{
-                let grant=t.authorize(s)?;
-                let paths=vec![FileLeaseResource{path:t.mutation.path().into(),subtree:false}];
-                let params=parse_file_params(&json!({"workspaceId":t.workspace,"rootId":t.root.root_id,"leaseId":t.lease,
-                    "resources":[{"path":t.mutation.path(),"scope":"exact"}]}))?;
-                s.queue_worker_file_lease(FileLeaseRequest{params,resources:paths,canonical_resources:vec![proof]},&grant,t.cancellation.clone())
-            })?;
-            waiting.recv().map_err(|_|KernelError::Storage("File lease owner disconnected".into()))??;
+            if self.document.is_some() {
+                self.control(owner,move |t,s| {
+                    let grant=t.authorize(s)?;
+                    s.retain_host_file_lease(&grant,&t.root.root_id,&proof,&t.lease)
+                })?;
+            } else {
+                let waiting=self.control(owner,move |t,s|{
+                    let grant=t.authorize(s)?;
+                    let paths=vec![FileLeaseResource{path:t.mutation.path().into(),subtree:false}];
+                    let params=parse_file_params(&json!({"workspaceId":t.workspace,"rootId":t.root.root_id,"leaseId":t.lease,
+                        "resources":[{"path":t.mutation.path(),"scope":"exact"}]}))?;
+                    s.queue_worker_file_lease(FileLeaseRequest{params,resources:paths,canonical_resources:vec![proof]},&grant,t.cancellation.clone())
+                })?;
+                waiting.recv().map_err(|_|KernelError::Storage("File lease owner disconnected".into()))??;
+            }
             retained=true;
             self.check()?;
             let current=resolve_admitted_resource(&self.root,self.mutation.path(),&self.grant,false)?;
             if canonical_lease_path(current.absolute)? != canonical.absolute {
                 return Err(KernelError::Authorization("Queued mutation path changed physical identity".into()));
             }
-            let request_hash=hash_json(&json!(["text-mutation-v1",self.grant.grant_id,self.workspace,self.root.root_id,self.operation,&*self.mutation]))?;
-            let prior=self.control(owner,|t,s|{t.authorize(s)?;s.operation_get(&json!({"operationId":t.operation}))})?;
-            if !prior.is_null(){
-                let receipt=&prior["result"];
-                let stored=receipt["__nativeRequestHash"].as_str().or_else(||receipt["intent"]["__nativeRequestHash"].as_str());
-                if prior["kind"]!="file.apply" || stored!=Some(request_hash.as_str()){
-                    return Err(KernelError::Operation("mutation operation identity was reused with different arguments".into()));
+            let request_hash=if self.document.is_some(){ self.operation.clone() }
+                else { hash_json(&json!(["text-mutation-v1",self.grant.grant_id,self.workspace,self.root.root_id,self.operation,&*self.mutation]))? };
+            let prior = self.control(owner, |t,s| { t.authorize(s)?; s.stored_operation(&t.operation) })?;
+            if let Some(prior) = prior {
+                if self.document.is_some() {
+                    // The Documents receipt reader can reconcile this original
+                    // operation under a new Host grant, including legacy writes.
+                    return Ok(json!({"status":"existing"}));
                 }
-                if prior["state"]=="committed"{
-                    let receipt=receipt.clone();
-                    return self.control(owner,move |t,s|{let committed=s.operation_get(&json!({"operationId":t.operation}))?;s.mutation_receipt(if committed["state"]=="committed"{committed["result"].clone()}else{receipt},&t.root.root_id,t.mutation.path())});
+                let record = prior.file()?.filter(|record| prior.kind == "file.apply" && record.journal().hash() == Some(request_hash.as_str()))
+                    .ok_or_else(|| KernelError::Operation("mutation operation identity was reused with different arguments".into()))?;
+                if prior.state == "committed" {
+                    return Storage::mutation_receipt(record, &self.root.root_id, self.mutation.path());
                 }
-                if prior["state"]!="started"{return Err(KernelError::Operation("mutation journal state cannot be replayed".into()));}
-                let mut intent=receipt["intent"].clone();intent["leaseId"]=json!(self.lease);
+                if prior.state != "started" {return Err(KernelError::Operation("mutation journal state cannot be replayed".into()));}
+                // Preserve the original digest spelling during execution replay.
+                let mut intent = record.into_wire()?["intent"].take();
+                intent["leaseId"] = json!(self.lease);
                 *dispatched=true;
                 let effect=self.control(owner,move |t,s|s.prepare_file_effect("file.apply",&intent,&t.authorize(s)?,t.cancellation.clone()))?;
                 let receipt=effect.run_borrowed(owner)?;
-                return self.control(owner,move |t,s|{let committed=s.operation_get(&json!({"operationId":t.operation}))?;s.mutation_receipt(if committed["state"]=="committed"{committed["result"].clone()}else{receipt},&t.root.root_id,t.mutation.path())});
+                return self.control(owner, move |t,s| s.finished_mutation_receipt(&t.operation, receipt, &t.root.root_id, t.mutation.path()));
             }
-            if self.mutation.read_version().is_empty() {
+            if self.document.is_none() && self.mutation.read_version().is_empty() {
                 match fs::symlink_metadata(&resource.absolute) {
                     Ok(_) => return Ok(json!({"path":self.mutation.path(),"status":"conflict",
-                        "reason":if matches!(&*self.mutation,TextMutation::Write(args)if args.mode==Some(FileWriteMode::Create)){"create_target_exists"}else{"read_version_required"}})),
+                        "reason":"create_target_exists"})),
                     Err(error) if error.kind()==io::ErrorKind::NotFound => {},
                     Err(error) => return Err(error.into()),
                 }
             }
             let reader=self.control(owner,|t,s|{
                 let grant=t.authorize(s)?;
-                s.prepare_retained_mutation_read(&json!({"rootId":t.root.root_id,"path":t.mutation.path(),"offset":0,"raw":true,"leaseId":t.lease}),&grant,t.cancellation.clone(),t.mutation.read_version(),t.journal.is_some())
+                let max=t.document.as_ref().and_then(|document|document.max_read_bytes);
+                s.prepare_retained_mutation_read(&json!({"rootId":t.root.root_id,"path":t.mutation.path(),"offset":0,"raw":true,"leaseId":t.lease,"maxReadBytes":max}),&grant,t.cancellation.clone(),t.mutation.read_version(),t.journal.is_some())
             })?;
             let mut prepared=reader.run()?;
             let previous=prepared.bytes.take();
             let before_identity=prepared.identity.take();
             let expected=prepared.state.clone();
             self.control(owner,move |t,s|s.finish_file_read(&reader,Ok(prepared),&t.authorize(s)?))?;
-            let current_version=super::file_mutations::observation_version(Some(self.mutation.read_version()),&self.root.root_id,self.mutation.path(),&expected)?;
+            let current_version=if let Some(document)=&self.document {
+                if !document.matches(&expected) {
+                    return Ok(json!({"status":"conflict"}));
+                }
+                String::new()
+            } else {
+                super::file_mutations::observation_version(Some(self.mutation.read_version()),&self.root.root_id,self.mutation.path(),&expected)?
+            };
             if let TextMutation::Write(args)=&*self.mutation {
                 let missing=matches!(expected,FileState::Missing);
                 if (args.mode==Some(FileWriteMode::Create)&&!missing)||(args.mode==Some(FileWriteMode::Replace)&&missing){
@@ -225,8 +256,10 @@ impl Task {
                         "reason":if missing{"replace_target_missing"}else{"create_target_exists"}}));
                 }
             }
-            let mut version_matches=if self.mutation.read_version().is_empty(){matches!(expected,FileState::Missing)}else{self.mutation.raw_read_version()==current_version};
-            if !version_matches && !self.mutation.read_version().is_empty(){
+            let mut version_matches=self.document.is_some() || if self.mutation.read_version().is_empty() {
+                matches!(expected,FileState::Missing)
+            } else { self.mutation.raw_read_version()==current_version };
+            if self.document.is_none() && !version_matches && !self.mutation.read_version().is_empty(){
                 if let Some(baseline)=&self.baseline {
                     let original=self.control(owner,|t,s|{
                         t.authorize(s)?;let base=t.baseline.as_ref().expect("fixed mutation baseline");
@@ -255,7 +288,7 @@ impl Task {
             }
             if !version_matches {
                 return Ok(json!({"path":self.mutation.path(),"status":"conflict","readVersion":current_version,
-                    "reason":if self.mutation.read_version().is_empty(){"read_version_required"}else{"read_version_changed"}}));
+                    "reason":if self.mutation.read_version().is_empty(){"create_target_exists"}else{"read_version_changed"}}));
             }
             let mode=match &expected{
                 FileState::Missing=>None,FileState::RegularFile{mode,..}=>*mode,
@@ -267,24 +300,29 @@ impl Task {
                     return Err(KernelError::Operation("sourceFormat differs from the original read interpretation; read again with the requested encoding".into()));
                 }
             }
-            let text_receipts=self.control(owner,|t,s| Ok(s.text_format_for_path(&t.authorize(s)?,&t.root,t.mutation.path())))?;
+            let text_receipts=if self.document.is_some(){Default::default()}else{
+                self.control(owner,|t,s| s.text_format_for_path(&t.authorize(s)?,&t.root,t.mutation.path()))?
+            };
             let receipt_format=match &expected { FileState::RegularFile { object_hash, .. } => text_receipts.format(self.mutation.path(),object_hash), _ => None };
-            let decoded=previous.as_deref().map(|bytes|crate::text::decode(bytes,self.mutation.read_encoding().or_else(||self.mutation.source_format().map(|f|f.encoding.as_str())).or_else(||receipt_format.map(|f|f.encoding.as_str())).or_else(||self.text_policy.as_ref().and_then(|p|p.encoding(self.mutation.path()))),self.text_policy.as_ref().and_then(|p|p.default_for(self.mutation.path())))).transpose().map_err(crate::text::Failure::kernel)?;
-            let empty_format=if previous.is_none(){Some(crate::text::decode(&[],self.text_policy.as_ref().and_then(|p|p.encoding(self.mutation.path())),self.text_policy.as_ref().and_then(|p|p.default_for(self.mutation.path()))).map_err(crate::text::Failure::kernel)?.1)}else{None};
-            let mut source_format=decoded.as_ref().map(|(_,format)|format.clone()).or_else(||empty_format.clone());
+            let fallback_encoding=self.document.as_ref().and_then(|d|d.encoding.as_deref()).or_else(||self.text_policy.as_ref().and_then(|p|p.encoding(self.mutation.path())));
+            let default_encoding=self.document.as_ref().and_then(|d|d.default_encoding.as_deref()).or_else(||self.text_policy.as_ref().and_then(|p|p.default_for(self.mutation.path())));
+            let decoded=previous.as_deref().map(|bytes|crate::text::decode(bytes,self.mutation.read_encoding().or_else(||self.mutation.source_format().map(|f|f.encoding.as_str())).or_else(||receipt_format.map(|f|f.encoding.as_str())).or(fallback_encoding),default_encoding)).transpose().map_err(crate::text::Failure::kernel)?;
+            let empty_format=if previous.is_none() && self.document.is_none(){Some(crate::text::decode(&[],fallback_encoding,default_encoding).map_err(crate::text::Failure::kernel)?.1)}else{None};
+            let mut source_format=decoded.as_ref().map(|(_,format)|format.clone()).or(empty_format);
             if let (Some(actual),Some(observed))=(&mut source_format,self.mutation.source_format().or(receipt_format)) {
                 actual.source.clone_from(&observed.source);
             }
-            let source_format=source_format.as_ref();
+            let source_format=if self.document.is_some(){self.mutation.source_format().or(source_format.as_ref())}else{source_format.as_ref()};
             let (content,edits,normalized)=match &*self.mutation{
-                TextMutation::Write(args)=>(args.content.clone(),None,false),
-                TextMutation::Edit(args)=>{let(content,edits,normalized)=located_edits(decoded.as_ref().map(|(text,_)|text.as_ref()).ok_or_else(||KernelError::Operation("cannot edit a missing file".into()))?,&args.edits)?;(content,Some(edits),normalized)}
+                TextMutation::Write(args)=>(Cow::Borrowed(args.content.as_str()),None,false),
+                TextMutation::Edit(args)=>{let(content,edits,normalized)=located_edits(decoded.as_ref().map(|(text,_)|text.as_ref()).ok_or_else(||KernelError::Operation("cannot edit a missing file".into()))?,&args.edits)?;(Cow::Owned(content),Some(edits),normalized)}
             };
-            if content.contains('\0'){return Err(KernelError::Operation("text mutation content must not contain NUL bytes".into()));}
-            let (content,format)=crate::text::serialize_decoded(&content,previous.as_deref(),decoded.as_ref(),source_format,self.mutation.target_format(),normalized,edits.as_deref()).map_err(crate::text::Failure::kernel)?;
+            if self.document.is_none() && content.contains('\0'){return Err(KernelError::Operation("text mutation content must not contain NUL bytes".into()));}
+            let (normalized,edits)=self.document.as_ref().map_or((normalized,edits.as_deref()),|d|(true,d.edits.as_deref()));
+            let (content,format)=crate::text::serialize_decoded(&content,previous.as_deref(),decoded.as_ref(),source_format,self.mutation.target_format(),normalized,edits).map_err(crate::text::Failure::kernel)?;
             let hash=format!("sha256-{}", hex::encode(Sha256::digest(&content)));
             let direct = self.root.native.is_none() && (before_identity.is_some() || matches!(expected, FileState::Missing))
-                && !self.grant.capabilities.contains("recovery.maintenance");
+                && (self.document.is_some() || !self.grant.capabilities.contains("recovery.maintenance"));
             let content_owner = if self.journal.is_some() || !direct {
                 let id = self.retain_content(owner,&content,&hash,"text-content")?;
                 provisional.push(id.clone());
@@ -320,34 +358,45 @@ impl Task {
             let intent = super::text_commit::TextIntent {
                 file:super::text_commit::TextFile { operation:self.operation.clone(), path:self.mutation.path().to_owned(),
                     lease:self.lease.clone(), target:target.clone(), owner:content_owner },
+                provenance: super::text_commit::TextProvenance {
                 grant:self.grant.grant_id.clone(), epoch:self.grant.kernel_epoch.clone(), request_hash,
-                explicit_encoding:selected_encoding.is_some() || self.mutation.source_format().is_some_and(|f| f.source=="explicit"),
-                original_format:source_format.cloned(), format, conversion, source_mode:self.source_mode,
+                // The Documents settings owner commits explicit encoding preferences.
+                explicit_encoding:self.document.is_none() && (selected_encoding.is_some() || self.mutation.source_format().is_some_and(|f| f.source=="explicit")),
+                original_format:source_format.cloned(), format:format.clone(), conversion:if self.document.is_none(){conversion}else{None}, source_mode:self.source_mode,
                 branch:self.text_branch.clone(), policy_root:self.text_policy.as_ref().and_then(|p|p.root.clone()),
                 recovery:turn.map(|turn|super::text_commit::RecoveryIntent {turn, before_owner,
-                    tool:match &*self.mutation {TextMutation::Write(_)=>"file_write",TextMutation::Edit(_)=>"file_edit"} }),
+                    tool:match &*self.mutation {TextMutation::Write(_)=>"file_write",TextMutation::Edit(_)=>"file_edit"}.into() }),
+                admission: None,
+                },
             };
             self.check()?;
-            let effect=super::file_effects::Task::for_text(&self.storage_root,&self.root,&self.grant,&expected,intent,self.cancellation.clone())?;
+            let effect=super::file_effects::Task::for_text(&self.storage_root,&self.root,self.authority.clone(),&expected,intent,self.cancellation.clone())?;
             *dispatched=true;
             let commit=super::text_commit::TextCommit { before:expected, before_identity, target, bytes:content };
             let receipt=effect.commit_text(owner,commit,&canonical)?;
-            self.control(owner,move |t,s|{let committed=s.operation_get(&json!({"operationId":t.operation}))?;s.mutation_receipt(if committed["state"]=="committed"{committed["result"].clone()}else{receipt},&t.root.root_id,t.mutation.path())})
+            if self.document.is_some() {
+                if receipt["status"] == "conflict" {
+                    return Ok(json!({"status":"conflict"}));
+                }
+                let state: FileState = serde_json::from_str(receipt["stateJson"].as_str()
+                    .ok_or_else(|| KernelError::Storage("Document save returned no file state".into()))?)?;
+                return Ok(json!({"status":"applied","state":state,"format":format}));
+            }
+            self.control(owner, move |t,s| s.finished_mutation_receipt(&t.operation, receipt, &t.root.root_id, t.mutation.path()))
         })).unwrap_or_else(|_|Err(KernelError::Storage("Text mutation worker panicked; inspect its original operation receipt".into())));
         let cleanup = self.control(owner, move |t, s| {
-            // An accepted intent owns its exact target and before-image. Anything
-            // staged before that intent remains this worker's cleanup obligation.
-            let original = s.operation_get(&json!({"operationId":t.operation}));
-            // Lease drainage is unconditional even when reading the receipt fails.
             if retained {
                 s.finish_retained_file_lease(&t.lease);
             }
-            let original = original?;
+            if provisional.is_empty() {
+                return Ok(());
+            }
+            // An accepted intent owns its target and before-image; otherwise
+            // the worker releases the objects it staged.
+            let intent = s.stored_operation(&t.operation)?.filter(|op| op.state == "started")
+                .map(|op| op.file()).transpose()?.flatten();
             for id in provisional {
-                let intent = &original["result"]["intent"];
-                if original["state"] == "started"
-                    && (intent["ownerId"] == id || intent["__recoveryBeforeOwner"] == id)
-                {
+                if intent.as_ref().is_some_and(|record| record.body()["ownerId"] == id || record.journal().before_owner() == Some(id.as_str())) {
                     continue;
                 }
                 let _ = s.release_object_owner(
@@ -365,6 +414,69 @@ impl Task {
     }
 }
 impl Storage {
+    pub(crate) fn prepare_document_write(
+        &self,
+        params: crate::protocol_generated::KernelFileWriteTextParams,
+        grant: &Grant,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<Task, KernelError> {
+        let root = self.admitted_file_root(&params.root_id, grant)?;
+        if root.owning_workspace_id != params.workspace_id {
+            return Err(KernelError::Authorization("Document workspace differs from admitted root".into()));
+        }
+        let path = super::file_resources::resource_path(&root, &params.path, grant, false)?;
+        require_capability(grant, "file.apply")?;
+        if !path_allowed(grant, &path) {
+            return Err(KernelError::Authorization("Document path is outside grant scope".into()));
+        }
+        let invalid = |_| KernelError::Operation("Invalid document edit bounds".into());
+        let edits = params.edits.map(|edits| {
+            edits.into_iter().map(|edit| Ok(crate::text::Edit {
+                start: usize::try_from(edit.start).map_err(invalid)?,
+                end: usize::try_from(edit.end).map_err(invalid)?,
+                text: edit.text,
+            })).collect::<Result<Vec<_>, KernelError>>()
+        }).transpose()?;
+        let max_read_bytes = params.max_read_bytes.map(u64::try_from).transpose()
+            .map_err(|_| KernelError::Operation("Invalid document byte limit".into()))?;
+        let source_mode = if root.native.is_some() { varin_runtime::SourceMode::NativeWorkspace }
+            else { varin_runtime::SourceMode::LiveRoot };
+        Ok(Task {
+            workspace: params.workspace_id,
+            storage_root: self.root.clone(),
+            root,
+            operation: params.operation_id,
+            mutation: Arc::new(TextMutation::Write(FileWriteArgs {
+                path, read_version: String::new(), content: params.content,
+                source_format: params.source_format,
+                target_format: Some(crate::text::TargetFormat {
+                    encoding: params.target_format.encoding,
+                    bom: params.target_format.bom,
+                    line_ending: params.target_format.line_ending,
+                }),
+                mode: None,
+            })),
+            grant: grant.clone(),
+            authority: self.file_authorities.retain(grant)?,
+            journal: None,
+            source_mode,
+            baseline: None,
+            lease: params.lease_id,
+            cancellation,
+            expected_key: None,
+            text_policy: None,
+            text_branch: None,
+            live_root: None,
+            document: Some(Arc::new(DocumentWrite {
+                expected_revision: params.expected_revision.0,
+                encoding: params.encoding,
+                default_encoding: params.default_encoding,
+                edits,
+                max_read_bytes,
+            })),
+        })
+    }
+
     pub(crate) fn prepare_text_mutation(
         &self,
         workspace: &str,
@@ -384,6 +496,9 @@ impl Storage {
             ));
         }
         let normalized = super::file_resources::resource_path(&admitted, mutation.path(), grant, false)?;
+        if !path_allowed(grant, &normalized) {
+            return Err(KernelError::Authorization("Text mutation path is outside grant scope".into()));
+        }
         if mutation.read_version().is_empty()
             && (matches!(mutation, TextMutation::Edit(_))
                 || matches!(mutation,TextMutation::Write(args)if args.mode==Some(FileWriteMode::Replace)))
@@ -395,13 +510,15 @@ impl Storage {
             TextMutation::Write(args) => args.path = normalized,
             TextMutation::Edit(args) => args.path = normalized,
         }
-        let task = Task {
+        require_capability(grant, "file.apply")?;
+        Ok(Task {
             workspace: workspace.into(),
             storage_root: self.root.clone(),
             root: admitted,
             operation: operation.into(),
             mutation: Arc::new(mutation),
             grant: grant.clone(),
+            authority: self.file_authorities.retain(grant)?,
             journal: journal.cloned(),
             source_mode,
             baseline: baseline.cloned(),
@@ -411,8 +528,7 @@ impl Storage {
             text_policy:None,
             text_branch:None,
             live_root: None,
-        };
-        task.authorize(self)?;
-        Ok(task)
+            document: None,
+        })
     }
 }

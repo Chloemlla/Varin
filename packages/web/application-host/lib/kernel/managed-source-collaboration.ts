@@ -5,11 +5,11 @@ import type { ChildSourceHandoff, DelegatedExecution, LaunchSource, UnacceptedCh
 import { sourceToolSchemas, savedSourceLaunch } from './source-launch.js';
 import { KernelWorkingStateRootStore, type KernelStorageAdapter } from './storage-adapter.js';
 import { captureContinuationStage, prepareChildSourceStore, prepareContinuationSourceStore, prepareRefreshedContinuationSourceStore, releaseRefreshScratch, type ChildSourcePreparation } from './child-source-store.js';
-import type { StableSourcePreparationOwners } from '../harness/working-state/source-preparation.js';
+import type { StableSourcePreparationOwners } from '../workspace/working-state/source-preparation.js';
 import { createChildPhysicalCapture } from './child-source-capture.js';
 import { requireNativeWorkspaceBackend } from './native-workspaces.js';
-import type { ManagedSourceClient } from '../harness/managed-remote-client.js';
-import type { ManagedSourceAddress, ManagedSourceLocalScope, ManagedSourceServiceHandler } from '../harness/managed-remote-types.js';
+import type { ManagedSourceClient } from '../resource-nodes/managed-remote-client.js';
+import type { ManagedSourceAddress, ManagedSourceLocalScope, ManagedSourceServiceHandler } from '../resource-nodes/managed-remote-types.js';
 
 type ChildSourcePinCleanup = UnacceptedChildSourcePin & { operation_id:string;parent_run_id:string;parent_thread_id:string };
 

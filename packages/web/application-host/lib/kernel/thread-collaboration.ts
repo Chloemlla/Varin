@@ -12,7 +12,7 @@ import { withManagedChildSource, releaseManagedUnacceptedSource, type ChildSourc
 import { KernelClientError, type KernelClient } from './kernel-client.js';
 import { KernelWorkingStateRootStore, type KernelStorageAdapter } from './storage-adapter.js';
 import type { LiveSourceResolver } from './live-source.js';
-import { type StableSourcePreparationOwners } from '../harness/working-state/source-preparation.js';
+import { type StableSourcePreparationOwners } from '../workspace/working-state/source-preparation.js';
 import { isAbortError, waitWithSignal } from '../cancellation.js';
 import { createChildPhysicalCapture, type ChildPhysicalCapture } from './child-source-capture.js';
 import { requireNativeWorkspaceBackend } from './native-workspaces.js';
@@ -21,7 +21,7 @@ import type { DocumentAuthority } from '../documents/authority.js';
 import type { ContextPreparer } from './thread-context.js';
 import type { AgentRuntimeClient } from './agent-runtime-client.js';
 import type { ChildPreparationProgress, DelegatedExecution, InputResourcePreparation, KernelWorkingResultCandidate, RuntimeEvent, SourceResourceOwner, UnacceptedChildDependencies } from './protocol.generated.js';
-import type { ManagedHostSourceOwner } from '../harness/managed-remote-types.js';
+import type { ManagedHostSourceOwner } from '../resource-nodes/managed-remote-types.js';
 
 export interface ThreadCollaborationOwners {
   prepareProjectSource?: import('./child-project-source.js').ChildProjectSourcePreparer;

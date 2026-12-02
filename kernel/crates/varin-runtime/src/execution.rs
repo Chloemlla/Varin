@@ -298,6 +298,88 @@ pub struct ToolSchema {
     pub output_schema: Option<Value>,
     pub metadata: Option<ToolMetadata>,
 }
+
+impl ToolSchema {
+    /// A request keeps its original wording. Binding its executor compares the
+    /// accepted data and execution semantics, including the declaring service.
+    pub fn same_execution_contract(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.version == other.version
+            && self.requirements == other.requirements
+            && match (&self.metadata, &other.metadata) {
+                (Some(a), Some(b)) => {
+                    a.service_id == b.service_id
+                        && a.service_version == b.service_version
+                        && a.always_declared == b.always_declared
+                        && a.completion == b.completion
+                        && a.operation == b.operation
+                        && a.lifetime == b.lifetime
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && same_schema(&self.schema, &other.schema)
+            && match (&self.output_schema, &other.output_schema) {
+                (Some(a), Some(b)) => same_schema(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+fn same_schema(a: &Value, b: &Value) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    if let (Some(left), Some(right)) = (a.as_array(), b.as_array()) {
+        return left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(left, right)| same_schema(left, right));
+    }
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let annotation = |key: &str| matches!(key, "description" | "title" | "examples" | "$comment");
+    a.iter().all(|(key, value)| {
+        if annotation(key) {
+            return true;
+        }
+        let Some(other) = b.get(key) else {
+            return false;
+        };
+        match key.as_str() {
+            "properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$defs"
+            | "definitions" => match (value.as_object(), other.as_object()) {
+                (Some(l), Some(r)) => {
+                    l.len() == r.len()
+                        && l.iter()
+                            .all(|(name, s)| r.get(name).is_some_and(|t| same_schema(s, t)))
+                }
+                _ => value == other,
+            },
+            "allOf"
+            | "oneOf"
+            | "anyOf"
+            | "prefixItems"
+            | "items"
+            | "additionalItems"
+            | "contentSchema"
+            | "additionalProperties"
+            | "propertyNames"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "unevaluatedProperties"
+            | "unevaluatedItems" => same_schema(value, other),
+            // Literal enum/const values and unknown validation keywords remain exact.
+            _ => value == other,
+        }
+    }) && b.keys().all(|key| annotation(key) || a.contains_key(key))
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSourceRequirement {
@@ -1096,6 +1178,32 @@ pub struct FrozenToolContext {
     pub tools: Arc<Vec<ToolSchema>>,
     pub source: Option<crate::catalog::launches::SourceSelection>,
 }
+impl FrozenToolContext {
+    pub(crate) fn for_model(
+        snapshot: &RequestSnapshot,
+        origin: ToolOrigin,
+        source: Option<crate::catalog::launches::SourceSelection>,
+    ) -> Self {
+        let binding = &snapshot.view.binding;
+        Self {
+            tool_output_visible_bytes: binding.tool_output_visible_bytes,
+            execution_environment: binding.execution_environment.clone(),
+            direct_tools: binding.direct_tools.clone(),
+            child_dispatch: binding.child_dispatch.clone(),
+            resource_activations: binding.resource_activations.clone(),
+            resource_checkpoint_id: binding.resource_checkpoint_id.clone(),
+            run_id: snapshot.view.run_id.clone(),
+            origin,
+            tools: Arc::new(binding.tools.clone()),
+            tool_schema_generation: binding.tool_schema_generation,
+            source,
+        }
+    }
+
+    pub fn selects(&self, schema: &ToolSchema) -> bool {
+        self.tools.iter().any(|selected| selected.same_execution_contract(schema))
+    }
+}
 #[path = "policy_actions.rs"]
 pub mod policy_actions;
 pub use policy_actions::*;
@@ -1132,6 +1240,7 @@ pub trait PreparedToolCall: Send {
         cancel: &CancellationToken,
     ) -> Result<Option<crate::execution_capacity::AdmissionControlGuard>, ExecutionError>;
     fn supports_policy_read(&self, contract: &ToolContract) -> bool;
+    /// Check current authority after resource admission, immediately before dispatch.
     fn authorize(
         &self,
         context: &ToolExecutionContext,
@@ -1515,6 +1624,27 @@ pub trait Persistence: Send + Sync + 'static {
     fn goal_tool_allowed(&self, _c: &ToolExecutionContext) -> Result<bool, ExecutionError> {
         Ok(true)
     }
+    /// Commit dispatch only if the invocation can still run. The production Catalog
+    /// checks Goal and Bot state in its dispatch transaction.
+    fn dispatch_tool(
+        &self,
+        run_id: &str,
+        context: &ToolExecutionContext,
+        epoch: u64,
+        executor_owner: ExecutorOwner,
+    ) -> Result<(), ExecutionError> {
+        if !self.goal_tool_allowed(context)? {
+            return Err(ExecutionError::new("dispatch_cancelled", "Tool dispatch was cancelled"));
+        }
+        self.commit(
+            run_id,
+            epoch,
+            &ExecutionRecord::ToolDispatched {
+                context: context.clone(),
+                executor_owner,
+            },
+        )
+    }
     fn goal_context(
         &self,
         _run: &str,
@@ -1690,6 +1820,14 @@ pub trait Persistence: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Retain the admitted request's immutable binding while this batch can
+    /// call back into Catalog. Other Persistence implementations may load it.
+    fn retain_model_tool_batch(
+        &self, _epoch: u64, _snapshot: &Arc<RequestSnapshot>, _frozen: Arc<FrozenToolContext>,
+    ) -> Result<Option<Arc<crate::catalog::tool_content::LiveToolBindingGuard>>, ExecutionError> {
+        Ok(None)
+    }
+
     /// The durable authority owns and reuses one coordinator across every Run and policy call.
     /// Returning a newly allocated owner would split conflict ordering and execution capacity.
     fn resource_admission(&self) -> Arc<crate::resource_admission::ResourceAdmission>;
@@ -1715,6 +1853,17 @@ pub trait Persistence: Send + Sync + 'static {
         owner_generation: u64,
         record: &ExecutionRecord,
     ) -> Result<(), ExecutionError>;
+
+    /// The engine still holds the immutable request used for this exchange.
+    fn commit_with_request(
+        &self,
+        run_id: &str,
+        owner_generation: u64,
+        record: &ExecutionRecord,
+        _request: Option<&RequestSnapshot>,
+    ) -> Result<(), ExecutionError> {
+        self.commit(run_id, owner_generation, record)
+    }
 }
 
 /// A committed ingress batch carries activation separately from content provenance.
@@ -2858,11 +3007,13 @@ impl<
                             waiting_on: None,
                         },
                     )?;
-                    match self.commit(
-                        &input,
-                        ExecutionRecord::ModelDispatched {
+                    match self.persistence.commit_with_request(
+                        &input.run_id,
+                        input.owner_generation,
+                        &ExecutionRecord::ModelDispatched {
                             request_id: snapshot.view.request_id.clone(),
                         },
+                        Some(&snapshot),
                     ) {
                         Ok(()) => {
                             // The durable checkpoint and its in-memory continuation are consumed
@@ -2939,9 +3090,10 @@ impl<
                     } else {
                         ModelOutcome::Interrupted
                     };
-                    self.commit(
-                        &input,
-                        ExecutionRecord::ModelFinished {
+                    self.persistence.commit_with_request(
+                        &input.run_id,
+                        input.owner_generation,
+                        &ExecutionRecord::ModelFinished {
                             request_id: snapshot.view.request_id.clone(),
                             outcome,
                             finish_reason: result.as_ref().ok().copied(),
@@ -2954,6 +3106,7 @@ impl<
                             usage,
                             failure: result.as_ref().err().cloned(),
                         },
+                        Some(&snapshot),
                     )?;
                     if stopping {
                         continue 'agent;
@@ -3154,26 +3307,20 @@ impl<
     pub(crate) fn execute_batch(
         &self,
         input: &ExecutionInput,
-        snapshot: &RequestSnapshot,
+        snapshot: &Arc<RequestSnapshot>,
         calls: Vec<ToolCall>,
         cancel: &CancellationToken,
         cached: &BTreeMap<String, ToolResult>,
         tools: Option<Arc<dyn ToolExecutor>>,
     ) -> Result<Vec<ToolResult>, ExecutionError> {
-        let frozen = FrozenToolContext { tool_output_visible_bytes: snapshot.view.binding.tool_output_visible_bytes,
-            execution_environment: snapshot.view.binding.execution_environment.clone(),
-            direct_tools: snapshot.view.binding.direct_tools.clone(),
-            child_dispatch: snapshot.view.binding.child_dispatch.clone(),
-            resource_activations: snapshot.view.binding.resource_activations.clone(),
-            resource_checkpoint_id: snapshot.view.binding.resource_checkpoint_id.clone(),
-            run_id: input.run_id.clone(),
-            origin: ToolOrigin::ModelStep {
-                request_id: snapshot.view.request_id.clone(),
-            },
-            tools: Arc::new(snapshot.view.binding.tools.clone()),
-            tool_schema_generation: snapshot.view.binding.tool_schema_generation,
-            source: self.persistence.tool_source(&input.run_id)?,
-        };
+        let frozen = Arc::new(FrozenToolContext::for_model(
+            snapshot,
+            ToolOrigin::ModelStep { request_id: snapshot.view.request_id.clone() },
+            self.persistence.tool_source(&input.run_id)?,
+        ));
+        let _model_tool_batch = self.persistence.retain_model_tool_batch(
+            input.owner_generation, snapshot, frozen.clone(),
+        )?;
         let mut results: Vec<Option<ToolResult>> = calls
             .iter()
             .map(|call| cached.get(&call.call_id).cloned())

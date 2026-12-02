@@ -2,12 +2,9 @@ import {
   app,
   BrowserWindow,
   dialog,
-  ipcMain,
   Menu,
   nativeTheme,
   net as electronNet,
-  Notification,
-  powerMonitor,
   powerSaveBlocker,
   protocol,
   screen,
@@ -15,10 +12,7 @@ import {
   shell,
   webContents,
   type BrowserWindowConstructorOptions,
-  type IpcMainEvent,
-  type IpcMainInvokeEvent,
   type MessageBoxOptions,
-  type OpenDialogOptions,
   type Rectangle,
   type WebContents,
 } from 'electron';
@@ -38,14 +32,13 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import updaterPkg from 'electron-updater';
 import type { UpdateCheckResult } from 'electron-updater';
 import {
-  isVarinDesktopCommand,
   type DesktopHostsConfig as DesktopHostsContract,
+  type DesktopNotificationDelivery,
   type DesktopUpdateProgressEvent,
   type VarinDesktopCommand,
   type VarinDesktopCommandResult,
@@ -58,11 +51,16 @@ import { readHostConnections, writeHostConnections } from '../web/application-ho
 import { createDesktopNetworkFetch } from './harness-network-fetch.js';
 import { createTray, createTrayController, type TrayAction } from './tray.js';
 import { NotificationListener } from './notification-listener.js';
+import { createDesktopNotifications } from './native-notifications.js';
+import { normalizeHostUrl, probeHostWithTimeout, waitForHealth, type HostProbeResult } from './host-probe.js';
 import { routeThreadWindow, runtimeTargetKey, threadMiniChatUrl, threadWindowKey as buildThreadWindowKey } from './thread-window-target.js';
 import { servePackagedUi } from './packaged-ui.js';
 import { rendererRelayStartup, resolveStartupUrlProbePlan, shouldIgnoreLoopbackConnectionLimit } from './startup-url-selection.js';
 import { createStartupSplashHtml } from './startup-splash.js';
 import { createQuitLifecycle } from './quit-lifecycle.js';
+import { observeDesktopResume, registerDesktopWindowLifecycle } from './window-lifecycle.js';
+import { registerDesktopRendererIpc } from './renderer-ipc.js';
+import { createDesktopDeepLinks, DEEP_LINK_PROTOCOL, desktopDeepLinkArguments, parseConnectPairingDeepLinkPayload, type DeepLink, type PairingPayload } from './deep-links.js';
 import { readLocalHostMode, writeLocalHostMode, restartDesktopNormally, type LocalHostModeContext } from './local-host-mode.js';
 import { nativeHostRequestInit, sanitizeRuntimeRequestHeaders } from './runtime-request-headers.js';
 import { assertUpdaterCapability } from './updater-capability.js';
@@ -71,31 +69,19 @@ import { resolveUpdaterChannel } from './updater-channel.js';
 import { resolveUpdaterFeed } from './updater-feed.js';
 import { updateWindowInitScript } from './window-init-script.js';
 import {
-  createPreloadBootstrapPayload,
   isTrustedLocalRendererUrl,
   normalizeExternalUrl,
-  REMOTE_SAFE_DESKTOP_COMMANDS,
 } from './renderer-security-policy.js';
-import {
-  buildLinuxInstalledApps,
-  buildLinuxOpenSpecs,
-  fetchLinuxAppIcons,
-  filterLinuxInstalledApps,
-  readLinuxDesktopEntries,
-  type InstalledAppInfo,
-  type LinuxDesktopEntry,
-  type LinuxOpenSpec,
-} from './linux-app-discovery.js';
 import {
   readLinuxAutostartEnabled,
   setLinuxAutostartEnabled,
 } from './linux-autostart.js';
 import { unsupportedAppSpecificOpenError, validateLocalPath } from './path-open-utils.js';
 import type { RendererRuntimeConfig, WindowFocusListener } from './electron-runtime.js';
-import { errorMessage, recordOf } from './runtime-types.js';
+import { recordOf } from './runtime-types.js';
 import { resolveVarinDataDir } from '../web/application-host/lib/platform/data-paths.js';
-import { clearAppImageArgv0FromProcessEnv } from '../web/application-host/lib/platform/inherited-env.js';
-import { pathLooksUserConfigured, mergePathValues } from '../web/application-host/lib/platform/path-utils.js';
+import { inheritUserShellEnv } from './desktop-environment.js';
+import { buildPlatformInstalledApps, fetchDesktopAppIcons, filterDesktopInstalledApps, openDesktopApp } from './desktop-app-launcher.js';
 import { createSettingsFileStore, type VarinSettingsDocument } from '@varin/settings-store';
 
 // This is a build-time constant, never an environment variable or saved preference.
@@ -105,14 +91,12 @@ const loadEmbeddedHost = () => __VARIN_LIGHT_DESKTOP__
   : import('./embedded-host.js');
 const desktopRole = __VARIN_LIGHT_DESKTOP__ ? 'light' : 'full';
 const desktopName = __VARIN_LIGHT_DESKTOP__ ? 'Varin Light' : 'Varin';
-const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isDev = process.env.VARIN_ELECTRON_DEV === '1' || !app.isPackaged;
 const electronStartupStartedAt = performance.now();
 
-const DEEP_LINK_PROTOCOL = 'varin';
 const UI_PROTOCOL = 'varin-ui';
 const PACKAGED_APP_USER_MODEL_ID = __VARIN_LIGHT_DESKTOP__ ? 'dev.varin.desktop.light' : 'dev.varin.desktop';
 const DEV_APP_USER_MODEL_ID = 'dev.varin.desktop.dev';
@@ -346,7 +330,6 @@ const GITHUB_FEATURE_REQUEST_URL = 'https://github.com/Astrmira/Varin/issues/new
 const DISCORD_INVITE_URL = 'https://discord.gg/ZYRSdnwwKA';
 const INSTALLED_APPS_CACHE_TTL_SECS = 60 * 60 * 24;
 const INSTALLED_APPS_CACHE_FILE = 'discovered-apps.json';
-const LINUX_DESKTOP_ENTRIES_CACHE_TTL_MS = 30_000;
 const { autoUpdater } = updaterPkg;
 
 interface BootOutcome extends Record<string, unknown> {
@@ -745,6 +728,15 @@ const hostConnections = (): HostSshManager => {
 const readSettingsRoot = (): VarinSettingsDocument => settingsStore.readSync();
 const mutateSettingsRoot = (mutator: Parameters<typeof settingsStore.update>[0]) => settingsStore.update(mutator);
 
+const readNotificationDelivery = (root = readSettingsRoot()): DesktopNotificationDelivery => {
+  const saved = recordOf(root.desktopNotificationDelivery);
+  return {
+    nativeNotificationsEnabled: typeof saved.nativeNotificationsEnabled === 'boolean'
+      ? saved.nativeNotificationsEnabled : root.nativeNotificationsEnabled !== false,
+    notificationMode: (saved.notificationMode ?? root.notificationMode) === 'always' ? 'always' : 'hidden-only',
+  };
+};
+
 const savedDesktopLocale = readSettingsRoot().desktopLocale;
 let desktopLocaleConfigured = typeof savedDesktopLocale === 'string';
 let desktopLocaleChange: Promise<unknown> = Promise.resolve();
@@ -790,18 +782,6 @@ const getOrCreateDesktopInstallId = async () => {
   return typeof after === 'string' && after.trim() ? after.trim() : generated;
 };
 
-const normalizeHostUrl = (raw: unknown): string | null => {
-  const trimmed = typeof raw === 'string' ? raw.trim() : '';
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-};
 
 const sanitizeClientTokenForStorage = (raw: unknown): string | null => {
   const token = typeof raw === 'string' ? raw.trim() : '';
@@ -984,153 +964,6 @@ const debounceWindowStatePersist = (browserWindow: BrowserWindow, immediate = fa
   state.windowGeometryTimers.set(key, timer);
 };
 
-const buildHealthUrl = (url: unknown): string | null => {
-  try {
-    const normalized = normalizeHostUrl(url);
-    if (!normalized) return null;
-    const parsed = new URL(normalized);
-    parsed.pathname = `${parsed.pathname.replace(/\/$/, '') || ''}/health`;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-};
-
-const buildVersionUrl = (url: unknown): string | null => {
-  try {
-    const normalized = normalizeHostUrl(url);
-    if (!normalized) return null;
-    const parsed = new URL(normalized);
-    parsed.pathname = `${parsed.pathname.replace(/\/$/, '') || ''}/api/version`;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-};
-
-const buildSessionStatusUrl = (url: unknown): string | null => {
-  try {
-    const normalized = normalizeHostUrl(url);
-    if (!normalized) return null;
-    const parsed = new URL(normalized);
-    parsed.pathname = `${parsed.pathname.replace(/\/$/, '') || ''}/auth/session`;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-};
-
-type HostProbeStatus = 'auth' | 'incompatible' | 'ok' | 'unreachable' | 'update-recommended' | 'wrong-service';
-interface HostProbeResult { latencyMs: number; status: HostProbeStatus }
-
-const classifyVersionPayload = (payload: unknown): Exclude<HostProbeStatus, 'auth' | 'unreachable'> => {
-  const value = recordOf(payload);
-  const compatibility = recordOf(value.compatibility);
-  if (value.status !== 'ok' || Object.keys(compatibility).length === 0) {
-    return 'wrong-service';
-  }
-
-  if (!Array.isArray(compatibility.capabilities) || !compatibility.capabilities.includes('api.runtime-url.v1')) {
-    return 'incompatible';
-  }
-
-  if (compatibility.apiVersion !== 1 || typeof compatibility.minClientApiVersion !== 'number' || compatibility.minClientApiVersion > 1) {
-    return 'update-recommended';
-  }
-
-  return 'ok';
-};
-
-const fetchVersionPayload = async (versionUrl: string, { headers, timeoutMs }: {
-  headers: Record<string, string>;
-  timeoutMs: number;
-}): Promise<Response> => {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  try {
-    return await fetch(versionUrl, { signal: timeoutSignal, headers });
-  } catch (error) {
-    if (timeoutSignal.aborted) {
-      throw error;
-    }
-    return await Promise.race([
-      electronNet.fetch(versionUrl, { headers }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(error), timeoutMs)),
-    ]);
-  }
-};
-
-const probeHostWithTimeout = async (
-  url: string,
-  timeoutMs: number,
-  clientToken = '',
-  requestHeaders: unknown = {},
-  expectedServerId = '',
-): Promise<HostProbeResult> => {
-  const versionUrl = buildVersionUrl(url);
-  const sessionStatusUrl = buildSessionStatusUrl(url);
-  if (!versionUrl || !sessionStatusUrl) {
-    throw new Error('Invalid URL');
-  }
-
-  const started = Date.now();
-
-  // Identity gate for learned/untrusted addresses: verify the UNAUTHENTICATED
-  // /health identity before the token-carrying version fetch, so the bearer
-  // token is never sent to a re-assigned address that now belongs to a
-  // different machine. Older servers omit serverId from /health; only an
-  // explicit mismatch rejects.
-  if (typeof expectedServerId === 'string' && expectedServerId.trim()) {
-    const healthUrl = buildHealthUrl(url);
-    if (healthUrl) {
-      try {
-        const response = await fetch(healthUrl, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'application/json' } });
-        if (response.ok) {
-          const payload = await response.json().catch(() => null);
-          const reported = typeof payload?.serverId === 'string' ? payload.serverId.trim() : '';
-          if (reported && reported !== expectedServerId.trim()) {
-            return { status: 'wrong-service', latencyMs: Date.now() - started };
-          }
-        }
-      } catch {
-        // Unreachable/timeout surfaces in the version fetch below.
-      }
-    }
-  }
-
-  try {
-    const headers: Record<string, string> = { ...sanitizeRuntimeRequestHeaders(requestHeaders), Accept: 'application/json' };
-    const token = typeof clientToken === 'string' ? clientToken.trim() : '';
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const response = await fetchVersionPayload(versionUrl, { headers, timeoutMs });
-    const status = response.status;
-    if (status === 401 || status === 403) {
-      return { status: 'auth', latencyMs: Date.now() - started };
-    }
-    if (status < 200 || status >= 300) {
-      return { status: 'unreachable', latencyMs: Date.now() - started };
-    }
-    const payload = await response.json().catch(() => null);
-    const versionStatus = classifyVersionPayload(payload);
-    if (versionStatus !== 'ok') {
-      return { status: versionStatus, latencyMs: Date.now() - started };
-    }
-    const sessionResponse = await fetchVersionPayload(sessionStatusUrl, { headers, timeoutMs });
-    if (sessionResponse.status === 401 || sessionResponse.status === 403) {
-      return { status: 'auth', latencyMs: Date.now() - started };
-    }
-    if (!sessionResponse.ok) {
-      return { status: 'unreachable', latencyMs: Date.now() - started };
-    }
-    return {
-      status: versionStatus,
-      latencyMs: Date.now() - started,
-    };
-  } catch {
-    return { status: 'unreachable', latencyMs: Date.now() - started };
-  }
-};
 
 const resolveStoredClientTokenForUrl = (targetUrl: unknown, config = readDesktopHostsConfig()): string => {
   const normalizedTarget = normalizeHostUrl(targetUrl);
@@ -1148,52 +981,6 @@ const resolveStoredClientTokenForUrl = (targetUrl: unknown, config = readDesktop
   return '';
 };
 
-const waitForHealth = async (url: string, timeoutMs = 20_000, initialPollMs = 250, maxPollMs = 2000): Promise<boolean> => {
-  const healthUrl = buildHealthUrl(url);
-  if (!healthUrl) return false;
-  const deadline = Date.now() + timeoutMs;
-  let pollMs = initialPollMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(healthUrl, { signal: AbortSignal.timeout(Math.min(pollMs * 4, 1500)) });
-      if (response.ok) {
-        return true;
-      }
-    } catch {
-      /* server not ready yet; keep polling until deadline */
-    }
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
-    pollMs = Math.min(pollMs * 2, maxPollMs);
-  }
-  return false;
-};
-
-const pickUnusedPort = async (host = '127.0.0.1'): Promise<number> => {
-  const net = await import('node:net');
-  return await new Promise<number>((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, host, () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-    server.on('error', reject);
-  });
-};
-
-const isPortFree = async (port: unknown, host = '127.0.0.1'): Promise<boolean> => {
-  if (typeof port !== 'number' || !Number.isFinite(port) || port <= 0) return false;
-  const net = await import('node:net');
-  return await new Promise<boolean>((resolve) => {
-    const test = net.createServer();
-    const done = (value: boolean): void => {
-      try { test.close(); } catch { /* best-effort close; socket may already be closed */ }
-      resolve(value);
-    };
-    test.once('error', () => done(false));
-    test.listen(port, host, () => done(true));
-  });
-};
 
 // Return the LAN IPv4 of the interface that routes to the public internet.
 // UDP "connect" is a kernel-side route lookup — no packet actually goes out —
@@ -1259,15 +1046,6 @@ const registerPackagedUiProtocol = () => {
     url => electronNet.fetch(url), async name => (await ensureCompanionAssets()).resolve(name)));
 };
 
-const normalizeNotificationInput = (raw: unknown): Record<string, unknown> => {
-  if (!raw || typeof raw !== 'object') return {};
-  const value = recordOf(raw);
-  // UI IPC path wraps in { payload: {...} }; sidecar stdout path is flat.
-  if (value.payload && typeof value.payload === 'object') {
-    return { ...value, ...recordOf(value.payload) };
-  }
-  return value;
-};
 
 const isAnyWindowFocused = () =>
   BrowserWindow.getAllWindows().some(
@@ -1292,209 +1070,16 @@ const focusForegroundWindow = () => {
   if (typeof target.moveTop === 'function') target.moveTop();
 };
 
-// Keep references to live notifications so they aren't garbage-collected
-// before the OS fires click/close. On macOS, losing the JS reference causes
-// click events to silently stop firing after ~1 min.
-// See https://blog.bloomca.me/2025/02/22/electron-mac-notifications
-const activeNotifications = new Set<Notification>();
-const nativeNotificationClaims = new Map<string, number>();
-const NATIVE_NOTIFICATION_DEDUPE_TTL_MS = 5000;
-
-const getNativeNotificationClaimKey = (payload: Record<string, unknown>): string => {
-  const tag = typeof payload?.tag === 'string' ? payload.tag.trim() : '';
-  if (tag) return tag;
-  return [payload?.threadId, payload?.branchId, payload?.kind, payload?.title, payload?.body]
-    .filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-    .map((value) => value.trim())
-    .join('|');
-};
-
-const claimNativeNotification = (payload: Record<string, unknown>): boolean => {
-  const key = getNativeNotificationClaimKey(payload);
-  if (!key) return true;
-
-  const now = Date.now();
-  for (const [claimKey, claimedAt] of nativeNotificationClaims) {
-    if (now - claimedAt > NATIVE_NOTIFICATION_DEDUPE_TTL_MS) {
-      nativeNotificationClaims.delete(claimKey);
-    }
-  }
-
-  const claimedAt = nativeNotificationClaims.get(key) ?? 0;
-  if (now - claimedAt < NATIVE_NOTIFICATION_DEDUPE_TTL_MS) {
-    return false;
-  }
-
-  nativeNotificationClaims.set(key, now);
-  return true;
-};
-
-const maybeShowNativeNotification = (rawInput: unknown, runtimeConfig: Partial<RendererRuntimeConfig> = {}): void => {
-  const payload = normalizeNotificationInput(rawInput);
-  const requireHidden = Boolean(payload.requireHidden ?? payload.require_hidden);
-
-  if (requireHidden && isAnyWindowFocused()) {
-    return;
-  }
-
-  if (!Notification.isSupported()) {
-    return;
-  }
-
-  if (!claimNativeNotification({ ...payload, tag: `${runtimeTargetKey(runtimeConfig)}:${getNativeNotificationClaimKey(payload)}` })) {
-    return;
-  }
-
-  const title = typeof payload.title === 'string' && payload.title.trim()
-    ? payload.title.trim()
-    : 'Varin';
-  const body = typeof payload.body === 'string' ? payload.body : '';
-  const threadId = typeof payload.threadId === 'string' && payload.threadId.trim()
-    ? payload.threadId.trim()
-    : null;
-  const branchId = typeof payload.branchId === 'string' ? payload.branchId.trim() : '';
-  const directory = typeof payload.directory === 'string' && payload.directory.trim()
-    ? payload.directory.trim()
-    : null;
-
-  const notification = new Notification({
-    title,
-    body,
-    silent: false,
-    ...(process.platform === 'darwin' ? { sound: 'Glass' } : {}),
-  });
-
-  activeNotifications.add(notification);
-  const release = () => { activeNotifications.delete(notification); };
-
-  notification.on('click', () => {
-    if (threadId && branchId) void focusMainWindowWithThread({ threadId, branchId, directory }, runtimeConfig);
-    else focusForegroundWindow();
-    release();
-  });
-  notification.on('close', release);
-  notification.on('failed', release);
-
-  notification.show();
-};
+const maybeShowNativeNotification = createDesktopNotifications({
+  foregroundFocused: isAnyWindowFocused,
+  focusForeground: focusForegroundWindow,
+  focusThread: (target, runtime) => focusMainWindowWithThread(target, runtime),
+});
 
 const mapUpdaterProgressEvent = (payload: DesktopUpdateProgressEvent): DesktopUpdateProgressEvent => payload;
 
-const SHELL_ENV_TIMEOUT_MS = 5_000;
-let cachedShellEnv: Record<string, string> | null = null;
-let shellEnvProbed = false;
-
-const isNushell = (shell: string): boolean => {
-  const name = path.basename(shell).toLowerCase();
-  return name === 'nu' || name === 'nu.exe';
-};
-
-const parseShellEnv = (buf: Buffer): Record<string, string> => {
-  const result: Record<string, string> = {};
-  for (const line of buf.toString('utf8').split('\0')) {
-    if (!line) continue;
-    const idx = line.indexOf('=');
-    if (idx <= 0) continue;
-    result[line.slice(0, idx)] = line.slice(idx + 1);
-  }
-  return result;
-};
-
-const probeShellEnv = (shell: string, mode: string): Record<string, string> | null => {
-  const result = spawnSync(shell, [mode, '-c', 'env -0'], {
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: SHELL_ENV_TIMEOUT_MS,
-    windowsHide: true,
-  });
-  if (result.error || result.status !== 0) return null;
-  const env = parseShellEnv(result.stdout);
-  return Object.keys(env).length > 0 ? env : null;
-};
-
-const queryWindowsRegistryValue = (key: string, name: string): string => {
-  const result = spawnSync('reg.exe', ['query', key, '/v', name], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  if (result.error || result.status !== 0) return '';
-  const line = String(result.stdout || '')
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .find((entry) => entry.toLowerCase().startsWith(name.toLowerCase()));
-  if (!line) return '';
-  const match = line.match(/^\S+\s+REG_\S+\s+(.+)$/);
-  return match?.[1]?.trim() || '';
-};
-
-const expandWindowsEnvRefs = (value: unknown): string => String(value || '').replace(/%([^%]+)%/g, (_match, key: string) => process.env[key] || '');
-
-const loadWindowsEnv = (): Record<string, string> => {
-  const machinePath = queryWindowsRegistryValue('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', 'Path');
-  const userPath = queryWindowsRegistryValue('HKCU\\Environment', 'Path');
-  const homeDir = os.homedir();
-  const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
-  const appData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
-  const commonPaths = [
-    path.join(homeDir, '.bun', 'bin'),
-    path.join(homeDir, '.local', 'bin'),
-    path.join(localAppData, 'Programs', 'Microsoft VS Code', 'bin'),
-    path.join(localAppData, 'Programs', 'Cursor', 'resources', 'app', 'bin'),
-    path.join(appData, 'npm'),
-  ];
-  return {
-    PATH: [machinePath, userPath, process.env.PATH, ...commonPaths]
-      .map(expandWindowsEnvRefs)
-      .filter(Boolean)
-      .join(path.delimiter),
-  };
-};
-
-// Finder-launched apps on macOS inherit a minimal PATH (no /opt/homebrew, mise, asdf, etc.).
-// Probe the user's login shell once so the sidecar sees the same PATH / tool env as `$SHELL -il`.
-const loadShellEnv = (): Record<string, string> | null => {
-  if (shellEnvProbed) return cachedShellEnv;
-  shellEnvProbed = true;
-  if (process.platform === 'win32') {
-    cachedShellEnv = loadWindowsEnv();
-    return cachedShellEnv;
-  }
-  const shell = process.env.SHELL || '/bin/sh';
-  if (isNushell(shell)) return null;
-  cachedShellEnv = probeShellEnv(shell, '-il') || probeShellEnv(shell, '-l');
-  return cachedShellEnv;
-};
-
-// Merge the user's login-shell env (PATH, etc.) into this process before we
-
-// import/start the server in-process. The server and its children (native kernel,
-// git, etc.) inherit process.env directly now — there is no sidecar
-// subprocess to hand a custom env to.
-const inheritUserShellEnv = () => {
-  clearAppImageArgv0FromProcessEnv();
-  const shellEnv = loadShellEnv();
-  if (!shellEnv) return;
-
-  const homeDir = os.homedir();
-  const currentPath = process.env.PATH || '';
-  const delimiter = process.platform === 'win32' ? ';' : ':';
-  const currentPathLooksUserConfigured = pathLooksUserConfigured(currentPath, homeDir, delimiter);
-
-  for (const [key, value] of Object.entries(shellEnv)) {
-    if (key === 'PATH' || key === 'ARGV0') continue;
-    if (typeof process.env[key] === 'undefined') {
-      process.env[key] = value;
-    }
-  }
-
-  const shellPath = typeof shellEnv.PATH === 'string' ? shellEnv.PATH : '';
-  if ((process.platform === 'win32' || !currentPathLooksUserConfigured) && shellPath) {
-    process.env.PATH = mergePathValues(shellPath, currentPath, delimiter);
-  }
-};
-
 let startedLocalHostEnabled: boolean | null = null;
 const localHostModeContext = (): LocalHostModeContext => {
-  if (!__VARIN_LIGHT_DESKTOP__) inheritUserShellEnv();
   return {
     role: desktopRole, environment: process.env,
     recoveryUiAvailable: shouldUsePackagedUi() && fs.existsSync(path.join(resolveWebDistDir(), 'index.html')),
@@ -1504,13 +1089,14 @@ const localHostModeContext = (): LocalHostModeContext => {
 };
 const shouldSkipLocalServer = () => !readLocalHostMode(settingsStore, localHostModeContext()).effectiveEnabled;
 
-const spawnLocalServer = async () => {
+const startEmbeddedHost = async () => {
   const serverStartedAt = performance.now();
   recordElectronStartupPerformance('electron.server.start');
-  inheritUserShellEnv();
+  await inheritUserShellEnv();
 
   const settings = readSettingsRoot();
-  const storedPort = typeof settings.desktopLocalPort === 'number' && Number.isFinite(settings.desktopLocalPort)
+  const storedPort = typeof settings.desktopLocalPort === 'number' && Number.isInteger(settings.desktopLocalPort)
+    && settings.desktopLocalPort > 0 && settings.desktopLocalPort <= 65_535
     ? settings.desktopLocalPort
     : null;
   // When the user enables "Desktop Network Access" we bind on all interfaces
@@ -1520,22 +1106,6 @@ const spawnLocalServer = async () => {
   setDesktopKeepAwakeActive(settings.desktopKeepAwakeEnabled === true);
   const desktopUiPassword = typeof settings.desktopUiPassword === 'string' ? settings.desktopUiPassword.trim() : '';
   const bindHost = lanAccessEnabled ? LAN_BIND_HOST : LOOPBACK_BIND_HOST;
-
-  // Probe before starting the server — main() in the server module sets up a
-  // lot of global state before binding, and calling it twice after a listen
-  // failure would double-wire runtimes. Pick a known-free port in one shot.
-  const candidates = [storedPort, DEFAULT_DESKTOP_PORT]
-    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
-  let chosenPort = 0;
-  for (const candidate of candidates) {
-    if (await isPortFree(candidate, bindHost)) {
-      chosenPort = candidate;
-      break;
-    }
-  }
-  if (chosenPort === 0) {
-    chosenPort = await pickUnusedPort(bindHost);
-  }
 
   // The server module reads VARIN_DESKTOP_NOTIFY / VARIN_DIST_DIR /
   // VARIN_RUNTIME at import time (top-level const), so these must be
@@ -1561,12 +1131,14 @@ const spawnLocalServer = async () => {
   desktopComputerControls?.dispose(); desktopComputerControls = computerControls;
   desktopComputerFeedback?.dispose(); desktopComputerFeedback = computerFeedback;
   // The Host owns these surfaces until killSidecar; before-quit can be cancelled.
-  desktopBrowser ??= new ElectronBrowserOwner({ scratchDirectory: path.join(app.getPath('userData'), 'browser-transfers') });
-  desktopBrowser.subscribe(event => {
-    for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed() && isTrustedLocalRendererUrl(window.webContents.getURL(), {
-      uiProtocol: UI_PROTOCOL, developmentUiOrigin: isDev ? `http://127.0.0.1:${process.env.VARIN_HMR_UI_PORT || '5173'}` : '', localOrigins: [state.localOrigin, state.sidecarUrl],
-    })) emitToWindow(window, 'varin:browser', event);
-  });
+  if (!desktopBrowser) {
+    desktopBrowser = new ElectronBrowserOwner({ scratchDirectory: path.join(app.getPath('userData'), 'browser-transfers') });
+    desktopBrowser.subscribe(event => {
+      for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed() && isTrustedLocalRendererUrl(window.webContents.getURL(), {
+        uiProtocol: UI_PROTOCOL, developmentUiOrigin: isDev ? `http://127.0.0.1:${process.env.VARIN_HMR_UI_PORT || '5173'}` : '', localOrigins: [state.localOrigin, state.sidecarUrl],
+      })) emitToWindow(window, 'varin:browser', event);
+    });
+  }
   const handle = await startWebUiServer({
     browser: desktopBrowser,
     restartApplicationHost: async () => {
@@ -1579,7 +1151,8 @@ const spawnLocalServer = async () => {
     onComputerControlsReady: controls => computerControls.bind(controls),
     computerControlWindows: () => computerControls.handles(),
     desktopNetworkFetch: createDesktopNetworkFetch(outboundSession),
-    port: chosenPort,
+    port: storedPort ?? DEFAULT_DESKTOP_PORT,
+    portFallbacks: [DEFAULT_DESKTOP_PORT, 0],
     host: bindHost,
     allowUnauthenticatedLan: lanAccessEnabled,
     uiPassword: desktopUiPassword,
@@ -1590,9 +1163,8 @@ const spawnLocalServer = async () => {
       const errorMessage = await shell.openPath(targetPath);
       if (errorMessage) throw new Error(errorMessage);
     },
-    onDesktopNotification: (payload) => maybeShowNativeNotification(payload, { apiBaseUrl: state.localOrigin || state.sidecarUrl || '', clientToken: readDesktopLocalClientToken(), requestHeaders: {} }),
+    onDesktopNotification: (payload) => maybeShowNativeNotification(payload, { apiBaseUrl: state.localOrigin || state.sidecarUrl || '', clientToken: readDesktopLocalClientToken(), requestHeaders: {} }, readNotificationDelivery()),
     onConnectionStatus: (status) => emitToAllWindows('varin:ssh-instance-status', status),
-    getIsWindowFocused: isAnyWindowFocused,
     getDesktopRuntimeConfig: () => ({
       apiBaseUrl: state.apiBaseUrl || '',
       requestHeaders: sanitizeRuntimeRequestHeaders(state.requestHeaders || {}),
@@ -1615,8 +1187,20 @@ const spawnLocalServer = async () => {
   return url;
 };
 
+let embeddedHostStartup: Promise<string> | undefined;
+const spawnLocalServer = (): Promise<string> => {
+  if (state.backgroundShutdownPromise || state.backgroundShutdownComplete) {
+    return Promise.reject(new Error('Desktop services are shutting down'));
+  }
+  if (embeddedHostStartup) return embeddedHostStartup;
+  if (state.serverHandle && state.sidecarUrl) return Promise.resolve(state.sidecarUrl);
+  embeddedHostStartup = startEmbeddedHost().finally(() => { embeddedHostStartup = undefined; });
+  return embeddedHostStartup;
+};
+
 let desktopBrowser: ElectronBrowserOwner | undefined;
 const killSidecar = async () => {
+  await embeddedHostStartup?.catch(() => {});
   desktopComputerFeedback?.dispose(); desktopComputerFeedback = null;
   desktopComputerControls?.dispose(); desktopComputerControls = null;
   const handle = state.serverHandle;
@@ -1633,8 +1217,7 @@ const killSidecar = async () => {
 
 const macosMajorVersion = () => {
   if (process.platform !== 'darwin') return 0;
-  const result = spawnSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' });
-  const raw = (result.stdout || '').trim();
+  const raw = process.getSystemVersion();
   const [majorRaw, minorRaw] = raw.split('.');
   const major = Number.parseInt(majorRaw || '0', 10);
   const minor = Number.parseInt(minorRaw || '0', 10);
@@ -1909,110 +1492,13 @@ const setTaskbarProgress = (value: number): void => {
   }
 };
 
-interface DeepLink {
-  branchId?: string | undefined;
-  hostId?: string | undefined;
-  runtimeConfig?: Partial<RendererRuntimeConfig> | undefined;
-  directory?: string | undefined;
-  raw?: string | undefined;
-  type: string;
-  value: string;
-}
-
-interface PairingCandidate {
-  priority: number;
-  type: 'lan' | 'relay' | 'tunnel';
-  url: string;
-}
-
-interface PairingPayload {
-  candidates: PairingCandidate[];
-  expiresAt: string | null;
-  fingerprint: string;
-  label: string;
-  pairingId: string;
-  secret: string;
-}
-
 interface ConnectImportPayload {
   label?: string | undefined;
   serverUrl: string;
   token: string;
 }
 
-const pendingDeepLinks: DeepLink[] = [];
 const pendingTrayActions: TrayAction[] = [];
-
-const parseDeepLink = (raw: unknown): DeepLink | null => {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== `${DEEP_LINK_PROTOCOL}:`) return null;
-    const type = url.hostname;
-    if (!type) return null;
-    const segments = url.pathname.split('/').filter(Boolean);
-    const value = segments.length > 0
-      ? decodeURIComponent(segments.join('/'))
-      : '';
-    return { type, value, raw: trimmed, branchId: url.searchParams.get('branch') || undefined, hostId: url.searchParams.get('host') || undefined, directory: url.searchParams.get('dir') || undefined };
-  } catch {
-    return null;
-  }
-};
-
-const decodeBase64UrlJson = (value: unknown): unknown => {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  try {
-    const json = Buffer.from(value.trim(), 'base64url').toString('utf8');
-    return JSON.parse(json);
-  } catch {
-    return null;
-  }
-};
-
-const parseConnectPairingDeepLinkPayload = (raw: unknown): PairingPayload | null => {
-  if (typeof raw !== 'string') return null;
-  try {
-    const url = new URL(raw.trim());
-    if (url.protocol !== `${DEEP_LINK_PROTOCOL}:` || url.hostname !== 'connect') return null;
-    if (url.searchParams.get('v') !== '2') return null;
-    const payload = recordOf(decodeBase64UrlJson(url.searchParams.get('p') || ''));
-    if (payload.v !== 2) return null;
-    const pairingId = typeof payload.pairingId === 'string' ? payload.pairingId.trim() : '';
-    const secret = typeof payload.secret === 'string' ? payload.secret.trim() : '';
-    if (!pairingId || !secret) return null;
-    const candidates = Array.isArray(payload.candidates)
-      ? payload.candidates.flatMap<PairingCandidate>((rawCandidate) => {
-        const candidate = recordOf(rawCandidate);
-        const type = candidate.type === 'lan' || candidate.type === 'tunnel' || candidate.type === 'relay'
-          ? candidate.type
-          : null;
-        const candidateUrl = normalizeHostUrl(candidate.url || '');
-        if (!type || !candidateUrl) return [];
-        const priority = typeof candidate.priority === 'number' && Number.isFinite(candidate.priority) ? candidate.priority : 100;
-        return [{ type, url: candidateUrl, priority }];
-      })
-      : [];
-    if (candidates.length === 0) return null;
-    const expiresAt = typeof payload.expiresAt === 'string' ? payload.expiresAt.trim() : '';
-    if (expiresAt) {
-      const expiresTime = Date.parse(expiresAt);
-      if (!Number.isFinite(expiresTime) || expiresTime <= Date.now()) return null;
-    }
-    return {
-      pairingId,
-      secret,
-      label: typeof payload.label === 'string' && payload.label.trim() ? payload.label.trim() : 'Varin',
-      fingerprint: typeof payload.fingerprint === 'string' && payload.fingerprint.trim() ? payload.fingerprint.trim() : '',
-      expiresAt: expiresAt || null,
-      candidates: candidates.sort((left, right) => left.priority - right.priority),
-    };
-  } catch {
-    return null;
-  }
-};
 
 const importConnectDeepLink = async (payload: ConnectImportPayload): Promise<string | null> => {
   if (!payload?.serverUrl || !payload?.token) return null;
@@ -2140,11 +1626,10 @@ const confirmConnectDeepLink = async (payload: ConnectImportPayload): Promise<bo
   }
 };
 
-const dispatchDeepLink = (link: DeepLink | undefined): void => {
-  if (!link) return;
+const dispatchDeepLink = (link: DeepLink): void => {
   log.info('[electron] dispatching deep-link', { type: link.type, valueLen: link.value?.length || 0 });
   if (link.type === 'connect') {
-    const pairingPayload = parseConnectPairingDeepLinkPayload(link.raw);
+    const pairingPayload = parseConnectPairingDeepLinkPayload(link.raw, normalizeHostUrl);
     if (pairingPayload) {
       const previewUrl = pairingPayload.candidates[0]?.url || pairingPayload.label;
       void confirmConnectDeepLink({
@@ -2199,14 +1684,14 @@ const dispatchDeepLink = (link: DeepLink | undefined): void => {
   log.warn('[electron] unknown deep-link action:', link.type);
 };
 
-const flushPendingDeepLinks = () => {
-  while (pendingDeepLinks.length > 0) {
-    dispatchDeepLink(pendingDeepLinks.shift());
-  }
+const canDeliverWindowNavigation = (window: BrowserWindow): boolean => {
+  if (window.isDestroyed() || window.webContents.isLoadingMainFrame()) return false;
+  const url = window.webContents.getURL();
+  return Boolean(url && url !== 'about:blank' && classifyStartupDocument(url) === 'application');
 };
 
 const isMainWindowReadyForDeepLink = () =>
-  Boolean(state.mainWindow && !state.mainWindow.isDestroyed() && !state.mainWindow.webContents.isLoading());
+  Boolean(state.startupResolved && state.mainWindow && canDeliverWindowNavigation(state.mainWindow));
 
 const flushPendingTrayActions = () => {
   if (!isMainWindowReadyForDeepLink()) return;
@@ -2215,35 +1700,7 @@ const flushPendingTrayActions = () => {
   }
 };
 
-const handleDeepLinks = (urls: unknown[]): void => {
-  for (const raw of urls) {
-    const parsed = parseDeepLink(raw);
-    if (!parsed) continue;
-    if (isMainWindowReadyForDeepLink()) {
-      dispatchDeepLink(parsed);
-    } else {
-      pendingDeepLinks.push(parsed);
-    }
-  }
-};
-
-const extractInitialDeepLinks = () =>
-  process.argv.filter((arg) => typeof arg === 'string' && arg.startsWith(`${DEEP_LINK_PROTOCOL}://`));
-
-const dispatchDomEventToWindow = (
-  browserWindow: BrowserWindow | null | undefined,
-  event: string,
-  detail?: unknown,
-): void => {
-  if (!browserWindow || browserWindow.isDestroyed()) return;
-
-  const eventLiteral = JSON.stringify(event);
-  const script = detail === undefined
-    ? `window.dispatchEvent(new Event(${eventLiteral}));`
-    : `window.dispatchEvent(new CustomEvent(${eventLiteral}, { detail: ${JSON.stringify(detail)} }));`;
-
-  void browserWindow.webContents.executeJavaScript(script, true).catch(() => {});
-};
+const desktopDeepLinks = createDesktopDeepLinks(isMainWindowReadyForDeepLink, dispatchDeepLink);
 
 const getMenuTargetWindow = () => {
   const focused = BrowserWindow.getFocusedWindow();
@@ -2254,16 +1711,11 @@ const getMenuTargetWindow = () => {
 };
 
 const dispatchMenuAction = (action: string): void => {
-  const target = getMenuTargetWindow();
-  emitToWindow(target, 'varin:menu-action', action);
-  dispatchDomEventToWindow(target, 'varin:menu-action', action);
+  emitToWindow(getMenuTargetWindow(), 'varin:menu-action', action);
 };
 
 const dispatchCheckForUpdates = () => {
   emitToAllWindows('varin:check-for-updates');
-  for (const browserWindow of BrowserWindow.getAllWindows()) {
-    dispatchDomEventToWindow(browserWindow, 'varin:check-for-updates');
-  }
 };
 
 const reloadMenuTargetWindow = () => {
@@ -2621,14 +2073,12 @@ const createBrowserWindow = ({
       });
     }
     browserWindow.webContents.setZoomFactor(1);
-    if (state.mainWindow && browserWindow.id === state.mainWindow.id && pendingDeepLinks.length > 0) {
-      const timer = setTimeout(flushPendingDeepLinks, 400);
-      if (typeof timer?.unref === 'function') timer.unref();
-    }
-    if (state.mainWindow && browserWindow.id === state.mainWindow.id && pendingTrayActions.length > 0) {
-      const timer = setTimeout(flushPendingTrayActions, 400);
-      if (typeof timer?.unref === 'function') timer.unref();
-    }
+  });
+
+  browserWindow.webContents.on('did-stop-loading', () => {
+    if (browserWindow !== state.mainWindow) return;
+    desktopDeepLinks.flush();
+    flushPendingTrayActions();
   });
 
   browserWindow.once('ready-to-show', () => {
@@ -3111,6 +2561,7 @@ const resolveInitialUrl = async ({ hostId, reuseServer = false }: { hostId?: str
   const hmrApiUrl = `http://127.0.0.1:${hmrApiPort}`;
   const hmrUiUrl = `http://127.0.0.1:${hmrUiPort}`;
   const usePackagedUi = shouldUsePackagedUi();
+  if (!__VARIN_LIGHT_DESKTOP__) await inheritUserShellEnv();
   const skipLocalServer = shouldSkipLocalServer();
   if (!reuseServer) startedLocalHostEnabled = !skipLocalServer;
   const startupProbePlan = resolveStartupUrlProbePlan({
@@ -3118,7 +2569,7 @@ const resolveInitialUrl = async ({ hostId, reuseServer = false }: { hostId?: str
     packagedUi: usePackagedUi,
     skipLocalServer,
   });
-  const localUrl = reuseServer ? state.sidecarUrl : skipLocalServer
+  const localUrl = reuseServer ? await (embeddedHostStartup ?? state.sidecarUrl) : skipLocalServer
     ? null
     : startupProbePlan.probeHmrApi && await waitForHealth(hmrApiUrl, 5_000, 100)
       ? hmrApiUrl
@@ -3265,7 +2716,7 @@ const setupTrayAndListener = (bootOutcome: BootOutcome | null): void => {
     clientToken,
     requestHeaders,
     onNotification: (payload) => {
-      maybeShowNativeNotification(payload, { apiBaseUrl: serverUrl, clientToken, requestHeaders });
+      maybeShowNativeNotification(payload, { apiBaseUrl: serverUrl, clientToken, requestHeaders }, readNotificationDelivery());
     },
   });
   state.notificationListener.start().catch((error) => {
@@ -3368,588 +2819,6 @@ const parseRelevantChangelogNotes = async (fromVersion: string, toVersion: strin
 };
 
 const buildInstalledAppsCachePath = () => path.join(path.dirname(settingsFilePath()), INSTALLED_APPS_CACHE_FILE);
-
-// Async variants. sips + mdfind via spawnSync blocked the Electron main event
-// loop for 2-3s on boot (22 OPEN_IN_APPS × ~200 ms each). Use execFile promises
-// so each child-process wait yields to the loop and the UI stays responsive.
-const pathExists = async (candidate: string): Promise<boolean> => {
-  try {
-    await fsp.access(candidate);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const resolveAppBundlePath = async (appName: string): Promise<string | null> => {
-  if (process.platform !== 'darwin') return null;
-  const bundleName = appName.endsWith('.app') ? appName : `${appName}.app`;
-  const candidates = [
-    `/Applications/${bundleName}`,
-    `/System/Applications/${bundleName}`,
-    `/System/Applications/Utilities/${bundleName}`,
-    path.join(os.homedir(), 'Applications', bundleName),
-  ];
-  for (const candidate of candidates) {
-    if (await pathExists(candidate)) return candidate;
-  }
-  try {
-    const { stdout } = await execFileAsync('mdfind', ['-name', bundleName], { encoding: 'utf8' });
-    const first = (stdout || '').split('\n').map((line) => line.trim()).find(Boolean);
-    return first || null;
-  } catch {
-    return null;
-  }
-};
-
-const isAppBundleInstalled = async (appName: string): Promise<boolean> => Boolean(await resolveAppBundlePath(appName));
-
-const iconToDataUrl = async (iconPath: string | null, appName: string): Promise<string | null> => {
-  if (!iconPath || !(await pathExists(iconPath))) return null;
-  const safeName = String(appName || 'app').replace(/[^a-z0-9]/gi, '_');
-  const tempPath = path.join(os.tmpdir(), `varin-icon-${safeName}-${Date.now()}.png`);
-  try {
-    await execFileAsync('sips', ['-s', 'format', 'png', '-Z', '32', iconPath, '--out', tempPath]);
-  } catch {
-    return null;
-  }
-  if (!(await pathExists(tempPath))) return null;
-  try {
-    const bytes = await fsp.readFile(tempPath);
-    return `data:image/png;base64,${bytes.toString('base64')}`;
-  } finally {
-    await fsp.rm(tempPath, { force: true }).catch(() => {});
-  }
-};
-
-const resolveAppIconPath = async (appPath: string): Promise<string | null> => {
-  if (!appPath || !(await pathExists(appPath))) return null;
-  const resourcesPath = path.join(appPath, 'Contents', 'Resources');
-  if (!(await pathExists(resourcesPath))) return null;
-  let entries;
-  try {
-    entries = await fsp.readdir(resourcesPath);
-  } catch {
-    return null;
-  }
-  const icon = entries.find((entry) => entry.toLowerCase().endsWith('.icns'));
-  return icon ? path.join(resourcesPath, icon) : null;
-};
-
-const buildInstalledApps = async (apps: unknown): Promise<InstalledAppInfo[]> => {
-  const seen = new Set<string>();
-  const names = (Array.isArray(apps) ? apps : [])
-    .map((raw) => String(raw || '').trim())
-    .filter((raw) => raw && !seen.has(raw) && seen.add(raw));
-  const results: InstalledAppInfo[] = [];
-  for (const name of names) {
-    const appPath = await resolveAppBundlePath(name);
-    if (!appPath) continue;
-    const iconDataUrl = await iconToDataUrl(await resolveAppIconPath(appPath), name);
-    results.push({ name, iconDataUrl });
-  }
-  return results;
-};
-
-let linuxDesktopEntriesCache: { entries: LinuxDesktopEntry[] | null; expiresAt: number } = { expiresAt: 0, entries: null };
-
-const getLinuxDesktopEntries = async (): Promise<LinuxDesktopEntry[]> => {
-  const now = Date.now();
-  if (linuxDesktopEntriesCache.entries && linuxDesktopEntriesCache.expiresAt > now) {
-    return linuxDesktopEntriesCache.entries;
-  }
-  const entries = await readLinuxDesktopEntries();
-  linuxDesktopEntriesCache = { entries, expiresAt: now + LINUX_DESKTOP_ENTRIES_CACHE_TTL_MS };
-  return entries;
-};
-
-const buildPlatformInstalledApps = async (apps: unknown): Promise<InstalledAppInfo[]> => {
-  if (process.platform === 'linux') {
-    return buildLinuxInstalledApps(apps);
-  }
-  if (process.platform === 'win32') {
-    return buildWindowsInstalledApps(apps);
-  }
-  return buildInstalledApps(apps);
-};
-
-const spawnDetachedLinux = (program: string, args: string[]): Promise<void> => new Promise<void>((resolve, reject) => {
-  const child = spawn(program, args, {
-    detached: true,
-    stdio: 'ignore',
-  });
-  let settled = false;
-  const finish = (callback: (value?: unknown) => void, value?: unknown): void => {
-    if (settled) return;
-    settled = true;
-    callback(value);
-  };
-  child.once('error', (error) => finish(reject, error));
-  child.once('spawn', () => {
-    child.unref();
-    if (!settled) {
-      settled = true;
-      resolve();
-    }
-  });
-});
-
-const isDefaultLinuxOpenSpec = (
-  spec: LinuxOpenSpec,
-): spec is Extract<LinuxOpenSpec, { kind: 'default' }> => 'kind' in spec;
-
-const runLinuxSpecChain = async (specs: LinuxOpenSpec[], appName: string): Promise<void> => {
-  if (!Array.isArray(specs) || specs.length === 0) {
-    throw new Error(`Failed to open in ${appName}: no launch candidates`);
-  }
-
-  const failures: string[] = [];
-  for (const spec of specs) {
-    if (isDefaultLinuxOpenSpec(spec)) {
-      if (spec.targetKind === 'file') {
-        shell.showItemInFolder(spec.targetPath);
-        return;
-      }
-      const errorMessage = await shell.openPath(spec.targetPath);
-      if (!errorMessage) return;
-      failures.push(`default opener: ${errorMessage}`);
-      continue;
-    }
-
-    try {
-      await spawnDetachedLinux(spec.program, spec.args);
-      return;
-    } catch (error) {
-      failures.push(`${spec.program}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  throw new Error(`Failed to open in ${appName}: ${failures.join('; ')}`);
-};
-
-const JETBRAINS_APP_IDS = new Set([
-  'pycharm',
-  'intellij',
-  'webstorm',
-  'phpstorm',
-  'rider',
-  'rustrover',
-  'android-studio',
-]);
-
-const CLI_BY_APP_ID: Record<string, string> = {
-  vscode: 'code',
-  cursor: 'cursor',
-  vscodium: 'codium',
-  windsurf: 'windsurf',
-  zed: 'zed',
-};
-
-const WINDOWS_CLI_BY_APP_ID: Record<string, string> = {
-  vscode: 'code.cmd',
-  cursor: 'cursor.cmd',
-  vscodium: 'codium.cmd',
-  windsurf: 'windsurf.cmd',
-  zed: 'zed.cmd',
-};
-
-const WINDOWS_APP_EXECUTABLES: Record<string, readonly string[]> = {
-  terminal: ['wt.exe', 'WindowsTerminal.exe'],
-  vscode: ['code.exe', 'code.cmd'],
-  cursor: ['cursor.exe', 'cursor.cmd'],
-  vscodium: ['codium.exe', 'codium.cmd'],
-  windsurf: ['windsurf.exe', 'windsurf.cmd'],
-  zed: ['zed.exe', 'zed.cmd'],
-  'visual-studio': ['devenv.exe'],
-  'sublime-text': ['subl.exe', 'sublime_text.exe'],
-};
-
-const WINDOWS_APP_ID_BY_NAME = new Map<string, string>([
-  ['finder', 'finder'],
-  ['file explorer', 'finder'],
-  ['terminal', 'terminal'],
-  ['windows terminal', 'terminal'],
-  ['visual studio code', 'vscode'],
-  ['cursor', 'cursor'],
-  ['vscodium', 'vscodium'],
-  ['windsurf', 'windsurf'],
-  ['zed', 'zed'],
-  ['visual studio', 'visual-studio'],
-  ['sublime text', 'sublime-text'],
-]);
-
-const getWindowsAppIdForName = (appName: unknown): string => WINDOWS_APP_ID_BY_NAME.get(String(appName || '').trim().toLowerCase()) || '';
-
-const runWhere = (program: string): string | null => {
-  const result = spawnSync('where.exe', [program], { encoding: 'utf8', windowsHide: true });
-  if (result.error || result.status !== 0) return null;
-  const first = String(result.stdout || '').split(/\r?\n/).map((line) => line.trim()).find(Boolean);
-  return first || null;
-};
-
-const findWindowsExecutable = (appId: string): string | null => {
-  for (const program of WINDOWS_APP_EXECUTABLES[appId] || []) {
-    const resolved = runWhere(program);
-    if (resolved) return resolved;
-  }
-  return null;
-};
-
-const resolveWindowsScriptIconExecutable = (scriptPath: string): string | null => {
-  if (!scriptPath || !/\.(?:cmd|bat)$/i.test(scriptPath)) return null;
-  let source = '';
-  try {
-    source = fs.readFileSync(scriptPath, 'utf8');
-  } catch {
-    return null;
-  }
-  const scriptDir = path.dirname(scriptPath);
-  const matches = [...source.matchAll(/(?:(?:%~dp0|%~dp0\\|%~dp0\/|\.\.\\|\.\.\/|[A-Za-z]:\\|[A-Za-z]:\/)[^"'\r\n]*?\.exe)/gi)];
-  for (const match of matches) {
-    const raw = String(match[0] || '').replace(/^%~dp0[\\/]?/i, '').trim();
-    const candidate = path.isAbsolute(raw) ? raw : path.resolve(scriptDir, raw);
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
-};
-
-let windowsTerminalPackagePathCache: string | null | undefined;
-
-const resolveWindowsTerminalPackagePath = () => {
-  if (windowsTerminalPackagePathCache !== undefined) return windowsTerminalPackagePathCache;
-
-  const powershell = runWhere('powershell.exe') || runWhere('pwsh.exe');
-  if (powershell) {
-    const command = '$packages = @(' +
-      'Get-AppxPackage -Name Microsoft.WindowsTerminal -ErrorAction SilentlyContinue;' +
-      'Get-AppxPackage -Name Microsoft.WindowsTerminalPreview -ErrorAction SilentlyContinue' +
-      ') | Where-Object { $_.InstallLocation } | Sort-Object Version -Descending; ' +
-      'if ($packages) { $packages[0].InstallLocation }';
-    const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    if (!result.error && result.status === 0) {
-      const packagePath = String(result.stdout || '').split(/\r?\n/).map((line) => line.trim()).find(Boolean);
-      if (packagePath && fs.existsSync(packagePath)) {
-        windowsTerminalPackagePathCache = packagePath;
-        return windowsTerminalPackagePathCache;
-      }
-    }
-  }
-
-  const programFilesRoots = [process.env.ProgramW6432, process.env.ProgramFiles, 'C:\\Program Files']
-    .filter((value, index, values): value is string => typeof value === 'string' && Boolean(value) && values.indexOf(value) === index);
-  for (const root of programFilesRoots) {
-    const windowsAppsPath = path.join(root, 'WindowsApps');
-    let entries = [];
-    try {
-      entries = fs.readdirSync(windowsAppsPath, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    const packageNames = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .filter((name) => /^Microsoft\.WindowsTerminal(?:Preview)?_.*__8wekyb3d8bbwe$/i.test(name))
-      .sort()
-      .reverse();
-    const stable = packageNames.find((name) => /^Microsoft\.WindowsTerminal_/i.test(name));
-    const selected = stable || packageNames[0];
-    if (selected) {
-      windowsTerminalPackagePathCache = path.join(windowsAppsPath, selected);
-      return windowsTerminalPackagePathCache;
-    }
-  }
-
-  windowsTerminalPackagePathCache = null;
-  return windowsTerminalPackagePathCache;
-};
-
-const resolveWindowsTerminalIconPath = () => {
-  const packagePath = resolveWindowsTerminalPackagePath();
-  if (!packagePath) return null;
-  const candidates = [
-    path.join(packagePath, 'Images', 'Square44x44Logo.targetsize-96_altform-unplated.png'),
-    path.join(packagePath, 'Images', 'Square44x44Logo.targetsize-96.png'),
-    path.join(packagePath, 'Images', 'StoreLogo.scale-200.png'),
-    path.join(packagePath, 'Images', 'StoreLogo.scale-100.png'),
-  ];
-  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
-};
-
-const resolveWindowsTerminalExecutable = () => {
-  const packagePath = resolveWindowsTerminalPackagePath();
-  if (packagePath) {
-    const executable = path.join(packagePath, 'WindowsTerminal.exe');
-    if (fs.existsSync(executable)) return executable;
-  }
-  return findWindowsExecutable('terminal');
-};
-
-const imageFileToDataUrl = (filePath: string | null): string | null => {
-  if (!filePath) return null;
-  try {
-    return `data:image/png;base64,${fs.readFileSync(filePath).toString('base64')}`;
-  } catch {
-    return null;
-  }
-};
-
-interface AppOpenIdentity { appId: string; appName: string }
-interface ProjectOpenIdentity extends AppOpenIdentity { projectPath: string }
-interface FileOpenIdentity extends AppOpenIdentity { filePath: string }
-interface LaunchSpec { args: string[]; program: string; shellStart?: boolean | undefined }
-
-const resolveWindowsAppIconExecutable = ({ appId, appName }: AppOpenIdentity): string | null => {
-  if (appId === 'finder') {
-    const explorerPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
-    return fs.existsSync(explorerPath) ? explorerPath : 'explorer.exe';
-  }
-  if (appId === 'terminal') {
-    return resolveWindowsTerminalExecutable();
-  }
-
-  const executable = findWindowsExecutable(appId) || findWindowsAppNameExecutable(appName);
-  if (!executable) return null;
-  if (/\.exe$/i.test(executable)) return executable;
-  return resolveWindowsScriptIconExecutable(executable) || executable;
-};
-
-const windowsIconToDataUrl = async (executablePath: string | null): Promise<string | null> => {
-  if (!executablePath) return null;
-  try {
-    const image = await app.getFileIcon(executablePath, { size: 'normal' });
-    if (image.isEmpty()) return null;
-    return image.toDataURL();
-  } catch {
-    return null;
-  }
-};
-
-const findWindowsAppNameExecutable = (appName: string): string | null => {
-  const program = `${String(appName || '').trim()}.exe`.replace(/\s+/g, '');
-  return program === '.exe' ? null : runWhere(program);
-};
-
-const isWindowsAppInstalled = ({ appId, appName }: AppOpenIdentity): boolean => {
-  if (appId === 'finder') return true;
-  if (appId === 'terminal') return Boolean(findWindowsExecutable('terminal'));
-  if (findWindowsExecutable(appId)) return true;
-  return Boolean(findWindowsAppNameExecutable(appName));
-};
-
-const buildWindowsInstalledApps = async (apps: unknown): Promise<InstalledAppInfo[]> => {
-  const seen = new Set<string>();
-  const names = (Array.isArray(apps) ? apps : [])
-    .map((appName) => String(appName || '').trim())
-    .filter((appName) => appName && !seen.has(appName) && seen.add(appName))
-    .filter((appName) => isWindowsAppInstalled({ appId: getWindowsAppIdForName(appName), appName }));
-  const results: InstalledAppInfo[] = [];
-  for (const name of names) {
-    const appId = getWindowsAppIdForName(name);
-    const executablePath = resolveWindowsAppIconExecutable({ appId, appName: name });
-    const iconDataUrl = appId === 'terminal'
-      ? imageFileToDataUrl(resolveWindowsTerminalIconPath()) || await windowsIconToDataUrl(executablePath)
-      : await windowsIconToDataUrl(executablePath);
-    results.push({ name, iconDataUrl });
-  }
-  return results;
-};
-
-const buildWindowsOpenProjectSpecs = ({ projectPath, appId, appName }: ProjectOpenIdentity): LaunchSpec[] => {
-  if (appId === 'finder') {
-    return [{ program: 'explorer.exe', args: [projectPath] }];
-  }
-  if (appId === 'terminal') {
-    const specs: LaunchSpec[] = [];
-    const terminal = findWindowsExecutable('terminal');
-    if (terminal) {
-      specs.push({ program: terminal, args: ['-d', projectPath] });
-    }
-    const shell = runWhere('pwsh.exe') || runWhere('powershell.exe');
-    if (shell) {
-      specs.push({ program: shell, args: ['-NoExit', '-Command', `Set-Location -LiteralPath ${JSON.stringify(projectPath)}`], shellStart: true });
-    }
-    const commandPrompt = process.env.ComSpec || runWhere('cmd.exe');
-    if (commandPrompt) {
-      specs.push({ program: commandPrompt, args: ['/k', 'cd', '/d', projectPath], shellStart: true });
-    }
-    return specs;
-  }
-  const specs: LaunchSpec[] = [];
-  const cli = WINDOWS_CLI_BY_APP_ID[appId];
-  if (cli) {
-    const resolvedCli = runWhere(cli);
-    if (resolvedCli) {
-      specs.push({ program: resolvedCli, args: [projectPath] });
-    }
-  }
-  const exe = findWindowsExecutable(appId);
-  if (exe) {
-    specs.push({ program: exe, args: [projectPath] });
-  }
-  const namedExe = findWindowsAppNameExecutable(appName);
-  if (namedExe && !specs.some((spec) => spec.program === namedExe)) {
-    specs.push({ program: namedExe, args: [projectPath] });
-  }
-  return specs;
-};
-
-const buildWindowsOpenFileSpecs = ({ filePath, appId, appName }: FileOpenIdentity): LaunchSpec[] => {
-  if (appId === 'finder') {
-    return [{ program: 'explorer.exe', args: ['/select,', filePath] }];
-  }
-  if (appId === 'terminal') {
-    return buildWindowsOpenProjectSpecs({ projectPath: path.dirname(filePath), appId, appName });
-  }
-  const specs: LaunchSpec[] = [];
-  const cli = WINDOWS_CLI_BY_APP_ID[appId];
-  if (cli) {
-    const resolvedCli = runWhere(cli);
-    if (resolvedCli) {
-      specs.push({ program: resolvedCli, args: [filePath] });
-    }
-  }
-  const exe = findWindowsExecutable(appId);
-  if (exe) {
-    specs.push({ program: exe, args: [filePath] });
-  }
-  const namedExe = findWindowsAppNameExecutable(appName);
-  if (namedExe && !specs.some((spec) => spec.program === namedExe)) {
-    specs.push({ program: namedExe, args: [filePath] });
-  }
-  return specs;
-};
-
-const buildOpenProjectSpecs = ({ projectPath, appId, appName }: ProjectOpenIdentity): LaunchSpec[] => {
-  if (appId === 'finder') {
-    return [{ program: 'open', args: [projectPath] }];
-  }
-
-  if (appId === 'terminal' || appId === 'iterm2' || appId === 'ghostty') {
-    return [{ program: 'open', args: ['-a', appName, projectPath] }];
-  }
-
-  const specs: LaunchSpec[] = [];
-
-  const cli = CLI_BY_APP_ID[appId];
-  if (cli) {
-    specs.push({ program: cli, args: ['-n', projectPath] });
-  }
-
-  if (JETBRAINS_APP_IDS.has(appId)) {
-    specs.push({ program: 'open', args: ['-na', appName, '--args', projectPath] });
-  }
-
-  specs.push({ program: 'open', args: ['-a', appName, projectPath] });
-  return specs;
-};
-
-const buildOpenFileSpecs = ({ filePath, appId, appName }: FileOpenIdentity): LaunchSpec[] => {
-  if (appId === 'finder') {
-    return [{ program: 'open', args: ['-R', filePath] }];
-  }
-
-  const parentDir = path.dirname(filePath);
-  if (appId === 'terminal' || appId === 'iterm2' || appId === 'ghostty') {
-    return [{ program: 'open', args: ['-a', appName, parentDir] }];
-  }
-
-  const specs: LaunchSpec[] = [];
-
-  const cli = CLI_BY_APP_ID[appId];
-  if (cli) {
-    specs.push({ program: cli, args: [filePath] });
-  }
-
-  specs.push({ program: 'open', args: ['-a', appName, filePath] });
-  return specs;
-};
-
-const quoteWindowsCommandArg = (value: unknown): string => `"${String(value).replace(/"/g, '""')}"`;
-
-const resolveWindowsLaunchProgram = (program: string): string | null => {
-  if (path.isAbsolute(program)) {
-    return fs.existsSync(program) ? program : null;
-  }
-  return runWhere(program);
-};
-
-const launchWindowsCommandScript = (spec: LaunchSpec, program: string): void => {
-  const commandLine = ['call', quoteWindowsCommandArg(program), ...spec.args.map(quoteWindowsCommandArg)].join(' ');
-  const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-    windowsVerbatimArguments: true,
-  });
-  child.unref();
-};
-
-const launchWindowsSpec = (spec: LaunchSpec): void => {
-  const program = resolveWindowsLaunchProgram(spec.program);
-  if (!program) {
-    throw new Error('program not found');
-  }
-
-  if (spec.shellStart) {
-    const commandLine = ['start', '""', quoteWindowsCommandArg(program), ...spec.args.map(quoteWindowsCommandArg)].join(' ');
-    const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-      windowsVerbatimArguments: true,
-    });
-    child.unref();
-    return;
-  }
-
-  if (/\.(cmd|bat)$/i.test(program)) {
-    launchWindowsCommandScript(spec, program);
-    return;
-  }
-
-  const child = spawn(program, spec.args, {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-  });
-  child.unref();
-};
-
-const runSpecChain = (specs: LaunchSpec[], appName: string): void => {
-  if (!Array.isArray(specs) || specs.length === 0) {
-    throw new Error(`Failed to open in ${appName}: no launch candidates`);
-  }
-
-  if (process.platform === 'win32') {
-    const failures: string[] = [];
-    for (const spec of specs) {
-      try {
-        launchWindowsSpec(spec);
-        return;
-      } catch (error) {
-        failures.push(`${spec.program}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    throw new Error(`Failed to open in ${appName}: ${failures.join('; ')}`);
-  }
-
-  const failures: string[] = [];
-  for (const spec of specs) {
-    const result = spawnSync(spec.program, spec.args, { stdio: 'ignore', windowsHide: true });
-    if (result.error) {
-      failures.push(`${spec.program}: ${result.error.message}`);
-      continue;
-    }
-    if (result.status === 0) {
-      return;
-    }
-    failures.push(`${spec.program} exited ${result.status}`);
-  }
-  throw new Error(`Failed to open in ${appName}: ${failures.join('; ')}`);
-};
 
 const finiteNumber = (value: unknown): number | null => (
   typeof value === 'number' && Number.isFinite(value) ? value : null
@@ -4333,8 +3202,24 @@ const handleInvoke = async (
       return { mime, base64: bytes.toString('base64'), size: bytes.length };
     }
 
+    case 'desktop_get_notification_delivery':
+      return readNotificationDelivery();
+
+    case 'desktop_set_notification_delivery': {
+      await mutateSettingsRoot(root => {
+        const current = readNotificationDelivery(root);
+        root.desktopNotificationDelivery = {
+          nativeNotificationsEnabled: typeof args.nativeNotificationsEnabled === 'boolean'
+            ? args.nativeNotificationsEnabled : current.nativeNotificationsEnabled,
+          notificationMode: args.notificationMode === 'always' || args.notificationMode === 'hidden-only'
+            ? args.notificationMode : current.notificationMode,
+        } satisfies DesktopNotificationDelivery;
+      });
+      return readNotificationDelivery();
+    }
+
     case 'desktop_notify':
-      maybeShowNativeNotification(args, getWindowRuntimeConfig(browserWindow));
+      maybeShowNativeNotification(args, getWindowRuntimeConfig(browserWindow), readNotificationDelivery());
       return null;
 
     case 'desktop_tray_update':
@@ -4411,119 +3296,25 @@ const handleInvoke = async (
       return null;
     }
 
-    case 'desktop_open_in_app': {
-      const projectPath = typeof args.projectPath === 'string' ? args.projectPath.trim() : '';
-      const appId = typeof args.appId === 'string' ? args.appId.trim().toLowerCase() : '';
-      const appName = typeof args.appName === 'string' ? args.appName.trim() : '';
-      if (!projectPath || !appId || !appName) {
-        throw new Error('Project path, app id, and app name are required');
-      }
-      const validated = await validateLocalPath(projectPath, 'Project path');
-      if (process.platform === 'win32') {
-        if (appId === 'finder') {
-          const error = await shell.openPath(validated.path);
-          if (error) throw new Error(error);
-          return null;
-        }
-        runSpecChain(buildWindowsOpenProjectSpecs({ projectPath: validated.path, appId, appName }), appName);
-        return null;
-      }
-      if (process.platform === 'linux') {
-        const entries = await getLinuxDesktopEntries();
-        await runLinuxSpecChain(buildLinuxOpenSpecs({
-          targetPath: validated.path,
-          appId,
-          appName,
-          targetKind: 'project',
-          entries,
-        }), appName);
-        return null;
-      }
-      if (process.platform !== 'darwin') {
-        throw new Error(unsupportedAppSpecificOpenError('projects'));
-      }
-      runSpecChain(buildOpenProjectSpecs({ projectPath: validated.path, appId, appName }), appName);
-      return null;
-    }
-
+    case 'desktop_open_in_app':
     case 'desktop_open_file_in_app': {
-      const filePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
+      const targetKind = command === 'desktop_open_in_app' ? 'project' : 'file';
+      const rawPath = targetKind === 'project' ? args.projectPath : args.filePath;
+      const target = typeof rawPath === 'string' ? rawPath.trim() : '';
       const appId = typeof args.appId === 'string' ? args.appId.trim().toLowerCase() : '';
       const appName = typeof args.appName === 'string' ? args.appName.trim() : '';
-      if (!filePath || !appId || !appName) {
-        throw new Error('File path, app id, and app name are required');
-      }
-      const validated = await validateLocalPath(filePath, 'File path');
-      if (process.platform === 'win32') {
-        runSpecChain(buildWindowsOpenFileSpecs({ filePath: validated.path, appId, appName }), appName);
-        return null;
-      }
-      if (process.platform === 'linux') {
-        const entries = await getLinuxDesktopEntries();
-        await runLinuxSpecChain(buildLinuxOpenSpecs({
-          targetPath: validated.path,
-          appId,
-          appName,
-          targetKind: 'file',
-          entries,
-        }), appName);
-        return null;
-      }
-      if (process.platform !== 'darwin') {
-        throw new Error(unsupportedAppSpecificOpenError('files'));
-      }
-      runSpecChain(buildOpenFileSpecs({ filePath: validated.path, appId, appName }), appName);
+      const label = targetKind === 'project' ? 'Project path' : 'File path';
+      if (!target || !appId || !appName) throw new Error(`${label}, app id, and app name are required`);
+      const validated = await validateLocalPath(target, label);
+      await openDesktopApp({ targetPath: validated.path, targetKind, appId, appName });
       return null;
     }
 
-    case 'desktop_filter_installed_apps': {
-      if (process.platform === 'win32') {
-        return (await buildWindowsInstalledApps(args.apps)).map((app) => app.name);
-      }
-      if (process.platform === 'linux') {
-        return filterLinuxInstalledApps(args.apps);
-      }
-      if (process.platform !== 'darwin') {
-        throw new Error('desktop_filter_installed_apps is only supported on macOS, Windows, and Linux');
-      }
-      if (!Array.isArray(args.apps)) return [];
-      const results = await Promise.all(
-        args.apps.map(async (appName) => (await isAppBundleInstalled(String(appName))) ? String(appName) : null)
-      );
-      return results.filter((result): result is string => typeof result === 'string');
-    }
+    case 'desktop_filter_installed_apps':
+      return filterDesktopInstalledApps(args.apps);
 
-    case 'desktop_fetch_app_icons': {
-      if (process.platform === 'win32') {
-        const names = Array.isArray(args.apps) ? args.apps : [];
-        const results = [];
-        for (const name of names) {
-          const appName = String(name || '').trim();
-          if (!appName) continue;
-          const appId = getWindowsAppIdForName(appName);
-          const dataUrl = appId === 'terminal'
-            ? imageFileToDataUrl(resolveWindowsTerminalIconPath()) || await windowsIconToDataUrl(resolveWindowsAppIconExecutable({ appId, appName }))
-            : await windowsIconToDataUrl(resolveWindowsAppIconExecutable({ appId, appName }));
-          if (dataUrl) results.push({ app: appName, data_url: dataUrl });
-        }
-        return results;
-      }
-      if (process.platform === 'linux') {
-        return fetchLinuxAppIcons(Array.isArray(args.apps) ? args.apps : []);
-      }
-      if (process.platform !== 'darwin') {
-        throw new Error('desktop_fetch_app_icons is only supported on macOS, Windows, and Linux');
-      }
-      const names = Array.isArray(args.apps) ? args.apps : [];
-      const results = [];
-      for (const name of names) {
-        const appPath = await resolveAppBundlePath(String(name));
-        if (!appPath) continue;
-        const dataUrl = await iconToDataUrl(await resolveAppIconPath(appPath), String(name));
-        if (dataUrl) results.push({ app: String(name), dataUrl });
-      }
-      return results;
-    }
+    case 'desktop_fetch_app_icons':
+      return fetchDesktopAppIcons(args.apps);
 
     case 'desktop_get_installed_apps': {
       const cachePath = buildInstalledAppsCachePath();
@@ -5239,130 +4030,32 @@ app.on('web-contents-created', (_event, contents) => {
 // remote page could read arbitrary local files, open arbitrary apps, etc.
 //
 // Strategy: commands fall into two buckets by capability, not by origin.
-// Presentation-only window operations remain available to a remote renderer.
-// Saved-host enumeration, network probing, LAN discovery, filesystem access,
-// shell operations, installed-app scans, relaunch, and file dialogs stay local:
-// several of those return credentials or let the main process reach resources
-// that the remote page itself cannot access.
-const ipcSenderUrl = (event: IpcMainEvent | IpcMainInvokeEvent): string => {
-  const frameUrl = typeof event?.senderFrame?.url === 'string' ? event.senderFrame.url : '';
-  if (frameUrl) return frameUrl;
-  return typeof event?.sender?.getURL === 'function' ? event.sender.getURL() : '';
-};
-
-const isLocalSender = (event: IpcMainEvent | IpcMainInvokeEvent): boolean => isTrustedLocalRendererUrl(ipcSenderUrl(event), {
-  uiProtocol: UI_PROTOCOL,
-  developmentUiOrigin: isDev ? `http://127.0.0.1:${process.env.VARIN_HMR_UI_PORT || '5173'}` : '',
-  localOrigins: [state.localOrigin, state.sidecarUrl],
-});
-
-ipcMain.on('varin:bootstrap', (event) => {
-  const browserWindow = BrowserWindow.fromWebContents(event.sender);
-  const runtimeConfig = getWindowRuntimeConfig(browserWindow);
-  event.returnValue = createPreloadBootstrapPayload({
-    senderUrl: ipcSenderUrl(event),
+registerDesktopRendererIpc({
+  trust: () => ({
     uiProtocol: UI_PROTOCOL,
     developmentUiOrigin: isDev ? `http://127.0.0.1:${process.env.VARIN_HMR_UI_PORT || '5173'}` : '',
     localOrigins: [state.localOrigin, state.sidecarUrl],
-    localOrigin: state.localOrigin || state.sidecarUrl || '',
-    apiBaseUrl: runtimeConfig.apiBaseUrl,
-    clientToken: runtimeConfig.clientToken,
-    requestHeaders: sanitizeRuntimeRequestHeaders(runtimeConfig.requestHeaders),
-    relayHostId: runtimeConfig.relayHostId,
-    homeDirectory: resolveLocalWorkspaceHome(),
-    macosMajor: macosMajorVersion(),
-    macVibrancy: process.platform !== 'darwin' || readSettingsRoot().desktopVibrancy !== false,
-    trayEnabled: process.platform !== 'darwin' || readSettingsRoot().desktopMacMenuBarEnabled !== false,
-    locale: desktopLocaleConfigured ? getNativeLocale() : undefined,
-  });
-});
-
-ipcMain.handle('varin:invoke', async (event: IpcMainInvokeEvent, rawCommand: unknown, rawArgs: unknown) => {
-  const command = isVarinDesktopCommand(rawCommand) ? rawCommand : null;
-  const args = recordOf(rawArgs);
-  if (!isLocalSender(event) && (!command || !REMOTE_SAFE_DESKTOP_COMMANDS.has(command))) {
-    log.warn(`[ipc] rejected ${typeof rawCommand === 'string' ? rawCommand : '(invalid command)'} from non-local origin: ${event.sender?.getURL?.() || '(unknown)'}`);
-    throw new Error('IPC not available for this origin');
-  }
-  if (!command) throw new Error('Unknown desktop command');
-  const browserWindow = BrowserWindow.fromWebContents(event.sender);
-  return handleInvoke(browserWindow, command, args);
-});
-
-ipcMain.handle('varin:dialog:open', async (event: IpcMainInvokeEvent, rawOptions: unknown) => {
-  // Native file dialogs expose absolute local paths; never grant to remote.
-  if (!isLocalSender(event)) {
-    log.warn(`[ipc] rejected dialog:open from non-local origin: ${event.sender?.getURL?.() || '(unknown)'}`);
-    throw new Error('IPC not available for this origin');
-  }
-  const options = recordOf(rawOptions);
-  const browserWindow = BrowserWindow.fromWebContents(event.sender);
-  const title = typeof options.title === 'string' ? options.title : '';
-  const defaultPath = typeof options.defaultPath === 'string' ? options.defaultPath.trim() : '';
-  const filters = Array.isArray(options.filters)
-    ? options.filters.map((rawFilter) => {
-        const filter = recordOf(rawFilter);
-        return {
-          name: typeof filter.name === 'string' && filter.name.trim() ? filter.name : nativeText('Files'),
-          extensions: Array.isArray(filter.extensions)
-            ? filter.extensions.filter((extension): extension is string => typeof extension === 'string' && Boolean(extension.trim()))
-            : [],
-        };
-      })
-    : [];
-  const properties = [
-      options?.directory ? 'openDirectory' : 'openFile',
-      options?.multiple ? 'multiSelections' : null,
-      'createDirectory',
-    ].filter((property): property is NonNullable<OpenDialogOptions['properties']>[number] => typeof property === 'string');
-  const dialogOptions: OpenDialogOptions = {
-    title: title || nativeText(options.directory ? 'Select Folder' : 'Open File'),
-    buttonLabel: nativeText(options.directory ? 'Select Folder' : 'Open'),
-    ...(defaultPath ? { defaultPath } : {}),
-    ...(filters.length > 0 ? { filters } : {}),
-    properties,
-  };
-  const result = browserWindow
-    ? await dialog.showOpenDialog(browserWindow, dialogOptions)
-    : await dialog.showOpenDialog(dialogOptions);
-  if (result.canceled) return null;
-  const grantFilePath = async (filePath: string) => {
-    if (options?.directory || __VARIN_LIGHT_DESKTOP__) return { path: filePath };
-    try {
-      const grant = await (await loadEmbeddedHost()).mintOutsideFileGrant(filePath, { scopes: ['stat', 'read', 'raw'], fsPromises: fsp, path });
-      return { path: grant.path, outsideFileGrant: grant.outsideFileGrant, expiresAt: grant.expiresAt };
-    } catch (error) {
-      log.warn(`[ipc] failed to mint outside file grant: ${errorMessage(error)}`);
-      return { path: filePath };
-    }
-  };
-  if (options?.returnGrant) {
-    if (options?.multiple) {
-      return Promise.all(result.filePaths.map((filePath) => grantFilePath(filePath)));
-    }
-    return result.filePaths[0] ? grantFilePath(result.filePaths[0]) : null;
-  }
-  if (options?.multiple) return result.filePaths;
-  return result.filePaths[0] || null;
-});
-
-ipcMain.handle('varin:file:grant-existing', async (event, filePath) => {
-  if (!isLocalSender(event)) {
-    log.warn(`[ipc] rejected file:grant-existing from non-local origin: ${event.sender?.getURL?.() || '(unknown)'}`);
-    throw new Error('IPC not available for this origin');
-  }
-
-  const targetPath = typeof filePath === 'string' ? filePath.trim() : '';
-  if (!targetPath) {
-    throw new Error('Path is required');
-  }
-
-  const grant = await (await loadEmbeddedHost()).mintOutsideFileGrant(targetPath, { scopes: ['stat', 'read', 'raw'], fsPromises: fsp, path });
-  return {
-    path: grant.path,
-    outsideFileGrant: grant.outsideFileGrant,
-    expiresAt: grant.expiresAt,
-  };
+  }),
+  bootstrap: browserWindow => {
+    const runtime = getWindowRuntimeConfig(browserWindow);
+    return {
+      localOrigin: state.localOrigin || state.sidecarUrl || '',
+      apiBaseUrl: runtime.apiBaseUrl,
+      clientToken: runtime.clientToken,
+      requestHeaders: sanitizeRuntimeRequestHeaders(runtime.requestHeaders),
+      relayHostId: runtime.relayHostId,
+      homeDirectory: resolveLocalWorkspaceHome(),
+      macosMajor: macosMajorVersion(),
+      macVibrancy: process.platform !== 'darwin' || readSettingsRoot().desktopVibrancy !== false,
+      trayEnabled: process.platform !== 'darwin' || readSettingsRoot().desktopMacMenuBarEnabled !== false,
+      locale: desktopLocaleConfigured ? getNativeLocale() : undefined,
+    };
+  },
+  invoke: handleInvoke,
+  nativeFileGrants: !__VARIN_LIGHT_DESKTOP__,
+  grantFile: async filePath => (await loadEmbeddedHost()).mintOutsideFileGrant(filePath, {
+    scopes: ['stat', 'read', 'raw'], fsPromises: fsp, path,
+  }),
 });
 
 // --- Native tray / menu bar ---------------------------------------------------
@@ -5490,10 +4183,10 @@ const focusMainWindowWithThread = async (
   await routeThreadWindow<BrowserWindow, Partial<RendererRuntimeConfig>>(target, runtimeConfig, {
     current: () => state.mainWindow && !state.mainWindow.isDestroyed() ? state.mainWindow : null,
     host: getWindowRuntimeConfig,
-    loading: window => window.webContents.isLoading(),
+    loading: window => !canDeliverWindowNavigation(window),
     activate: focusMainWindowRuntime,
     focus: window => { if (window.isMinimized()) window.restore(); window.show(); window.focus(); },
-    queue: (identity, host) => { pendingDeepLinks.push({ type: 'thread', value: identity.threadId, branchId: identity.branchId, directory: identity.directory || '', runtimeConfig: host }); },
+    queue: (identity, host) => { desktopDeepLinks.queue({ type: 'thread', value: identity.threadId, branchId: identity.branchId, directory: identity.directory || '', runtimeConfig: host }); },
     emit: (window, identity, host) => emitToWindow(window, 'varin:open-thread', { ...identity, apiBaseUrl: host.apiBaseUrl, relayHostId: host.relayHostId }),
   });
 };
@@ -5503,7 +4196,7 @@ const emitTrayActionWhenReady = async (action: TrayAction): Promise<boolean> => 
     ? state.mainWindow
     : await revealMainWindow();
   if (!target || target.isDestroyed()) return false;
-  if (target.id === state.mainWindow?.id && target.webContents.isLoading()) {
+  if (target.id === state.mainWindow?.id && !isMainWindowReadyForDeepLink()) {
     pendingTrayActions.push(action);
     return false;
   }
@@ -5572,65 +4265,15 @@ const dispatchTrayAction = async (action: TrayAction | undefined): Promise<void>
   // show-main-window: revealing the window above is the whole action.
 };
 
-app.on('window-all-closed', () => {
-  if (process.platform === 'darwin' && !state.quitRequested) {
-    return;
-  }
-
-  // When tray is enabled (remote mode), hide windows instead of quitting.
-  // The app stays alive in the system tray to receive notifications.
-  if (state.trayEnabled && !state.quitRequested) {
-    return;
-  }
-  if (process.platform !== 'darwin') {
-    if (state.installingUpdate) {
-      app.quit();
-    } else {
-      void requestQuitWithConfirmation();
-    }
-  }
-});
-
-app.on('second-instance', (_event, argv) => {
-  const urls = Array.isArray(argv)
-    ? argv.filter((arg) => typeof arg === 'string' && arg.startsWith(`${DEEP_LINK_PROTOCOL}://`))
-    : [];
-  if (urls.length > 0) handleDeepLinks(urls);
-  if (BrowserWindow.getAllWindows().some(isConversationWindow)) {
-    focusForegroundWindow();
-  } else {
-    void openMainWindow();
-  }
-});
-
-app.on('open-url', (event, url) => {
-  event.preventDefault();
-  handleDeepLinks([url]);
-  if (!BrowserWindow.getAllWindows().some(isConversationWindow)) {
-    void openMainWindow();
-  }
-});
-
-app.on('activate', async () => {
-  const windows = BrowserWindow.getAllWindows().filter(isConversationWindow);
-  // Only spawn a main window when there is genuinely nothing to come back to.
-  if (windows.length === 0) {
-    await openMainWindow();
-    return;
-  }
-
-  // Otherwise bring back the surface the user was last on — restoring it if
-  // minimized — instead of surfacing a hidden window or creating a new one.
-  // This covers e.g. "only a minimized mini-chat remains": it should un-minimize
-  // rather than open the main window.
-  const remembered = resolveTraySurface();
-  const targetWindow = (remembered && !remembered.isDestroyed())
-    ? remembered
-    : (windows.find((window) => window.isVisible() && !window.isMinimized()) || windows[0]);
-  if (!targetWindow) return;
-  if (targetWindow.isMinimized()) targetWindow.restore();
-  targetWindow.show();
-  targetWindow.focus();
+registerDesktopWindowLifecycle({
+  protocol: DEEP_LINK_PROTOCOL,
+  quitState: state,
+  isConversationWindow,
+  handleDeepLinks: desktopDeepLinks.receive,
+  openMainWindow,
+  focusForegroundWindow,
+  resolveTraySurface,
+  requestQuit: requestQuitWithConfirmation,
 });
 
 app.whenReady().then(async () => {
@@ -5660,6 +4303,7 @@ app.whenReady().then(async () => {
     Menu.setApplicationMenu(buildAutoHiddenMenu());
   }
   setupTray();
+  observeDesktopResume(timestamp => emitToAllWindows('varin:system-resume', { timestamp }));
 
   if ((process.platform === 'darwin' || process.platform === 'win32') && app.isPackaged) {
     const openAtLogin = loginItemSettings?.openAtLogin === true;
@@ -5698,9 +4342,6 @@ app.whenReady().then(async () => {
     state.startupResolved = !shouldSkipLocalServer();
     state.initScript = buildInitScript(localOrigin, state.bootOutcome, apiBaseUrl, clientToken, state.requestHeaders);
     setupTrayAndListener(bootOutcome);
-    powerMonitor.on('resume', () => {
-      emitToAllWindows('varin:system-resume', { timestamp: Date.now() });
-    });
     log.info('[electron] started in background without window');
     return;
   }
@@ -5711,8 +4352,7 @@ app.whenReady().then(async () => {
     url: null,
   });
 
-  const initial = extractInitialDeepLinks();
-  if (initial.length > 0) handleDeepLinks(initial);
+  desktopDeepLinks.receive(desktopDeepLinkArguments(process.argv));
 
   const { initialUrl, localOrigin, bootOutcome, apiBaseUrl, clientToken, requestHeaders, relayHostId } = await resolveInitialUrl();
   await activateMainWindow(initialUrl, localOrigin, bootOutcome, { apiBaseUrl, clientToken, requestHeaders, relayHostId });
@@ -5731,11 +4371,6 @@ app.whenReady().then(async () => {
   // notifications for task completion, errors, and permission requests.
   setupTrayAndListener(bootOutcome);
 
-  // Notify renderer on OS wake-from-sleep so the SSE event pipeline can
-  // reconnect immediately instead of waiting for the heartbeat watchdog.
-  powerMonitor.on('resume', () => {
-    emitToAllWindows('varin:system-resume', { timestamp: Date.now() });
-  });
 }).catch(async (error) => {
   log.error('[electron] startup failed:', error);
   try {

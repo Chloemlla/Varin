@@ -29,6 +29,7 @@ export function createFileRecoveryService(options: {
   documents: RecoveryEditors;
   sourceDirectory?: Pick<SourceDirectory, 'list'>;
   resolveFiles(identity: RecoveryIdentity): Promise<KernelFileResourceBackend>;
+  compareOfficePages?: ReturnType<typeof import('../office/page-comparison.js').createOfficePageComparison>;
 }) {
   const request = async (input: FileRecoveryRequest, sourceRunId: string, source: LaunchSource, device?: string): Promise<Record<string, unknown>> => {
     const run = await options.runtime.run(sourceRunId);
@@ -40,21 +41,25 @@ export function createFileRecoveryService(options: {
       if (result.source) result.source = { ...(result.source as FileRecoveryResult['source']), sourceId: id };
       return result;
     };
-    const method: RecoveryMethod = input.action === 'restore' || input.action === 'undo' ? 'recovery.files.restore'
+    const method: RecoveryMethod = input.action === 'restore' || input.action === 'undo' || input.action === 'resume' ? 'recovery.files.restore'
       : input.action === 'name' ? 'recovery.point.create' : input.action === 'release' ? 'recovery.point.release' : 'recovery.points';
-    const args: Record<string, unknown> = input.action === 'undo' ? { undo: input.operationId }
+    const args: Record<string, unknown> = input.action === 'resume' ? {} : input.action === 'undo' ? { undo: input.operationId }
       : input.action === 'name' ? { name: input.name } : input.action === 'operation' ? { operation: input.operationId }
       : { ...(input.point ? { point: input.point } : {}), ...(input.cursor !== undefined ? { cursor: input.cursor } : {}), ...(input.limit !== undefined ? { limit: input.limit } : {}) };
-    if (input.paths) args.paths = input.paths;
-    if (input.overwritePaths) args.overwritePaths = input.overwritePaths;
+    if (input.action !== 'resume') {
+      if (input.paths) args.paths = input.paths;
+      if (input.overwritePaths) args.overwritePaths = input.overwritePaths;
+    }
     if (input.action === 'history') args.operations = true;
     const preview = input.action === 'preview' ? { path: input.path!,
+      ...(input.visualPage !== undefined ? { visualPage:input.visualPage } : {}),
       ...(input.currentOffset !== undefined ? { currentOffset: input.currentOffset } : {}),
       ...(input.targetOffset !== undefined ? { targetOffset: input.targetOffset } : {}) } : undefined;
     // One identifier survives a transport retry; undo identifies a new operation.
-    const operationId = method === 'recovery.points' ? undefined : input.requestId ?? randomUUID();
+    const operationId = method === 'recovery.points' ? undefined
+      : input.action === 'resume' ? input.operationId : input.requestId ?? randomUUID();
     let activeTurns: RecoveryRangeTurn[] = [];
-    if (method === 'recovery.files.restore' || input.point?.startsWith('current:')) {
+    if (input.action !== 'resume' && (method === 'recovery.files.restore' || input.point?.startsWith('current:'))) {
       const latest = (await options.runtime.recoverySources(input.conversation)).find(item => sourceKey(item.runId, item.source) === sourceKey(sourceRunId, source));
       if (latest) {
         const active = await options.runtime.run(latest.runId);
@@ -95,7 +100,7 @@ export function createFileRecoveryService(options: {
         threadId: run.thread_id, runId: sourceRunId, rootId, canonicalRoot: root, sourceMode: source.mode } };
     const files = await options.resolveFiles(identity);
     const result: Record<string, unknown> = input.action === 'storage' ? { storage: await files.recoveryStorage(identity) }
-      : preview ? { preview: await files.previewRecoveryFile(identity, command, preview) }
+      : preview ? { preview: await files.previewRecoveryFile(identity, command, preview, undefined, options.compareOfficePages) }
       : method === 'recovery.files.restore'
       ? await restoreFilesWithEditors(options.documents, files, identity, command)
       : await files.recoveryFiles(identity, method, command);
@@ -111,7 +116,7 @@ export function createFileRecoveryService(options: {
         : (await options.runtime.launch(input.sourceRunId))?.selection.source;
       if (!source) throw new Error('This recovery point has no original physical worktree');
       const result = await request(input, input.sourceRunId, source);
-      return input.action === 'restore' || input.action === 'undo' || input.action === 'operation'
+      return input.action === 'restore' || input.action === 'resume' || input.action === 'undo' || input.action === 'operation'
         ? { operation: { ...result, sourceRunId: input.sourceRunId, sourceId: sourceId(input.sourceRunId, source) } as unknown as NonNullable<FileRecoveryResult['operation']> } : result as FileRecoveryResult;
     }
     const [frozenSources, directory] = await Promise.all([options.runtime.recoverySources(input.conversation), options.sourceDirectory?.list().catch(() => undefined)]);

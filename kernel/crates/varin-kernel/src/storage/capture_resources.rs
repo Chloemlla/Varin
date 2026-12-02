@@ -13,10 +13,20 @@ use super::file_identity::capture_identity;
 #[derive(Clone)]
 pub(super) struct CaptureReuse { identity: String, object_identity: Option<String>, state: FileState }
 
-enum CaptureRequest {
+pub(crate) enum CaptureRequest {
     Single(KernelFileCaptureParams),
     Batch(KernelFileCaptureBatchParams),
     Observation { path: String },
+}
+impl CaptureRequest {
+    pub(crate) fn from_wire(method: &str, value: &Value) -> Result<Self, KernelError> {
+        use serde::Deserialize;
+        match method {
+            "file.capture" => KernelFileCaptureParams::deserialize(value).map(Self::Single),
+            "file.captureBatch" => KernelFileCaptureBatchParams::deserialize(value).map(Self::Batch),
+            _ => return Err(KernelError::Protocol("unknown capture method".into())),
+        }.map_err(|error| KernelError::Protocol(format!("invalid {method} params: {error}")))
+    }
 }
 fn paths_from_request(request: &CaptureRequest) -> &[String] {
     match request { CaptureRequest::Single(params) => std::slice::from_ref(&params.path),
@@ -33,27 +43,32 @@ pub(super) fn observe_effect(root: &FileRoot, path: &str, grant: &Grant, cancel:
 /// A stopped text writer has only two candidate byte sequences. A stable native
 /// identity covers its single hash pass. Unversioned filesystems use capture verification.
 pub(super) fn observe_text_effect(root: &FileRoot, path: &str, grant: &Grant, cancel: &AtomicBool) -> Result<FileState, KernelError> {
+    observe_versioned_effect(root, path, grant, cancel).map(|(state, _)| state)
+}
+
+pub(super) fn observe_versioned_effect(root: &FileRoot, path: &str, grant: &Grant, cancel: &AtomicBool) -> Result<(FileState, Option<String>), KernelError> {
     let resolve = || resolve_admitted_resource(root, path, grant, false);
     let hooks = CaptureHooks::default();
     let entry = read_entry(resolve, cancel, &hooks)?;
     if entry.identity.is_none() && !matches!(entry.state, FileState::Missing) {
-        return verify_entry(entry, resolve, None, cancel, &hooks).map(|result| result.state);
+        return verify_entry(entry, resolve, None, cancel, &hooks).map(|result| (result.state, result.identity));
     }
-    Ok(entry.state)
+    Ok((entry.state, entry.identity))
 }
 pub(crate) struct CapturePreparation {
     request: CaptureRequest,
     root: FileRoot,
-    grant: Grant,
+    authority: Arc<super::authority_store::FileAuthority>,
     paths: Vec<FileLeaseResource>,
     expected: Option<BTreeMap<String,FileState>>,
     cancellation: Arc<AtomicBool>,
 }
 impl CapturePreparation {
     pub(crate) fn resolve(&self)->Result<Vec<CanonicalFileLeaseResource>,KernelError>{
+        let grant = self.authority.grant()?;
         let resolve=||self.paths.iter().map(|path|{
             check(&self.cancellation)?;
-            let resource=resolve_admitted_resource(&self.root,&path.path,&self.grant,true)?;
+            let resource=resolve_admitted_resource(&self.root,&path.path,grant,true)?;
             Ok(CanonicalFileLeaseResource{absolute:canonical_lease_path(resource.absolute)?,subtree:false})
         }).collect::<Result<Vec<_>,KernelError>>();
         let canonical=resolve()?;
@@ -66,6 +81,7 @@ pub(crate) struct CaptureTask {
     request: CaptureRequest,
     root: FileRoot,
     grant: Grant,
+    authority: Option<Arc<super::authority_store::FileAuthority>>,
     lease: FileLease,
     storage_root: PathBuf,
     cancellation: Arc<AtomicBool>,
@@ -667,14 +683,13 @@ fn capture_entry(
 impl Storage {
     /// A retained capture is the selection receipt, not a request to observe the
     /// pathname again. Host may also read this record after the original root exits.
-    pub(crate) fn retained_capture(&self, value: &Value, grant: &Grant) -> Result<Option<Value>,KernelError> {
-        let params: KernelFileCaptureParams=parse_file_params(value)?;
+    pub(crate) fn retained_capture(&self, params: &KernelFileCaptureParams, grant: &Grant) -> Result<Option<Value>,KernelError> {
         let Some(record_id)=params.retention_record_id.as_deref() else {return Ok(None)};
         if record_id.is_empty() || !params.store || params.operation_id.is_empty() {
             return Err(KernelError::Operation("Retained capture requires an identity and store:true".into()));
         }
-        let Some(record)=self.domain_record_value(&params.workspace_id,record_id)? else {return Ok(None)};
-        self.domain_record_get(&json!({"workspaceId":params.workspace_id,"recordId":record_id}),&grant.grant_id)?;
+        let record = self.read_domain_record(&params.workspace_id, record_id, grant)?;
+        if record.is_null() { return Ok(None); }
         if record["recordType"]!="attachment.capture" {return Err(KernelError::Authorization("Capture record identity belongs to another resource".into()));}
         let payload:Value=serde_json::from_str(record["payloadJson"].as_str().ok_or_else(||KernelError::Storage("Capture receipt missing".into()))?)?;
         let root=self.admitted_file_root(&params.root_id,grant)?;
@@ -700,12 +715,21 @@ impl Storage {
         grant: &Grant,
         cancellation: Arc<AtomicBool>,
     ) -> Result<CapturePreparation, KernelError> {
-        check(&cancellation)?;
         let request = match method {
             "file.capture" => CaptureRequest::Single(parse_file_params(value)?),
             "file.captureBatch" => CaptureRequest::Batch(parse_file_params(value)?),
             _ => return Err(KernelError::Protocol("unknown capture method".into())),
         };
+        self.prepare_capture_request(request, grant, cancellation)
+    }
+
+    pub(crate) fn prepare_capture_request(
+        &self,
+        request: CaptureRequest,
+        grant: &Grant,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<CapturePreparation, KernelError> {
+        check(&cancellation)?;
         if let CaptureRequest::Single(params)=&request {
             if params.retention_record_id.as_deref().is_some_and(str::is_empty) || (params.retention_record_id.is_some() && (!params.store || params.operation_id.is_empty())) {
                 return Err(KernelError::Operation("Retained capture requires an identity and store:true".into()));
@@ -766,20 +790,21 @@ impl Storage {
             .collect::<Result<Vec<_>, KernelError>>()?;
         if root.owning_workspace_id != *workspace_id { return Err(KernelError::Authorization("Capture workspace differs from its root".into())); }
         if let Some(id)=supplied_lease { self.active_file_worker_lease(grant,root_id,id)?; }
-        Ok(CapturePreparation { request, root, grant:grant.clone(), paths, expected, cancellation })
+        Ok(CapturePreparation { request, root, authority:self.file_authorities.retain(grant)?, paths, expected, cancellation })
     }
     /// Legacy non-mounted recovery and direct owner fixtures use the same stages.
     pub(crate) fn prepare_capture(&mut self,method:&str,value:&Value,grant:&Grant,cancellation:Arc<AtomicBool>)->Result<CaptureTask,KernelError>{
         let task=self.prepare_capture_resolution(method,value,grant,cancellation)?;
         let resolved=task.resolve()?;
-        self.finish_capture_resolution(task,resolved,grant)
+        self.finish_capture_resolution(task,resolved)
     }
-    pub(crate) fn finish_capture_resolution(&mut self,prepared:CapturePreparation,canonical_resources:Vec<CanonicalFileLeaseResource>,grant:&Grant)->Result<CaptureTask,KernelError>{
-        let CapturePreparation { request, root, grant:original, paths, expected, cancellation }=prepared;
+    pub(crate) fn finish_capture_resolution(&mut self,prepared:CapturePreparation,canonical_resources:Vec<CanonicalFileLeaseResource>)->Result<CaptureTask,KernelError>{
+        let CapturePreparation { request, root, authority, paths, expected, cancellation }=prepared;
         check(&cancellation)?;
+        let grant = authority.grant()?;
         let admitted=self.admitted_file_root(&root.root_id,grant)?;
         if admitted.canonical_root!=root.canonical_root || admitted.execution_workspace_id!=root.execution_workspace_id
-            || admitted.owning_workspace_id!=root.owning_workspace_id || original.grant_id!=grant.grant_id {
+            || admitted.owning_workspace_id!=root.owning_workspace_id {
             return Err(KernelError::Authorization("Capture authority changed during physical admission".into()));
         }
         if paths.iter().any(|path|!path_allowed(grant,&path.path)) {return Err(KernelError::Authorization("Capture scope changed during admission".into()));}
@@ -822,6 +847,7 @@ impl Storage {
             request,
             root,
             grant: grant.clone(),
+            authority: Some(authority),
             lease,
             storage_root: self.root.clone(),
             cancellation,
@@ -850,6 +876,7 @@ impl Storage {
     }
     fn validate_capture(&self, task: &CaptureTask, grant: &Grant) -> Result<(), KernelError> {
         check(&task.cancellation)?;
+        if let Some(authority) = &task.authority { authority.grant()?; }
         let root = self.admitted_file_root(&task.root.root_id, grant)?;
         if root.canonical_root != task.root.canonical_root {
             return Err(KernelError::Authorization(
@@ -904,7 +931,7 @@ impl Storage {
     ) -> Result<Value, KernelError> {
         self.validate_capture(task, grant)?;
         if let CaptureRequest::Single(params)=&task.request {
-            if let Some(response)=self.retained_capture(&json!({"workspaceId":params.workspace_id,"rootId":params.root_id,"operationId":params.operation_id,"path":params.path,"store":params.store,"retentionRecordId":params.retention_record_id,"expectedReadVersion":params.expected_read_version}),grant)? {return Ok(response);}
+            if let Some(response) = self.retained_capture(params, grant)? { return Ok(response); }
         }
         let workspace_id = match &task.request {
             CaptureRequest::Single(params) => &params.workspace_id,
@@ -918,6 +945,16 @@ impl Storage {
         let CapturePublication { mut response, rows } = batch
             .publication
             .ok_or_else(|| KernelError::Storage("capture publication was not prepared".into()))?;
+        if matches!(task.request, CaptureRequest::Single(_)) && grant.capabilities.contains("recovery.maintenance") {
+            if let Some(entry) = batch.entries.first() {
+                if let FileState::RegularFile { object_hash, .. } = &entry.state {
+                    let formats = self.text_format_for_path(grant, &task.root, &entry.path)?;
+                    if let Some(format) = formats.format(&entry.path, object_hash) {
+                        response["textFormat"] = serde_json::to_value(format)?;
+                    }
+                }
+            }
+        }
         // Hits stay installed under exact-hash retention until the new owner commits.
         // Misses install only the verified second source pass.
         let mut installed = false;
@@ -1010,6 +1047,10 @@ impl Storage {
 }
 
 impl CaptureTask {
+    pub(crate) fn admitted_grant(&self) -> Result<Grant, KernelError> {
+        self.authority.as_ref().expect("capture request authority").grant().cloned()
+    }
+
     pub(super) fn observation(
         root: FileRoot,
         grant: Grant,
@@ -1022,6 +1063,7 @@ impl CaptureTask {
             request: CaptureRequest::Observation { path },
             root,
             grant,
+            authority: None,
             lease,
             storage_root,
             cancellation,
@@ -1072,7 +1114,7 @@ mod retained_capture_tests {
         assert_eq!(record["recordType"],"attachment.capture");assert_eq!(record["threadId"],"thread");
         let hash=record["references"][0]["objectHash"].as_str().unwrap().to_owned();
         fs::write(workspace.join("selected.bin"),b"later edited bytes").unwrap();
-        assert_eq!(storage.retained_capture(&params,&grant).unwrap(),Some(receipt.clone()));
+        assert_eq!(storage.retained_capture(&parse_file_params(&params).unwrap(),&grant).unwrap(),Some(receipt.clone()));
         let mut stale = params.clone();
         stale["operationId"] = json!("new-capture");
         stale["retentionRecordId"] = json!("capture:new");
@@ -1082,14 +1124,14 @@ mod retained_capture_tests {
         drop(stale_task);
         let mut wrong = params.clone();
         wrong["expectedReadVersion"] = json!("text-v1:utf-8:different-version");
-        assert!(storage.retained_capture(&wrong, &grant).is_err(), "receipt replay must not substitute another observed version");
+        assert!(storage.retained_capture(&parse_file_params(&wrong).unwrap(), &grant).is_err(), "receipt replay must not substitute another observed version");
         drop(task);drop(storage);
         let mut storage=Storage::open(&storage_root,"host").unwrap();
         let root=storage.file_root_register(&json!({"workspaceId":"workspace","executionWorkspaceId":"workspace","canonicalRoot":workspace}),&grant).unwrap();params["rootId"]=root["rootId"].clone();
         fs::remove_file(workspace.join("selected.bin")).unwrap();
-        assert_eq!(storage.retained_capture(&params,&grant).unwrap(),Some(receipt));
+        assert_eq!(storage.retained_capture(&parse_file_params(&params).unwrap(),&grant).unwrap(),Some(receipt));
         assert_eq!(fs::read(object_path(&storage_root,&hash).unwrap()).unwrap(),b"first selected bytes");
-        params["operationId"]=json!("different");assert!(storage.retained_capture(&params,&grant).is_err());
+        params["operationId"]=json!("different");assert!(storage.retained_capture(&parse_file_params(&params).unwrap(),&grant).is_err());
         drop(storage);fs::remove_dir_all(directory).unwrap();
     }
 }

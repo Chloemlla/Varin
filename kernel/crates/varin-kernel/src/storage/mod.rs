@@ -26,7 +26,9 @@ use crate::model::{
 };
 use crate::protocol::*;
 use crate::storage_schema::{
-    CATALOG_QUERY_INDEXES, CATALOG_SCHEMA, CATALOG_USER_VERSION, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES,
+    CATALOG_QUERY_INDEXES, CATALOG_SCHEMA, CATALOG_USER_VERSION, LEGACY_CATALOG_USER_VERSION,
+    REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, TYPED_METADATA_USER_VERSION,
+    METADATA_ROOTS_USER_VERSION, WORKSPACE_METADATA_ROOTS_SCHEMA, WORKSPACE_METADATA_SCHEMA,
 };
 
 mod authority_store;
@@ -57,6 +59,7 @@ mod file_reconciliation;
 mod file_resource_leases;
 pub(crate) mod file_lease_tasks;
 pub(crate) mod file_effects;
+mod file_operation_record;
 pub(crate) mod file_inspections;
 pub(crate) mod file_roots;
 pub(crate) mod file_resources;
@@ -65,7 +68,7 @@ mod maintenance;
 pub(crate) mod materialization;
 pub(crate) mod materialized_views;
 mod execution_views;
-mod objects;
+pub(crate) mod objects;
 pub(crate) mod object_views;
 pub(crate) mod file_content;
 mod operations;
@@ -77,13 +80,13 @@ mod versioned_workspaces_review;
 pub(crate) mod process_interactions;
 mod process_resources;
 pub(crate) mod process_tasks;
-mod records;
-mod recovery;
+pub(crate) mod records;
+pub(crate) mod recovery;
 mod recovery_journal;
 pub(crate) mod recovery_points;
 pub(crate) mod recovery_file_tasks;
 pub(crate) mod result_publication;
-mod state_tree;
+pub(crate) mod state_tree;
 mod tree_diff;
 mod source_authorities;
 mod source_mcp_deliveries;
@@ -237,9 +240,10 @@ pub(crate) struct Storage {
     streams: HashMap<String, BlobStream>,
     branch_builders: HashMap<String, BranchBuilder>,
     branch_write_builders: HashMap<String, BranchWriteBuilder>,
+    immutable_nodes: state_tree::ImmutableNodes,
     verified_objects: file_content::VerifiedObjects,
     text_formats: text_formats::Projection,
-    object_view_tasks: BTreeSet<String>,
+    object_view_tasks: BTreeMap<String, Arc<object_views::Flight>>,
     source_capture_cache: HashMap<(String, String), capture_resources::CaptureReuse>,
     blob_read_roots: blob_reads::BlobReadRoots,
     private_files: HashMap<String, Vec<std::sync::Weak<workspace_files::PrivateFile>>>,
@@ -248,6 +252,7 @@ pub(crate) struct Storage {
     workspace_holders: HashMap<String, (String, String)>,
     private_cleanup: Arc<workspace_files::StagingCleanup>,
     file_roots: HashMap<String, FileRoot>,
+    file_authorities: authority_store::FileAuthorityRegistry,
     native_file_roots: HashMap<String, (String, String, String)>,
     native_closing_roots: BTreeSet<(String,String)>,
     native_readers: std::sync::Mutex<HashMap<String,Vec<std::sync::Weak<native_sources::NativeReadRetention>>>>,

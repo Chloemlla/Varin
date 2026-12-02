@@ -1,31 +1,19 @@
 import type { ThreadIdentity } from '@varin/application-client';
 import type { SourceResourceOwner } from '@varin/protocol';
-import type { DocumentIdentity } from '@/lib/documents/types';
 import { workspacePathFromResourceId } from '@/lib/documents/path';
 import { openFileInMainEditor } from '@/lib/openFileInMainEditor';
-import { threadHostKey as getRuntimeKey } from '@/stores/useThreadStore';
 import { activeEditorTab } from '@/lib/workbench/editors/groups';
 import { openWorkbenchEditor, patchEditorViewState, peekEditorWorkbench } from '@/lib/workbench/editors/session';
 import { openProjectResourceFile } from '@/lib/workbench/editors/resource-workspace';
 import { createLegacyTextEditorViewState } from '@/lib/workbench/editors/view-state-core';
 import type { EditorSessionLink } from './types';
+import { getAgentEditorSession } from './session';
 import { getVarinExtensionCatalogState } from '@/lib/extensions/catalog-store';
 import { resolveVarinWorkbenchLayout, VARIN_WORKBENCH_IDE_PROFILE_ID } from '@varin/extension-contract';
 import { varinSurfaceRuntime } from '@/lib/extensions/surface-runtime';
 import { getResolvedWorkbenchWorkspaceId } from '@/lib/extensions/workbench-workspace';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
-
-const byResource = new Map<string, EditorSessionLink>();
-
-const keyOf = (identity: DocumentIdentity): string => `${identity.workspaceId}\0${identity.resourceId}`;
-
-const rememberEditorSessionLink = (link: EditorSessionLink): void => {
-  byResource.set(keyOf(link.identity), link);
-};
-
-export const peekEditorSessionLink = (identity: DocumentIdentity): EditorSessionLink | undefined => (
-  byResource.get(keyOf(identity))
-);
+import { BUILTIN_EDITOR_PROVIDER_IDS, type EditorViewState } from '@/lib/workbench/editors/types';
 
 export const revealResourceInEditor = (input: {
   workspaceId: string;
@@ -37,7 +25,9 @@ export const revealResourceInEditor = (input: {
   thread?: ThreadIdentity;
   entryId?: string;
   toolCallId?: string;
+  office?: { objectId?: string; changed?: string[] };
 }): void => {
+  const session = getAgentEditorSession();
   const path = workspacePathFromResourceId(input.workspaceRoot, input.resourceId);
   const workbenchLayout = getVarinExtensionCatalogState().snapshot?.workbench;
   const inAgent = workbenchLayout?.authoritative && resolveVarinWorkbenchLayout(workbenchLayout.document, {
@@ -48,14 +38,18 @@ export const revealResourceInEditor = (input: {
     const link: EditorSessionLink = { identity: { workspaceId, resourceId: input.resourceId }, thread: input.thread };
     if (input.entryId) link.entryId = input.entryId;
     if (input.toolCallId) link.toolCallId = input.toolCallId;
-    rememberEditorSessionLink(link);
+    session.rememberLink(link);
   };
   const inContextPanel = inAgent || Boolean(input.entryId
     && getResolvedWorkbenchWorkspaceId(useDirectoryStore.getState().currentDirectory ?? '') !== input.workspaceId);
+  const officeState: EditorViewState | undefined = input.office ? {
+    providerState: { providerId: BUILTIN_EDITOR_PROVIDER_IDS.office, schemaVersion: 1,
+      value: { ...(input.office.objectId ? { objectId: input.office.objectId } : {}), changed: input.office.changed ?? [] } },
+  } : undefined;
   if (inContextPanel || input.resourceOwner?.kind === 'managed_host') {
     const opened = openProjectResourceFile({ resourceOwner: input.resourceOwner ?? { kind: 'local' }, root: input.workspaceRoot, workspaceId: input.workspaceId }, input.resourceId, {
       target: inContextPanel ? 'context' : 'editor', preview: true,
-      ...(input.line ? { viewState: createLegacyTextEditorViewState({ cursorLine: input.line, ...(input.column ? { cursorColumn: input.column } : {}) }) } : {}),
+      ...(officeState ? { viewState: officeState } : input.line ? { viewState: createLegacyTextEditorViewState({ cursorLine: input.line, ...(input.column ? { cursorColumn: input.column } : {}) }) } : {}),
     });
     remember(opened.workspaceId);
     return;
@@ -69,15 +63,11 @@ export const revealResourceInEditor = (input: {
   if (!openedInMain) openWorkbenchEditor(input.workspaceId, input.resourceId);
   const workbench = peekEditorWorkbench(input.workspaceId);
   const active = workbench ? activeEditorTab(workbench) : undefined;
+  if (active?.resourceId === input.resourceId && officeState) patchEditorViewState(input.workspaceId, active.viewId, officeState);
   if (active?.resourceId === input.resourceId && input.line) {
     patchEditorViewState(input.workspaceId, active.viewId, createLegacyTextEditorViewState({
       cursorLine: input.line,
       ...(input.column ? { cursorColumn: input.column } : {}),
     }));
   }
-};
-
-export const resetEditorSessionLinks = (runtimeKey?: string): void => {
-  if (runtimeKey && runtimeKey !== getRuntimeKey()) return;
-  byResource.clear();
 };

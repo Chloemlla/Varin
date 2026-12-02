@@ -469,6 +469,8 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       { path: 'harness.documentReading.doclingCommand', kind: 'string', scope: 'user', authority: 'permissions', default: DEFAULT_HARNESS_SETTINGS.documentReading.doclingCommand, note: 'Host executable name/path for optional PDF structure parsing.' },
       { path: 'harness.documentReading.tesseractCommand', kind: 'string', scope: 'user', authority: 'permissions', default: DEFAULT_HARNESS_SETTINGS.documentReading.tesseractCommand, note: 'Host executable name/path for optional OCR.' },
       { path: 'harness.documentReading.ocrLanguage', kind: 'string', scope: 'user', default: DEFAULT_HARNESS_SETTINGS.documentReading.ocrLanguage },
+      { path: 'harness.documentReading.officeEngine', kind: 'enum', scope: 'user', default: 'auto',
+        options: [{ value: 'auto' }, { value: 'microsoft' }, { value: 'wps' }, { value: 'libreoffice' }] },
     ],
     apply: 'next-run',
     helpRef: 'Optional Host-side PDF structure parsing and OCR executables; base text and page-image reading do not require them.',
@@ -608,7 +610,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { web: true } },
   },
   {
-    id: 'appearance.mobile-keyboard-mode', category: 'appearance', owner: 'app',
+    id: 'appearance.mobile-keyboard-mode', category: 'appearance', owner: 'client',
     field: { path: 'mobileKeyboardMode', kind: 'enum',
       options: [{ value: 'native' }, { value: 'resize-content' }] },
     apply: 'immediate',
@@ -618,7 +620,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { mobile: true, web: true } },
   },
   {
-    id: 'appearance.interface-font-size', category: 'appearance', owner: 'app',
+    id: 'appearance.interface-font-size', category: 'appearance', owner: 'client',
     fields: [
       { path: 'fontSize', kind: 'number', min: 50, max: 200, integer: true, unit: '%' },
       { path: 'uiFont', kind: 'string', nullable: true, note: 'font family override' },
@@ -629,13 +631,13 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { mobile: false } },
   },
   {
-    id: 'editor.code-font', category: 'editor', owner: 'app',
+    id: 'editor.code-font', category: 'editor', owner: 'client',
     field: { path: 'monoFont', kind: 'string', nullable: true, note: 'shared monospace font for code and terminals' },
     apply: 'immediate',
     ui: { page: 'editor', titleKey: 'settings.varin.visual.field.codeFont', keywords: ['code', 'font', 'monospace', 'terminal'] },
   },
   {
-    id: 'appearance.terminal-font-size', category: 'appearance', owner: 'app',
+    id: 'appearance.terminal-font-size', category: 'appearance', owner: 'client',
     field: { path: 'terminalFontSize', kind: 'number', min: 9, max: 52, integer: true, unit: 'px' },
     apply: 'immediate',
     ui: { page: 'terminal', titleKey: 'settings.varin.visual.field.terminalFontSize',
@@ -659,14 +661,14 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['terminal', 'shell', 'bash', 'zsh', 'fish', 'pwsh', 'powershell'] },
   },
   {
-    id: 'appearance.editor-font-size', category: 'editor', owner: 'app',
+    id: 'appearance.editor-font-size', category: 'editor', owner: 'client',
     field: { path: 'editorFontSize', kind: 'number', min: 8, max: 32, unit: 'px' },
     apply: 'immediate',
     ui: { page: 'editor', titleKey: 'settings.varin.visual.field.editorFontSize',
       keywords: ['editor', 'font', 'text size', 'code'] },
   },
   {
-    id: 'appearance.spacing-density', category: 'appearance', owner: 'app',
+    id: 'appearance.spacing-density', category: 'appearance', owner: 'client',
     fields: [
       { path: 'padding', kind: 'number', min: 50, max: 200, integer: true, unit: '%' },
       { path: 'cornerRadius', kind: 'number', min: 0, max: 32, integer: true, unit: 'px' },
@@ -686,7 +688,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['motion', 'animation', 'reduced motion', 'transition', '动效', '动画'] },
   },
   {
-    id: 'appearance.input-bar-offset', category: 'appearance', owner: 'app',
+    id: 'appearance.input-bar-offset', category: 'appearance', owner: 'client',
     field: { path: 'inputBarOffset', kind: 'number', min: 0, max: 100, integer: true, unit: 'px' },
     apply: 'immediate',
     ui: { page: 'appearance', titleKey: 'settings.varin.visual.field.inputBarOffset',
@@ -695,7 +697,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { mobile: true } },
   },
   {
-    id: 'appearance.auto-save-enabled', category: 'editor', owner: 'app',
+    id: 'appearance.auto-save-enabled', category: 'editor', owner: 'client',
     field: { path: 'autoSaveEnabled', kind: 'boolean', default: true },
     apply: 'immediate',
     ui: { page: 'editor', titleKey: 'settings.varin.visual.field.autoSaveEnabled',
@@ -703,7 +705,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['editor', 'autosave', 'auto-save', 'files', 'save'] },
   },
   {
-    id: 'appearance.expanded-editor-toolbar', category: 'editor', owner: 'app',
+    id: 'appearance.expanded-editor-toolbar', category: 'editor', owner: 'client',
     field: { path: 'expandedEditorToolbar', kind: 'boolean' },
     apply: 'immediate',
     ui: { page: 'editor', titleKey: 'settings.varin.visual.field.expandedEditorToolbar',
@@ -819,7 +821,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['collapse', 'expand', 'clamp', 'long messages', 'user messages'] },
   },
   {
-    id: 'chat.content-width', category: 'chat', owner: 'app',
+    id: 'chat.content-width', category: 'chat', owner: 'client',
     field: { path: 'chatContentWidth', kind: 'number', min: 0, integer: true, default: 960, unit: 'px',
       note: 'Maximum message and composer width; 0 fills the available pane.' },
     apply: 'immediate',
@@ -1069,7 +1071,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { desktopLocal: true } },
   },
   {
-    id: 'sessions.desktop-window-controls-position', category: 'appearance', owner: 'app',
+    id: 'sessions.desktop-window-controls-position', category: 'appearance', owner: 'client',
     field: { path: 'desktopWindowControlsPosition', kind: 'enum',
       options: [{ value: 'left' }, { value: 'right' }] },
     apply: 'immediate',
@@ -1079,7 +1081,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       availability: { desktop: true, platform: 'not-mac' } },
   },
   {
-    id: 'sessions.desktop-window-controls-style', category: 'appearance', owner: 'app',
+    id: 'sessions.desktop-window-controls-style', category: 'appearance', owner: 'client',
     field: { path: 'desktopWindowControlsStyle', kind: 'enum',
       options: [{ value: 'classic' }, { value: 'traffic-lights' }] },
     apply: 'immediate',
@@ -1142,7 +1144,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
 
   // ── Notifications ────────────────────────────────────────────────────────
   {
-    id: 'notifications.delivery', category: 'notifications', owner: 'app',
+    id: 'notifications.delivery', category: 'notifications', owner: 'client',
     fields: [
       { path: 'nativeNotificationsEnabled', kind: 'boolean' },
       { path: 'notificationMode', kind: 'enum',
@@ -1207,7 +1209,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['identity', 'default', 'author'] },
   },
   {
-    id: 'git.changes-view', category: 'git', owner: 'app',
+    id: 'git.changes-view', category: 'git', owner: 'client',
     field: { path: 'gitChangesViewMode', kind: 'enum',
       options: [{ value: 'flat' }, { value: 'tree' }] },
     apply: 'immediate',
@@ -1578,7 +1580,7 @@ const CATALOG_ENTRIES: readonly SettingsCatalogEntry[] = [
       keywords: ['starter', 'welcome', 'draft', 'suggestions'] },
   },
   {
-    id: 'editor.diff-layout', category: 'editor', owner: 'app',
+    id: 'editor.diff-layout', category: 'editor', owner: 'client',
     field: { path: 'diffLayoutPreference', kind: 'enum',
       options: [{ value: 'dynamic' }, { value: 'inline' }, { value: 'side-by-side' }] },
     apply: 'immediate',

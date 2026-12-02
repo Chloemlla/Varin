@@ -31,7 +31,9 @@ import {
   DocumentWorkspaceUnregisteredError,
   isDocumentAuthorityError,
 } from './errors.js';
-import { documentTextEncodings, serializeDocumentText, inspectDocumentBytes, isDocumentEncoding, isDocumentTextFormat, isDocumentTextEdits, sameDocumentTextFormat, revisionFromBytes } from './inspect.js';
+import { assertDocumentText, documentTextEncodings, serializeDocumentText, inspectDocumentBytes, isDocumentEncoding, isDocumentTextFormat, isDocumentTextEdits, sameDocumentTextFormat, revisionFromBytes } from './inspect.js';
+import { KernelClientError } from '../kernel/kernel-error.js';
+import { sniffOfficeMime } from '../office/formats.js';
 import { createWorkspaceMutationAuthority, type CaptureToken } from './mutation-authority.js';
 import { createCaptureInventory } from './capture-inventory.js';
 import {
@@ -104,7 +106,7 @@ interface ResolveResourceResult {
 
 type SnapshotResult =
   | { status: 'missing'; resource: DocumentResource; format?: VarinTextFormat }
-  | { status: 'binary'; resource: DocumentResource; revision: string; byteLength: number; modifiedAt: string }
+  | { status: 'binary'; resource: DocumentResource; revision: string; byteLength: number; modifiedAt: string; mime?: string }
   | { status: 'unsupported-encoding'; resource: DocumentResource; revision: string; byteLength: number; modifiedAt: string; candidates?: string[] }
   | { status: 'ready'; resource: DocumentResource; revision: string; content: string; encoding: string; bom: boolean; format?: VarinTextFormat; byteLength: number; modifiedAt: string };
 
@@ -378,6 +380,8 @@ export type DocumentDeleteResult =
 export interface DocumentAuthorityOptions {
   hostId: string;
   dataDir: string;
+  /** Embedders and fixtures can explicitly select in-process disk writes when no kernel is attached. */
+  fileMutationBackend?: 'kernel' | 'portable';
   fsPromises?: DocumentFsPromises;
   fsModule?: WorkspaceWatchFs;
   pathModule?: typeof path;
@@ -506,6 +510,14 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
   const dirtyBarriers = new Map<string, DirtyBarrier>();
   const pendingSurfaceOperations = new Map<string, PendingDocumentSurfaceOperation>();
   let durableMutationStorage: DurableMutationStorageFn | null = null;
+  const withFileMutationBackend = <T>(
+    storage: DurableFileOperationContext | undefined,
+    operation: (files: NonNullable<DurableFileOperationContext['fileResources']>, identity: DurableFileOperationContext['identity']) => Promise<T>,
+  ): Promise<T> | undefined => {
+    if (storage?.fileResources) return operation(storage.fileResources, storage.identity);
+    if (options.fileMutationBackend === 'portable') return undefined;
+    throw new DocumentAuthorityError('Document file storage is unavailable', { code: 'failed', statusCode: 503 });
+  };
   const surfaceSnapshots = createSurfaceSnapshotStore({ caseSensitive: platform !== 'win32' });
   let dirtyPublicationRevision = 0;
   let disposed = false;
@@ -702,7 +714,7 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
 
   const withResolvedResourceOperation = async <Result>(
     requests: ReadonlyArray<{ resource: DocumentResource; scope: 'exact' | 'subtree' }>,
-    operation: (resolved: readonly ResolveResourceResult[]) => Promise<Result>,
+    operation: (resolved: readonly ResolveResourceResult[], storage?: DurableFileOperationContext) => Promise<Result>,
     options: { signal?: AbortSignal; reportPhase?: (phase: string) => void } = {},
   ): Promise<Result> => {
     options.signal?.throwIfAborted();
@@ -751,7 +763,7 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
               }
               return { resourceId: relative.split(pathModule.sep).join('/'), scope: request.scope };
             }),
-            () => operation(resolved),
+            () => operation(resolved, context),
             options,
           );
         });
@@ -869,9 +881,11 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
     }
     const bytes = await fsPromises.readFile(absolutePath, { signal });
     const revision = revisionFromBytes(bytes);
+    const modifiedAt = toIso(stat.mtimeMs);
+    const officeMime = includeContent && !interpretation?.encoding ? sniffOfficeMime(bytes) : undefined;
+    if (officeMime) return { bytes, snapshot: { status: 'binary', resource, revision, byteLength: bytes.byteLength, modifiedAt, mime: officeMime } };
     const rule = interpretation ?? (reconcilePending ? await reconcilePendingRead(resource, revision) : undefined) ?? await options.resolveTextEncoding?.(resource) ?? {};
     const inspected = includeContent ? await inspectDocumentBytes(bytes, true, rule) : await inspectDocumentBytes(bytes, false, rule);
-    const modifiedAt = toIso(stat.mtimeMs);
     if (inspected.kind === 'binary') {
       return { bytes, snapshot: {
         status: 'binary',
@@ -1171,7 +1185,7 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
 
   const write = (request: WriteRequest): Promise<DocumentWriteResult> => withResolvedResourceOperation([
     { resource: request.resource, scope: 'subtree' },
-  ], async ([target]) => {
+  ], async ([target], storage) => {
     let writer: DocumentWriter | undefined;
     try {
       assertTokenWorkspace(request.token, request.resource.workspaceId);
@@ -1180,29 +1194,51 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
       // Bind retries to the exact original interpretation and save intent. The original
       // Storage operation is also the recovery receipt when preference coordination fails.
       const writeId = documentWriteOperationId(request);
-      if (writeId && durableMutationStorage) {
-        const originalState = await durableMutationStorage(request.resource.workspaceId, async context => {
-          const original = await context.fileResources?.readWriteReceipt?.(context.identity, writeId);
-          return original?.status === 'applied' && original.state.kind === 'regular-file' ? original.state : null;
+      const conflict = async (): Promise<DocumentWriteResult> => ({ status: 'conflict', current: {
+        ...(await snapshotFile(request.resource, resolved.absolutePath, undefined, false)), epoch: request.token.epoch,
+      } });
+      const native = await withFileMutationBackend(storage, async (fileResources, identity) => {
+        const operationId = writeId ?? `document-write:${randomUUID()}`;
+        assertDocumentText(request.content);
+        const interpretation = request.sourceFormat ? {} : await options.resolveTextEncoding?.(request.resource) ?? {};
+        const result = await fileResources.writeText(identity, request.resource.resourceId, {
+          ...interpretation, operationId, expectedRevision: request.expectedRevision, content: request.content,
+          ...(request.sourceFormat ? { sourceFormat: request.sourceFormat } : {}),
+          targetFormat: { encoding: request.encoding, bom: request.bom, ...(request.lineEnding ? { lineEnding: request.lineEnding } : {}) },
+          ...(request.edits ? { edits: request.edits } : {}),
+          ...(Number.isFinite(maxReadBytes) ? { maxReadBytes: Math.floor(maxReadBytes) } : {}),
         });
-        if (originalState) {
+        if (result.status === 'conflict') return { result: await conflict(), replay: false };
+        const original = result.status === 'existing' ? await fileResources.readWriteReceipt?.(identity, operationId) : result;
+        if (!original) throw new Error('The original document write receipt is unavailable');
+        if (original.status === 'conflict') return { result: await conflict(), replay: true };
+        const revision = revisionFromObjectHash(original.state.objectHash);
+        if (!revision) throw new Error('The document write receipt has no raw revision');
+        let format = original.format;
+        if (result.status === 'existing') {
           const currentBytes = await fsPromises.readFile(resolved.absolutePath).catch(error => {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
             throw error;
           });
-          const revision = currentBytes && revisionFromBytes(currentBytes);
-          if (!currentBytes || revision !== revisionFromObjectHash(originalState.objectHash)) {
-            return { status: 'conflict', current: { ...(await snapshotFile(request.resource, resolved.absolutePath, undefined, false)), epoch: request.token.epoch } };
+          if (!currentBytes || revisionFromBytes(currentBytes) !== revision) return { result: await conflict(), replay: true };
+          if (!format) {
+            const inspected = await inspectDocumentBytes(currentBytes, false, { encoding: request.encoding });
+            if (inspected.kind === 'text') format = inspected.format;
           }
-          // The current bytes are used only after proving the original receipt's raw hash.
-          // No new content owner/grant or fallback write is needed to consume this receipt.
-          const inspected = await inspectDocumentBytes(currentBytes, false, { encoding: request.encoding });
-          if (inspected.kind !== 'text') throw new Error('The original document write format is unavailable');
-          const receipt = { status: 'written' as const, revision, byteLength: currentBytes.length,
-            encoding: inspected.encoding, bom: inspected.bom, format: inspected.format };
-          await reconcileWrittenEncoding(request, receipt.encoding);
-          return receipt;
         }
+        if (!format) throw new Error('The original document write format is unavailable');
+        const written: DocumentWriteResult = { status: 'written', revision, byteLength: original.state.byteLength,
+          encoding: format.encoding, bom: format.bom, format };
+        return { result: written, replay: result.status === 'existing' };
+      });
+      if (native) {
+        if (native.result.status !== 'written') return native.result;
+        if (!native.replay) await writer.markMutated();
+        await reconcileWrittenEncoding(request, native.result.encoding);
+        if (!native.replay) publishMutation({ workspaceId: request.resource.workspaceId, resourceId: request.resource.resourceId,
+          kind: request.expectedRevision === null ? 'created' : 'modified',
+          ...(request.operationId ? { operationId: request.operationId } : {}), owner: writer.owner });
+        return native.result;
       }
 
       const { snapshot, bytes: sourceBytes } = await snapshotFileWithBytes(request.resource, resolved.absolutePath);
@@ -1225,68 +1261,14 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
         ...(request.edits ? { edits: request.edits } : {}),
       });
       const bytes = serialized.bytes;
-      // Non-native embedders have no Storage CAS. Keep a final read check on
-      // that fallback only; atomicReplace itself is not a compare-and-swap.
-      const replaceAfterRecheck = async (): Promise<boolean> => {
-        const observed = await fsPromises.readFile(resolved.absolutePath).catch(error => {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-          throw error;
-        });
-        if (current.status === 'missing' ? observed !== undefined :
-          observed === undefined || revisionFromBytes(observed) !== current.revision) return true;
-        await atomicReplace(resolved.absolutePath, bytes);
-        return false;
-      };
-      let writeConflict: boolean;
-      if (durableMutationStorage) {
-        writeConflict = await durableMutationStorage(request.resource.workspaceId, async (context) => {
-          if (!context.fileResources) {
-            return replaceAfterRecheck();
-          }
-          const captured = await context.fileStore.captureState(
-            context.identity,
-            context.root,
-            request.resource.resourceId,
-            { store: false },
-          );
-          const capturedRevision = captured.state.kind === 'regular-file'
-            ? revisionFromObjectHash(captured.state.objectHash)
-            : null;
-          if (
-            (current.status === 'missing' && captured.state.kind !== 'missing')
-            || (current.status !== 'missing' && (
-              captured.state.kind !== 'regular-file'
-              || capturedRevision !== current.revision
-            ))
-          ) {
-            return true;
-          }
-          const result = await context.fileResources.writeBytes(
-            context.identity,
-            request.resource.resourceId,
-            bytes,
-            {
-              expected: captured.state,
-              ...(captured.state.kind === 'regular-file' && captured.state.mode !== undefined
-                ? { mode: captured.state.mode }
-                : {}),
-              ...(writeId
-                ? { operationId: writeId }
-                : {}),
-            },
-          );
-          return result.status === 'conflict';
-        });
-      } else {
-        writeConflict = await replaceAfterRecheck();
-      }
-      if (writeConflict) {
-        const latest = {
-          ...(await snapshotFile(request.resource, resolved.absolutePath, undefined, false)),
-          epoch: request.token.epoch,
-        } as WithoutContentResult;
-        return { status: 'conflict', current: latest };
-      }
+      // The portable backend checks the revision again before replacing the file.
+      const observed = await fsPromises.readFile(resolved.absolutePath).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (current.status === 'missing' ? observed !== undefined :
+        observed === undefined || revisionFromBytes(observed) !== current.revision) return await conflict();
+      await atomicReplace(resolved.absolutePath, bytes);
       await writer.markMutated();
       // The accepted serializer/Storage bytes are the receipt, not a racy reread that
       // may already observe an external writer or a changed project interpretation.
@@ -1304,6 +1286,16 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
       });
       return result;
     } catch (error) {
+      if (error instanceof KernelClientError) {
+        if (error.code === 'document-too-large') {
+          throw new DocumentAuthorityError(error.message, { code: 'failed', statusCode: 413 });
+        }
+        if (error.code === 'text_unrepresentable' || error.code === 'text_encoding') {
+          throw new DocumentAuthorityError(error.message, {
+            code: error.code === 'text_unrepresentable' ? 'unrepresentable' : 'invalid-text', statusCode: 400,
+          });
+        }
+      }
       if ((error as NodeJS.ErrnoException)?.code === 'stale-epoch') {
         return { status: 'stale-epoch', currentEpoch: (error as NodeJS.ErrnoException & { currentEpoch?: number }).currentEpoch };
       }
@@ -1316,7 +1308,7 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
   const move = (request: MoveRequest): Promise<DocumentMoveResult> => withResolvedResourceOperation([
     { resource: request.from, scope: 'subtree' },
     { resource: request.to, scope: 'subtree' },
-  ], async ([source, target]) => {
+  ], async ([source, target], storage) => {
     let writer: DocumentWriter | undefined;
     try {
       if (request.from.workspaceId !== request.to.workspaceId) {
@@ -1328,80 +1320,44 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
       assertTokenWorkspace(request.token, request.from.workspaceId);
       writer = await mutations.registerWriter(request.token, { purpose: 'document-move' });
       if (!source || !target) throw new DocumentAuthorityError('Document move resources are unavailable');
-      const current = {
+      const currentSnapshot = async () => ({
         ...(await snapshotFile(request.from, source.resolved.absolutePath, undefined, false)),
         epoch: request.token.epoch,
-      } as WithoutContentResult;
-      if (current.status === 'missing') return { status: 'missing', resource: request.from };
-      if (current.status !== 'ready' && current.status !== 'binary' && current.status !== 'unsupported-encoding') {
-        return { status: 'conflict', current };
-      }
-      if (current.revision !== request.expectedRevision) {
-        return { status: 'conflict', current };
-      }
-      const targetCurrent = await snapshotFile(request.to, target.resolved.absolutePath, undefined, false);
-      if (targetCurrent.status !== 'missing') return { status: 'target-exists', resource: request.to };
-      let moveStatus: 'moved' | 'target-exists' | 'conflict' = 'moved';
-      if (durableMutationStorage) {
-        moveStatus = await durableMutationStorage(request.from.workspaceId, async (context) => {
-          if (!context.fileResources) {
-            await fsPromises.mkdir(pathModule.dirname(target.resolved.absolutePath), { recursive: true });
-            await fsPromises.rename(source.resolved.absolutePath, target.resolved.absolutePath);
-            return 'moved';
-          }
-          const sourceState = await context.fileStore.captureState(
-            context.identity,
-            context.root,
-            request.from.resourceId,
-            { store: false },
-          );
-          const targetState = await context.fileStore.captureState(
-            context.identity,
-            context.root,
-            request.to.resourceId,
-            { store: false },
-          );
-          const sourceRevision = sourceState.state.kind === 'regular-file'
-            ? revisionFromObjectHash(sourceState.state.objectHash)
-            : null;
-          if (sourceState.state.kind !== 'regular-file' || sourceRevision !== current.revision) return 'conflict';
-          if (targetState.state.kind !== 'missing') return 'target-exists';
-          const renamed = await context.fileResources.rename(
-            context.identity,
-            request.from.resourceId,
-            request.to.resourceId,
-            {
-              targetMustBeMissing: true,
-              expectedFrom: sourceState.state,
-              expectedTo: targetState.state,
-              ...(request.operationId
-                ? { operationId: `document-move:${request.from.workspaceId}:${request.from.resourceId}:${request.to.resourceId}:${request.operationId}` }
-                : {}),
-            },
-          );
-          return renamed === 'renamed' ? 'moved' : renamed;
-        });
+      });
+      const result: Extract<DocumentMoveResult, { status: 'moved' }> = {
+        status: 'moved', resource: request.to, revision: '', byteLength: 0,
+      };
+      const operationId = request.operationId
+        ? `document-move:${request.from.workspaceId}:${request.from.resourceId}:${request.to.resourceId}:${request.operationId}`
+        : `document-move:${randomUUID()}`;
+      const receipt = await withFileMutationBackend(storage, (fileResources, identity) =>
+        fileResources.changeDocumentPath(identity, request.from.resourceId, { kind: 'move', to: request.to.resourceId },
+          { expectedRevision: request.expectedRevision, operationId }));
+      if (receipt) {
+        if (receipt.status === 'missing') return { status: 'missing', resource: request.from };
+        if (receipt.status === 'target-exists') return { status: 'target-exists', resource: request.to };
+        if (receipt.status === 'conflict') return { status: 'conflict', current: await currentSnapshot() };
+        if (receipt.status !== 'moved') throw new Error('Unexpected document move receipt');
+        const revision = revisionFromObjectHash(receipt.state.objectHash);
+        if (!revision) throw new Error('Kernel returned an invalid document revision');
+        result.revision = revision;
+        result.byteLength = receipt.state.byteLength;
+        const modified = receipt.state.native?.modified;
+        if (modified) result.modifiedAt = toIso(modified.seconds * 1000 + modified.nanos / 1e6);
+        if (receipt.replayed) return result;
       } else {
+        const current = await currentSnapshot();
+        if (current.status === 'missing') return { status: 'missing', resource: request.from };
+        if (current.revision !== request.expectedRevision) return { status: 'conflict', current };
+        const targetCurrent = await snapshotFile(request.to, target.resolved.absolutePath, undefined, false);
+        if (targetCurrent.status !== 'missing') return { status: 'target-exists', resource: request.to };
         await fsPromises.mkdir(pathModule.dirname(target.resolved.absolutePath), { recursive: true });
         await fsPromises.rename(source.resolved.absolutePath, target.resolved.absolutePath);
-      }
-      if (moveStatus === 'target-exists') return { status: 'target-exists', resource: request.to };
-      if (moveStatus === 'conflict') {
-        const latest = {
-          ...(await snapshotFile(request.from, source.resolved.absolutePath, undefined, false)),
-          epoch: request.token.epoch,
-        } as WithoutContentResult;
-        return { status: 'conflict', current: latest };
+        result.revision = current.revision;
+        result.byteLength = current.byteLength ?? 0;
+        if (current.modifiedAt) result.modifiedAt = current.modifiedAt;
       }
       await writer.markMutated();
-      const next = await snapshotFile(request.to, target.resolved.absolutePath, undefined, false);
-      const result: { status: 'moved'; resource: DocumentResource; revision: string; byteLength: number; modifiedAt?: string } = {
-        status: 'moved',
-        resource: request.to,
-        revision: next.status === 'missing' ? '' : next.revision,
-        byteLength: next.status === 'missing' ? 0 : next.byteLength ?? 0,
-      };
-      if (next.status !== 'missing' && next.modifiedAt) result.modifiedAt = next.modifiedAt;
       publishMutation({
         workspaceId: request.from.workspaceId,
         resourceId: request.from.resourceId,
@@ -1429,59 +1385,32 @@ export const createDocumentAuthority = (options: DocumentAuthorityOptions) => {
 
   const remove = (request: DeleteRequest): Promise<DocumentDeleteResult> => withResolvedResourceOperation([
     { resource: request.resource, scope: 'subtree' },
-  ], async ([target]) => {
+  ], async ([target], storage) => {
     let writer: DocumentWriter | undefined;
     try {
       assertTokenWorkspace(request.token, request.resource.workspaceId);
       writer = await mutations.registerWriter(request.token, { purpose: 'document-delete' });
       const { resolved } = target!;
-      const current = {
+      const currentSnapshot = async () => ({
         ...(await snapshotFile(request.resource, resolved.absolutePath, undefined, false)),
         epoch: request.token.epoch,
-      } as WithoutContentResult;
-      if (current.status === 'missing') return { status: 'missing', resource: request.resource };
-      if ((current.status === 'ready' || current.status === 'binary' || current.status === 'unsupported-encoding') && current.revision !== request.expectedRevision) {
-        return { status: 'conflict', current };
-      }
-      let deleteConflict = false;
-      if (durableMutationStorage) {
-        deleteConflict = await durableMutationStorage(request.resource.workspaceId, async (context) => {
-          if (!context.fileResources) {
-            await fsPromises.unlink(resolved.absolutePath);
-            return false;
-          }
-          const captured = await context.fileStore.captureState(
-            context.identity,
-            context.root,
-            request.resource.resourceId,
-            { store: false },
-          );
-          const capturedRevision = captured.state.kind === 'regular-file'
-            ? revisionFromObjectHash(captured.state.objectHash)
-            : null;
-          if (captured.state.kind !== 'regular-file' || capturedRevision !== current.revision) return true;
-          const applied = await context.fileResources.applyStateDetailed(
-            context.identity,
-            request.resource.resourceId,
-            { kind: 'missing' },
-            {
-              expected: captured.state,
-              ...(request.operationId
-                ? { operationId: `document-delete:${request.resource.workspaceId}:${request.resource.resourceId}:${request.operationId}` }
-                : {}),
-            },
-          );
-          return applied.status === 'conflict';
-        });
+      });
+      const operationId = request.operationId
+        ? `document-delete:${request.resource.workspaceId}:${request.resource.resourceId}:${request.operationId}`
+        : `document-delete:${randomUUID()}`;
+      const receipt = await withFileMutationBackend(storage, (fileResources, identity) =>
+        fileResources.changeDocumentPath(identity, request.resource.resourceId, { kind: 'delete' },
+          { expectedRevision: request.expectedRevision, operationId }));
+      if (receipt) {
+        if (receipt.status === 'missing') return { status: 'missing', resource: request.resource };
+        if (receipt.status === 'conflict') return { status: 'conflict', current: await currentSnapshot() };
+        if (receipt.status !== 'deleted') throw new Error('Unexpected document delete receipt');
+        if (receipt.replayed) return { status: 'deleted', resource: request.resource };
       } else {
+        const current = await currentSnapshot();
+        if (current.status === 'missing') return { status: 'missing', resource: request.resource };
+        if (current.revision !== request.expectedRevision) return { status: 'conflict', current };
         await fsPromises.unlink(resolved.absolutePath);
-      }
-      if (deleteConflict) {
-        const latest = {
-          ...(await snapshotFile(request.resource, resolved.absolutePath, undefined, false)),
-          epoch: request.token.epoch,
-        } as WithoutContentResult;
-        return { status: 'conflict', current: latest };
       }
       await writer.markMutated();
       publishMutation({

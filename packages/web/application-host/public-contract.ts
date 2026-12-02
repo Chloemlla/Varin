@@ -36,7 +36,7 @@ export interface StartWebUiServerOptions {
   getDesktopRuntimeConfig?: (() => DesktopRuntimeConfig | null) | undefined;
   getIsWindowFocused?: (() => boolean) | undefined;
   host?: string | undefined;
-  onDesktopNotification?: ((payload: DesktopNotificationPayload) => void) | undefined;
+  onDesktopNotification?: ((payload: DesktopNotificationPayload) => boolean | void) | undefined;
   onConnectionStatus?: ((status: import('@varin/application-client').DesktopSshInstanceStatus) => void) | undefined;
   onComputerGesture?: ((gesture: import('@varin/protocol').ComputerGesture) => void) | undefined;
   onComputerControl?: ((control: import('@varin/protocol').ComputerControlState) => void) | undefined;
@@ -45,6 +45,8 @@ export interface StartWebUiServerOptions {
   onTunnelReady?: ((publicUrl: string, connectUrl: string | null) => void) | undefined;
   openFilesystemPath?: ((targetPath: string) => void | Promise<void>) | undefined;
   port?: number | undefined;
+  /** Alternative ports for an embedded listener when its preferred port is unavailable. */
+  portFallbacks?: readonly number[] | undefined;
   /** Trusted, in-process integration for a gateway-mode Host. The platform supplies
    * a private ingress proof and owns process retirement after a successful park. */
   managedLifecycle?: {

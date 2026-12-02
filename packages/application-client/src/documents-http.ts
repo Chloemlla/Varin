@@ -25,7 +25,10 @@ import type { SourceResourceOwner } from '@varin/protocol';
 import { DocumentsError, parseDocumentsFailureReason } from './documents-errors.js';
 import { createDocumentWatchEventTracker } from './transport/document-watch-events.js';
 import { runtimeFetch } from './transport/runtime-fetch.js';
+import { parseSseStream } from './transport/sse-stream.js';
 import {
+  getActiveHostSession,
+  getHostSessionResource,
   getRuntimeEndpointGeneration,
   subscribeRuntimeEndpointWillChange,
 } from './transport/runtime-switch.js';
@@ -36,16 +39,29 @@ const assertGeneration = (generation: number): void => {
   }
 };
 
+const documentsHttpClient = Symbol('Documents HTTP client');
+const createOwnedDocumentsAPI = (signal: AbortSignal, resourceOwner?: string): DocumentsAPI => {
+  const checkOwner = () => {
+    if (signal.aborted) throw new DocumentsError('Application host endpoint changed', { reason: 'stale-completion' });
+  };
+  return createWebDocumentsAPI(async (url, init) => {
+    checkOwner();
+    if (typeof url !== 'string' || !url.startsWith('/api/documents/')) throw new Error('Invalid document route');
+    const response = resourceOwner
+      ? await runtimeFetch(url.replace('/api/documents/', '/api/resource-documents/'), { ...init, query: { ...init?.query, resourceOwner } })
+      : await runtimeFetch(url, init);
+    checkOwner();
+    return response;
+  });
+};
+
+export const getRuntimeDocumentsHttpClient = (): DocumentsAPI =>
+  getHostSessionResource(documentsHttpClient, signal => createOwnedDocumentsAPI(signal));
+
 /** Reuses the full document protocol, including dirty buffers, recovery journals and watch. */
 export const createResourceDocumentsAPI = (owner: SourceResourceOwner): DocumentsAPI => {
-  if (owner.kind === 'local') return createWebDocumentsAPI();
-  const generation = getRuntimeEndpointGeneration();
-  const resourceOwner = JSON.stringify(owner);
-  return createWebDocumentsAPI((url, init) => {
-    assertGeneration(generation);
-    if (typeof url !== 'string' || !url.startsWith('/api/documents/')) throw new Error('Invalid document route');
-    return runtimeFetch(url.replace('/api/documents/', '/api/resource-documents/'), { ...init, query: { ...init?.query, resourceOwner } });
-  });
+  if (owner.kind === 'local') return getRuntimeDocumentsHttpClient();
+  return createOwnedDocumentsAPI(getActiveHostSession().controller.signal, JSON.stringify(owner));
 };
 
 const postDocumentJson = async (path: string, body: unknown, fetchDocument: typeof runtimeFetch): Promise<unknown> => {
@@ -61,12 +77,15 @@ const postDocumentJson = async (path: string, body: unknown, fetchDocument: type
       error?: string;
       reason?: unknown;
     };
+    assertGeneration(generation);
     throw new DocumentsError(error.error || 'Document request failed', {
       reason: parseDocumentsFailureReason(error.reason),
       status: response.status,
     });
   }
-  return response.json();
+  const result = await response.json();
+  assertGeneration(generation);
+  return result;
 };
 
 const isResource = (value: unknown): value is VarinResourceReference => {
@@ -170,37 +189,21 @@ const readSseEvents = async (
   listener: (event: VarinDocumentWatchEvent) => void,
   signal: AbortSignal,
 ): Promise<void> => {
-  const reader = response.body?.getReader();
-  if (!reader) throw new DocumentsError('Document watch stream is unavailable', { reason: 'failed' });
+  if (!response.body) throw new DocumentsError('Document watch stream is unavailable', { reason: 'failed' });
   // The Host registers a dirty surface for the lifetime of this stream. Its
   // holds end with that registration even if the last release was lost in transit.
   const held = new Map<string, VarinDirtyStateBarrierEvent>();
-  const abortReader = () => { void reader.cancel(signal.reason).catch(() => undefined); };
-  signal.addEventListener('abort', abortReader, { once: true });
   try {
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (!signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done || signal.aborted) break;
-      buffer += decoder.decode(value, { stream: true });
-      const chunks = buffer.split('\n\n');
-      buffer = chunks.pop() ?? '';
-      for (const chunk of chunks) {
-        const line = chunk.split('\n').find((entry) => entry.startsWith('data: '));
-        if (!line) continue;
-        const event = parseDocumentWatchEvent(JSON.parse(line.slice(6)));
-        if (event.kind === 'dirty-state-barrier') {
-          if (event.action === 'acquire') held.set(event.barrierId, event);
-          else held.delete(event.barrierId);
-        }
-        listener(event);
+    await parseSseStream(response.body, ({ data }) => {
+      if (!data) return;
+      const event = parseDocumentWatchEvent(JSON.parse(data));
+      if (event.kind === 'dirty-state-barrier') {
+        if (event.action === 'acquire') held.set(event.barrierId, event);
+        else held.delete(event.barrierId);
       }
-    }
+      listener(event);
+    }, { signal });
   } finally {
-    signal.removeEventListener('abort', abortReader);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
     for (const barrier of held.values()) listener({ ...barrier, action: 'release' });
   }
 };

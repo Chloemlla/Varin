@@ -14,20 +14,20 @@
 // Token writes are AWAITED before we switch the runtime endpoint, so a successful
 // unlock guarantees the token is actually persisted (no fire-and-forget).
 
-import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { readMobileSecret, removeMobileSecret, writeMobileSecret } from './mobileSecureStorage';
 import { Capacitor } from '@capacitor/core';
 import React from 'react';
 
 import { useI18n } from '@/lib/i18n';
 import type { PairingConnectionPayload, PairingEndpointCandidate } from '@/lib/connectionPayload';
 import { isCapacitorApp } from '@/lib/platform';
-import { adoptRelayTunnel, isRelayModeActive } from '@/lib/relay/runtime-tunnel';
+import { adoptRelayTunnel, getActiveRelayTunnel, isRelayModeActive } from '@/lib/relay/runtime-tunnel';
 import { createRelayTunnelClient } from '@/lib/relay/tunnel-client';
 import { runtimeFetch } from '@varin/application-client';
 import { getRuntimeApiBaseUrl, getRuntimeKey, getRuntimeEndpointGeneration, switchRuntimeEndpointSafely } from '@varin/application-client';
+import { parseThreadDeepLinkHostKey } from './threadDeepLinkNavigation';
 
 const MOBILE_CONNECTIONS_STORAGE_KEY = 'varin.mobile.connections.v1';
-const MOBILE_SECURE_STORAGE_PREFIX = 'varin.mobile.';
 const MOBILE_DEVICE_ID_STORAGE_KEY = 'varin.mobile.deviceId';
 
 // Stable per-install identifier for this phone, persisted in localStorage. Used
@@ -65,7 +65,6 @@ const mobileDevicePlatform = (): string | undefined => {
 const MOBILE_CONNECTIONS_LIMIT = 12;
 const MOBILE_CONNECT_TIMEOUT_MS = 8000;
 const MOBILE_NATIVE_HTTP_TIMEOUT_MS = 2500;
-const MOBILE_SECURE_TIMEOUT_MS = 3000;
 // Resume re-probe budget: on app wake we only need a quick "is this transport
 // reachable right now?" answer, not the full 8s connect budget. A dead LAN
 // candidate must fail fast so the relay fallback (or the switch back to LAN)
@@ -501,6 +500,9 @@ const switchToRelayRuntime = (
       // completed. The commit then reuses this already-authenticated tunnel.
       if (liveTunnel) adoptRelayTunnel(descriptor, liveTunnel);
     },
+  }).catch(error => {
+    if (liveTunnel && liveTunnel !== getActiveRelayTunnel()) liveTunnel.close();
+    throw error;
   });
 };
 
@@ -620,58 +622,9 @@ const upsertConnectionInList = (
 // so a hung/unavailable Keychain can never block the connect flow.
 // ---------------------------------------------------------------------------
 
-// We call the plugin's NATIVE methods (`internalSetItem`/`internalGetItem`/
-// `internalRemoveItem`) directly. Capacitor routes native methods straight to the
-// iOS/Android plugin via the bridge — unlike the high-level `setItem`/`setKeyPrefix`
-// JS methods, which make the `registerPlugin` proxy lazy-load its platform JS module
-// (the step that stalls in this webview). We also build the prefixed key ourselves
-// so we never touch the JS-only `setKeyPrefix`.
-type NativeSecureStorage = {
-  internalSetItem: (options: { prefixedKey: string; data: string; sync: boolean; access: number }) => Promise<void>;
-  internalGetItem: (options: { prefixedKey: string; sync: boolean }) => Promise<{ data: string | null }>;
-  internalRemoveItem: (options: { prefixedKey: string; sync: boolean }) => Promise<{ success: boolean }>;
-};
-
-const nativeSecure = SecureStorage as unknown as NativeSecureStorage;
-const KEYCHAIN_ACCESS_WHEN_UNLOCKED = 0; // KeychainAccess.whenUnlocked
-
-// `key` is a connection storage key (connectionKeyOf): the normalized URL for
-// direct connections (unchanged historical format, existing tokens stay valid)
-// or the relay identity key for relay connections.
-const prefixedTokenKey = (key: string): string =>
-  `${MOBILE_SECURE_STORAGE_PREFIX}token.${encodeURIComponent(key)}`;
-
-const withTimeout = async <T,>(operation: Promise<T>, fallback: T): Promise<T> => {
-  let timeoutId: number | undefined;
-  const timeout = new Promise<T>((resolve) => {
-    timeoutId = window.setTimeout(() => resolve(fallback), MOBILE_SECURE_TIMEOUT_MS);
-  });
-  try {
-    return await Promise.race([operation.catch(() => fallback), timeout]);
-  } finally {
-    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-  }
-};
-
-// Bound a native Keychain call so a stalled/failed bridge can never hang the flow.
-const boundedSecure = async <T,>(label: string, run: () => Promise<T>, fallback: T): Promise<T> => {
-  if (!isCapacitorApp()) return fallback;
-  return withTimeout(
-    run().catch((error) => {
-      console.warn(`[mobile-storage] ${label} failed`, error);
-      return fallback;
-    }),
-    fallback,
-  );
-};
-
 const readSecureToken = async (key: string): Promise<string | undefined> => {
   logStorage('secure:read-start', { key });
-  const value = await boundedSecure(
-    'secure:read',
-    async () => (await nativeSecure.internalGetItem({ prefixedKey: prefixedTokenKey(key), sync: false })).data,
-    null,
-  );
+  const value = await readMobileSecret('token', key);
   const token = typeof value === 'string' && value.trim() ? value : undefined;
   logStorage('secure:read', { key, hasToken: Boolean(token) });
   return token;
@@ -679,24 +632,13 @@ const readSecureToken = async (key: string): Promise<string | undefined> => {
 
 const writeSecureToken = async (key: string, token: string): Promise<boolean> => {
   logStorage('secure:write-start', { key });
-  const ok = await boundedSecure('secure:write', async () => {
-    await nativeSecure.internalSetItem({
-      prefixedKey: prefixedTokenKey(key),
-      data: token,
-      sync: false,
-      access: KEYCHAIN_ACCESS_WHEN_UNLOCKED,
-    });
-    return true;
-  }, false);
+  const ok = await writeMobileSecret('token', key, token);
   logStorage('secure:write', { key, ok });
   return ok;
 };
 
 const deleteSecureToken = async (key: string): Promise<void> => {
-  await boundedSecure('secure:delete', async () => {
-    await nativeSecure.internalRemoveItem({ prefixedKey: prefixedTokenKey(key), sync: false });
-    return true;
-  }, false);
+  await removeMobileSecret('token', key);
 };
 
 // ---------------------------------------------------------------------------
@@ -1699,10 +1641,9 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
 
 /** Restore a notification/widget's registered Host using only saved connection metadata. */
 export const connectMobileDeepLinkHost = async (hostKey: string): Promise<boolean> => {
-  let requested: unknown;
-  try { requested = JSON.parse(hostKey); } catch { return false; }
-  if (!Array.isArray(requested) || requested.length !== 2 || requested.some(part => typeof part !== 'string')) return false;
-  const runtimeKey = requested[1] as string;
+  const requested = parseThreadDeepLinkHostKey(hostKey);
+  if (!requested) return false;
+  const { runtimeKey } = requested;
   const candidate = readConnections().find(connection => secureTokenKeyOf(connection) === runtimeKey);
   if (!candidate) return false;
   if (getRuntimeKey() === runtimeKey) return true;

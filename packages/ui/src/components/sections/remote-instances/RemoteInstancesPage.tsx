@@ -1,6 +1,6 @@
 import { useDeploymentPolicy } from '@/hooks/useDeploymentPolicy';
 import React from 'react';
-import QRCode from 'qrcode';
+import { RemoteDeviceAccessPage } from './RemoteDeviceAccessPage';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
@@ -21,81 +21,36 @@ import {
 } from '@/components/ui/dialog';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { SettingsPageLayout } from '@/components/sections/shared/SettingsPageLayout';
-import { Btn, Chip, Dot, Info, LeadIcon, Loading, Note, ObjectRow, Pad, Section } from '@/components/sections/shared/kit';
 import { SettingsActionBar } from '@/components/sections/shared/SettingsActionBar';
 import { SettingsFooterContext } from '@/components/sections/shared/settings-context';
 import { requestSettingsNavigation } from '@/lib/settings/drafts';
-import {
-  SettingsSection,
-  SettingsGroupTitle,
-  SETTINGS_PAGE_TITLE_CLASS,
-  SETTINGS_FIELD_LABEL_CLASS,
-  SETTINGS_SELECT_SIZE,
-} from '@/components/sections/shared/SettingsSection';
+import { SettingsSection, SETTINGS_PAGE_TITLE_CLASS, SETTINGS_FIELD_LABEL_CLASS, SETTINGS_SELECT_SIZE } from '@/components/sections/shared/SettingsSection';
 import { SettingsInfoHint } from '@/components/sections/shared/SettingsInfoHint';
 import { createSshConnectionsStore, useDesktopSshStore } from '@/stores/useDesktopSshStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { toast } from '@/components/ui';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Radio } from '@/components/ui/radio';
 import { Icon } from "@/components/icon/Icon";
-import { cn } from '@/lib/utils';
-import { formatDateTimeForPreference } from '@/lib/timeFormat';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { openExternalUrl } from '@/lib/url';
 import { useI18n, type I18nKey } from '@/lib/i18n';
-import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
-import type { PendingPairingRecord, RemoteClientRecord } from '@varin/application-client';
-import { buildPairingConnectionPayload, encodePairingConnectionPayload, type PairingEndpointCandidate } from '@/lib/connectionPayload';
 import {
   desktopSshLogsClear,
   desktopSshLogs,
-  type DesktopSshInstance,
   type DesktopSshPortForward,
   type DesktopSshPortForwardType,
 } from '@/lib/desktopSsh';
-import {
-  desktopHostProbe,
-  desktopHostsGet,
-  desktopHostsSet,
-  importDesktopHostPairing,
-  getDesktopHostApiUrl,
-  normalizeHostUrl,
-  probeRelayDesktopHost,
-  redactSensitiveUrl,
-  resolveDesktopHostUrl,
-  type DesktopHost,
-  type HostProbeResult,
-} from '@/lib/desktopHosts';
-import { getDesktopLanAddress, isDesktopLocalOriginActive, isDesktopShell } from '@/lib/desktop';
-import { createHostConnectionsHttpAPI, getRuntimeEndpointGeneration, runtimeFetch, type DesktopHostsConfig } from '@varin/application-client';
+import { redactSensitiveUrl } from '@/lib/desktopHosts';
+import { isDesktopShell } from '@/lib/desktop';
+import { createHostConnectionsHttpAPI, getActiveHostSession, getRuntimeEndpointGeneration } from '@varin/application-client';
 import { subscribeVarinEvents } from '@/lib/varinEvents';
 import { parseDesktopSshStatus } from '@/lib/desktopSsh';
 import { getRuntimeApiBaseUrl, getRuntimeBearerTokenSync, getRuntimeExtraHeadersSync, subscribeRuntimeEndpointChanged, switchRuntimeEndpointSafely } from '@varin/application-client';
-
-const randomPort = (): number => {
-  return Math.floor(20000 + Math.random() * 30000);
-};
-
-const isPortInUseError = (error: unknown): boolean => {
-  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return message.includes('address already in use') || message.includes('eaddrinuse') || message.includes('port already in use');
-};
+import { StaticHostDirectory } from './StaticHostDirectory';
+import { SshConnectionLogs } from './SshConnectionLogs';
+import { useSshConnectionEditor } from './useSshConnectionEditor';
+import { isConnectingPhase, randomPort, useSshConnectionActions } from './useSshConnectionActions';
 
 // Friendly label for a device's self-reported platform in the device list.
-const devicePlatformLabel = (platform?: string | null): string | null => {
-  switch ((platform || '').toLowerCase()) {
-    case 'ios': return 'iOS';
-    case 'android': return 'Android';
-    case 'macos':
-    case 'darwin': return 'macOS';
-    case 'windows':
-    case 'win32': return 'Windows';
-    case 'linux': return 'Linux';
-    default: return null;
-  }
-};
-
 const phaseLabelKey = (phase?: string): I18nKey => {
   switch (phase) {
     case 'config_resolved':
@@ -125,22 +80,6 @@ const phaseLabelKey = (phase?: string): I18nKey => {
     default:
       return 'settings.remoteInstances.sidebar.phase.idle';
   }
-};
-
-const CONNECTING_PHASES = new Set<string>([
-  'config_resolved',
-  'auth_check',
-  'master_connecting',
-  'remote_probe',
-  'installing',
-  'updating',
-  'server_detecting',
-  'server_starting',
-  'forwarding',
-]);
-
-const isConnectingPhase = (phase?: string): boolean => {
-  return Boolean(phase && CONNECTING_PHASES.has(phase));
 };
 
 const phaseDotClass = (phase?: string): string => {
@@ -217,144 +156,6 @@ const toBrowserHost = (host: string | undefined): string => {
   return value;
 };
 
-const formatLogLine = (line: string): string => {
-  const match = line.match(/^\[(\d{10,})\]\s*(?:\[([A-Z]+)\]\s*)?(.*)$/);
-  if (!match) {
-    return line;
-  }
-
-  const millis = Number(match[1]);
-  const iso = Number.isFinite(millis) ? new Date(millis).toISOString() : match[1];
-  const level = (match[2] || 'INFO').toUpperCase();
-  const message = match[3] || '';
-  return `[${iso}] [${level}] ${message}`;
-};
-
-type HeaderDraft = {
-  id: string;
-  name: string;
-  value: string;
-};
-
-const createHeaderDraft = (name = '', value = ''): HeaderDraft => ({
-  id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `header-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-  name,
-  value,
-});
-
-const isReservedRequestHeaderName = (name: string): boolean => name.trim().toLowerCase() === 'authorization';
-
-const buildRequestHeaders = (headers: HeaderDraft[]): Record<string, string> | undefined => {
-  const next: Record<string, string> = {};
-  for (const header of headers) {
-    const name = header.name.trim();
-    const value = header.value.trim();
-    if (name && value && !isReservedRequestHeaderName(name)) next[name] = value;
-  }
-  return Object.keys(next).length > 0 ? next : undefined;
-};
-
-const readRequestHeaderDrafts = (headers: Record<string, string> | undefined): HeaderDraft[] => {
-  return Object.entries(headers || {}).map(([name, value]) => createHeaderDraft(name, value));
-};
-
-const getRuntimePort = (): number | null => {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-
-  const runtimeApiBaseUrl = getRuntimeApiBaseUrl();
-  const portSource = runtimeApiBaseUrl || window.location.href;
-  try {
-    const port = Number(new URL(portSource).port || window.location.port);
-    return Number.isFinite(port) && port > 0 ? port : null;
-  } catch {
-    const port = Number(window.location.port);
-    return Number.isFinite(port) && port > 0 ? port : null;
-  }
-};
-
-const isLoopbackUrl = (value: string): boolean => {
-  try {
-    const host = new URL(value).hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  } catch {
-    return false;
-  }
-};
-
-type PairingTransportOptions = {
-  localUrl: string | null;
-  lanUrl: string | null;
-  relayAvailable: boolean;
-  // The legacy pairing fallback may use the current origin, including a tunnel.
-  lanReportedByHost?: boolean;
-};
-
-function PairingCopyRow({ value, copyLabel, label }: { value: string; copyLabel: string; label?: string }) {
-  const { t } = useI18n();
-  const labelId = React.useId();
-  const [copied, setCopied] = React.useState(false);
-  const resetTimer = React.useRef<number | undefined>(undefined);
-  React.useEffect(() => () => window.clearTimeout(resetTimer.current), []);
-
-  const copy = async () => {
-    const result = await copyTextToClipboard(value);
-    if (!result.ok) return;
-    setCopied(true);
-    window.clearTimeout(resetTimer.current);
-    resetTimer.current = window.setTimeout(() => setCopied(false), 2000);
-  };
-
-  return (
-    <div className="flex items-center gap-2 rounded-md border border-[var(--interactive-border)] p-2">
-      <div className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-2">
-        {label ? <span id={labelId} className="typography-meta shrink-0 text-foreground">{label}</span> : null}
-        <code className="min-w-0 truncate typography-code text-muted-foreground" title={label ? value : undefined}>{value}</code>
-      </div>
-      <Button type="button" variant="outline" size="xs" className="!font-normal shrink-0" aria-describedby={label ? labelId : undefined} onClick={() => void copy()}>
-        <Icon name={copied ? 'check' : 'file-copy'} className={cn('h-3.5 w-3.5', copied && 'text-[var(--status-success)]')} />
-        {copied ? t('settings.remoteInstances.clientAuth.actions.copied') : copyLabel}
-      </Button>
-    </div>
-  );
-}
-
-const resolvePairingServerUrl = async (): Promise<string> => {
-  const fallback = normalizeHostUrl(getRuntimeApiBaseUrl()) || window.location.origin;
-  if (!isDesktopShell() || !isDesktopLocalOriginActive()) {
-    return fallback;
-  }
-
-  let response: Response;
-  try {
-    response = await runtimeFetch('/api/config/settings', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-  } catch {
-    return fallback;
-  }
-  if (!response.ok) return fallback;
-
-  const settings = (await response.json().catch(() => null)) as null | {
-    desktopLanAccessActive?: unknown;
-  };
-  if (settings?.desktopLanAccessActive !== true) {
-    return fallback;
-  }
-
-  const address = await getDesktopLanAddress();
-  const port = getRuntimePort();
-  if (!address || !port) {
-    return fallback;
-  }
-
-  return `http://${address}:${port}`;
-};
-
 const navigateToUrl = (rawUrl: string): void => {
   const target = rawUrl.trim();
   if (!target) {
@@ -367,61 +168,17 @@ const navigateToUrl = (rawUrl: string): void => {
   }
 };
 
-const normalizeForSave = (instance: DesktopSshInstance): DesktopSshInstance => {
-  const trimmedCommand = instance.sshCommand.trim();
-  const nickname = instance.nickname?.trim();
-  const forwards = instance.portForwards.map((forward) => ({
-    ...forward,
-    localHost: forward.localHost?.trim() || '127.0.0.1',
-    localPort: typeof forward.localPort === 'number' ? Math.max(1, Math.min(65535, Math.round(forward.localPort))) : undefined,
-    remoteHost: forward.remoteHost?.trim(),
-    remotePort:
-      typeof forward.remotePort === 'number'
-        ? Math.max(1, Math.min(65535, Math.round(forward.remotePort)))
-        : undefined,
-  }));
-
-  return {
-    ...instance,
-    sshCommand: trimmedCommand,
-    auth: {
-      ...instance.auth,
-      ...(instance.auth.sshPassword ? { sshPassword: { ...instance.auth.sshPassword } } : {}),
-      ...(instance.auth.varinPassword ? { varinPassword: { ...instance.auth.varinPassword } } : {}),
-    },
-    ...(nickname ? { nickname } : { nickname: undefined }),
-    connectionTimeoutSec: Math.max(5, Math.min(240, Math.round(instance.connectionTimeoutSec || 60))),
-    localForward: {
-      ...instance.localForward,
-      bindHost:
-        instance.localForward.bindHost === 'localhost' ||
-        instance.localForward.bindHost === '0.0.0.0'
-          ? instance.localForward.bindHost
-          : '127.0.0.1',
-      preferredLocalPort:
-        typeof instance.localForward.preferredLocalPort === 'number'
-          ? Math.max(1, Math.min(65535, Math.round(instance.localForward.preferredLocalPort)))
-          : undefined,
-    },
-    remoteVarin: {
-      ...instance.remoteVarin,
-      preferredPort:
-        typeof instance.remoteVarin.preferredPort === 'number'
-          ? Math.max(1, Math.min(65535, Math.round(instance.remoteVarin.preferredPort)))
-          : undefined,
-    },
-    portForwards: forwards,
-  };
-};
 
 interface RemoteInstancesPageProps { view?: 'hosts' | 'access' | 'resources'; intro?: React.ReactNode }
 export const RemoteInstancesPage: React.FC<RemoteInstancesPageProps> = ({ view = 'hosts', intro }) => {
   const generation = React.useSyncExternalStore(subscribeRuntimeEndpointChanged, getRuntimeEndpointGeneration, getRuntimeEndpointGeneration);
+  if (view === 'access') return <RemoteDeviceAccessPage key={generation} intro={intro} />;
   return <RemoteInstancesContent key={`${generation}:${view}`} view={view} intro={intro} />;
 };
 
-const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'hosts', intro }) => {
+const RemoteInstancesContent: React.FC<{ view: 'hosts' | 'resources'; intro?: React.ReactNode }> = ({ view = 'hosts', intro }) => {
   const ownerGeneration = getRuntimeEndpointGeneration();
+  const signal = getActiveHostSession().controller.signal;
   const resources = view === 'resources';
   const resourceAPI = React.useMemo(() => createHostConnectionsHttpAPI(ownerGeneration), [ownerGeneration]);
   const useConnectionsStore = React.useMemo(() => resources ? createSshConnectionsStore({ ...resourceAPI.ssh,
@@ -438,13 +195,10 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
   }) : useDesktopSshStore, [resources, resourceAPI]);
   React.useEffect(() => () => { if (resources) useConnectionsStore.release(); }, [resources, useConnectionsStore]);
   const { t } = useI18n();
-  const timeFormatPreference = useUIStore((state) => state.timeFormatPreference);
-  const { clientAuth } = useRuntimeAPIs();
   const policy = useDeploymentPolicy();
-  const manageable = view !== 'access' && policy !== undefined;
+  const manageable = policy !== undefined;
   const showStaticHosts = manageable && policy?.connections?.staticHosts !== false;
   const showSsh = manageable && policy?.connections?.ssh !== false;
-  const showPairing = policy !== undefined && policy?.ingress?.mode !== 'gateway';
   const instances = useConnectionsStore((state) => state.instances);
   const statusesById = useConnectionsStore((state) => state.statusesById);
   const importCandidates = useConnectionsStore((state) => state.importCandidates);
@@ -470,66 +224,16 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
   const setSelectedId = resources ? setResourceSelectedId : setClientSelectedId;
 
   const selectedInstance = React.useMemo(() => {
-    if (!selectedId || view === 'access') return null;
+    if (!selectedId) return null;
     return instances.find((instance) => instance.id === selectedId) || null;
-  }, [instances, selectedId, view]);
+  }, [instances, selectedId]);
 
-  const [draft, setDraft] = React.useState<DesktopSshInstance | null>(null);
+  const { draft, hasChanges, updateDraft, handleSave, discard } = useSshConnectionEditor(selectedInstance, upsertInstance, ownerGeneration);
   const [editorFooter, setEditorFooter] = React.useState<HTMLDivElement | null>(null);
-  const baseline = React.useRef<DesktopSshInstance | null>(null);
-  const [logDialogOpen, setLogDialogOpen] = React.useState(false);
-  const [logDialogLoading, setLogDialogLoading] = React.useState(false);
-  const [logDialogError, setLogDialogError] = React.useState<string | null>(null);
-  const [logDialogLines, setLogDialogLines] = React.useState<string[]>([]);
   const [patternHost, setPatternHost] = React.useState<string | null>(null);
   const [patternDestination, setPatternDestination] = React.useState('');
   const [patternCreating, setPatternCreating] = React.useState(false);
   const [expandedForwards, setExpandedForwards] = React.useState<Record<string, boolean>>({});
-  const [isPrimaryActionPending, setIsPrimaryActionPending] = React.useState(false);
-  const [isRetryPending, setIsRetryPending] = React.useState(false);
-  const [clockMs, setClockMs] = React.useState(() => Date.now());
-  const directConfig = React.useRef<DesktopHostsConfig | null>(null);
-  const [directHosts, setDirectHosts] = React.useState<DesktopHost[]>([]);
-  // Live reachability per saved host (undefined = probe in flight), mirroring
-  // the host switcher's status line so this list is not just dead text.
-  const [directHostStatus, setDirectHostStatus] = React.useState<Record<string, HostProbeResult>>({});
-  const [directDefaultHostId, setDirectDefaultHostId] = React.useState<string | null>('local');
-  const [directLoading, setDirectLoading] = React.useState(true);
-  const [directSaving, setDirectSaving] = React.useState(false);
-  const directWriting = React.useRef(false);
-  const [directImporting, setDirectImporting] = React.useState(false);
-  const [directLabel, setDirectLabel] = React.useState('');
-  const [directUrl, setDirectUrl] = React.useState('');
-  const [directToken, setDirectToken] = React.useState('');
-  const [directHeaders, setDirectHeaders] = React.useState<HeaderDraft[]>([]);
-  const [directConnectLink, setDirectConnectLink] = React.useState('');
-  const [directError, setDirectError] = React.useState<string | null>(null);
-  const [directAddDialogOpen, setDirectAddDialogOpen] = React.useState(false);
-  const [directImportDialogOpen, setDirectImportDialogOpen] = React.useState(false);
-  const [directEditingId, setDirectEditingId] = React.useState<string | null>(null);
-  const [directEditLabel, setDirectEditLabel] = React.useState('');
-  const [directEditUrl, setDirectEditUrl] = React.useState('');
-  const [directEditToken, setDirectEditToken] = React.useState('');
-  const [directEditHeaders, setDirectEditHeaders] = React.useState<HeaderDraft[]>([]);
-  const [remoteClients, setRemoteClients] = React.useState<RemoteClientRecord[]>([]);
-  const [pendingPairings, setPendingPairings] = React.useState<PendingPairingRecord[]>([]);
-  const [remoteClientsLoading, setRemoteClientsLoading] = React.useState(false);
-  const [remoteClientLabel, setRemoteClientLabel] = React.useState('');
-  const [remoteClientError, setRemoteClientError] = React.useState<string | null>(null);
-  const [pairingUrl, setPairingUrl] = React.useState<string | null>(null);
-  // The pairing session shown in the QR dialog; used to auto-close the dialog
-  // once the device redeems it (the pairing leaves the pending list).
-  const [createdPairingId, setCreatedPairingId] = React.useState<string | null>(null);
-  const [pairingQrDataUrl, setPairingQrDataUrl] = React.useState<string | null>(null);
-  // "Add a device" dialog: a configure phase (name + transport + fallback) then a
-  // result phase (QR + link). The QR only ever shows inside this dialog.
-  const [addDeviceOpen, setAddDeviceOpen] = React.useState(false);
-  const [addDevicePhase, setAddDevicePhase] = React.useState<'configure' | 'result'>('configure');
-  const [addDeviceCreating, setAddDeviceCreating] = React.useState(false);
-  const [addDeviceTransport, setAddDeviceTransport] = React.useState<'local' | 'lan' | 'relay'>('relay');
-  const [addDeviceFallback, setAddDeviceFallback] = React.useState(true);
-  const [transportOptions, setTransportOptions] = React.useState<PairingTransportOptions | null>(null);
-  const revokedClientCount = React.useMemo(() => remoteClients.filter((client) => Boolean(client.revokedAt)).length, [remoteClients]);
   const [sshAddDialogOpen, setSshAddDialogOpen] = React.useState(false);
   const [sshCommandDraft, setSshCommandDraft] = React.useState('ssh user@example.com');
   const [sshNameDraft, setSshNameDraft] = React.useState('');
@@ -540,136 +244,8 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
     void loadImports();
   }, [load, loadImports, showSsh]);
 
-  const loadDirectHosts = React.useCallback(async () => {
-    setDirectLoading(true);
-    setDirectError(null);
-    try {
-      const config = await (resources ? resourceAPI.hosts.get() : desktopHostsGet());
-      directConfig.current = config;
-      setDirectHosts(config.hosts || []);
-      setDirectDefaultHostId(config.defaultHostId || 'local');
-    } catch (err) {
-      setDirectError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDirectLoading(false);
-    }
-  }, [resources, resourceAPI]);
-
-  React.useEffect(() => {
-    if (!showStaticHosts) return;
-    void loadDirectHosts();
-  }, [loadDirectHosts, showStaticHosts]);
-
-  const persistDirectHosts = React.useCallback(async (hosts: DesktopHost[], defaultHostId: string | null = directDefaultHostId) => {
-    if ((resources || !isDesktopShell()) && ownerGeneration !== getRuntimeEndpointGeneration()) return false;
-    if (!directConfig.current || directLoading) { setDirectError(t('settings.connections.readBeforeWrite')); return false; }
-    if (directWriting.current) return false;
-    directWriting.current = true;
-    setDirectSaving(true);
-    setDirectError(null);
-    try {
-      const config = { hosts, defaultHostId, initialHostChoiceCompleted: resources ? directConfig.current?.initialHostChoiceCompleted : true };
-      await (resources ? resourceAPI.hosts.set(config) : desktopHostsSet(config));
-      setDirectHosts(hosts);
-      setDirectDefaultHostId(defaultHostId);
-      return true;
-    } catch (err) {
-      setDirectError(err instanceof Error ? err.message : String(err));
-      return false;
-    } finally {
-      directWriting.current = false;
-      setDirectSaving(false);
-    }
-  }, [directDefaultHostId, directLoading, ownerGeneration, resources, resourceAPI, t]);
-
-  const handleAddDirectHost = React.useCallback(async () => {
-    const resolved = resolveDesktopHostUrl(directUrl);
-    if (!resolved || (resources && resolved.redeemUrl)) {
-      setDirectError(t('desktopHostSwitcher.error.invalidUrl'));
-      return false;
-    }
-    const url = resolved.persistedUrl;
-    const id = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `host-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const host: DesktopHost = {
-      id,
-      label: directLabel.trim() || redactSensitiveUrl(url),
-      url,
-      apiUrl: url,
-      ...(directToken.trim() ? { clientToken: directToken.trim() } : {}),
-      ...(buildRequestHeaders(directHeaders) ? { requestHeaders: buildRequestHeaders(directHeaders) } : {}),
-    };
-    if (!await persistDirectHosts([host, ...directHosts], directDefaultHostId)) return false;
-    setDirectLabel('');
-    setDirectUrl('');
-    setDirectToken('');
-    setDirectHeaders([]);
-    setDirectAddDialogOpen(false);
-    if (!resources && resolved.redeemUrl) navigateToUrl(resolved.redeemUrl);
-    return true;
-  }, [resources, directDefaultHostId, directHeaders, directHosts, directLabel, directToken, directUrl, persistDirectHosts, t]);
-
-  const importDirectConnectLink = React.useCallback(async () => {
-    if (resources || directImporting || !directConfig.current || directLoading) return false;
-    setDirectImporting(true);
-    try {
-      const imported = await importDesktopHostPairing(directConnectLink, directHosts);
-      if (!await persistDirectHosts(imported.hosts, directDefaultHostId)) return false;
-      setDirectConnectLink('');
-      setDirectError(null);
-      setDirectImportDialogOpen(false);
-      return true;
-    } catch (error) {
-      setDirectError(error instanceof Error && error.message === 'invalid-connect-link'
-        ? t('settings.remoteInstances.direct.error.invalidConnectLink') : t('desktopHostSwitcher.error.invalidUrl'));
-      return false;
-    } finally { setDirectImporting(false); }
-  }, [resources, directImporting, directLoading, directConnectLink, directDefaultHostId, directHosts, persistDirectHosts, t]);
-
-  const handleRemoveDirectHost = React.useCallback(async (id: string) => {
-    const nextHosts = directHosts.filter((host) => host.id !== id);
-    const nextDefault = directDefaultHostId === id ? 'local' : directDefaultHostId;
-    if (!await persistDirectHosts(nextHosts, nextDefault)) return;
-    if (directEditingId === id) {
-      setDirectEditingId(null);
-    }
-  }, [directDefaultHostId, directEditingId, directHosts, persistDirectHosts]);
-
-  const beginEditDirectHost = React.useCallback((host: DesktopHost) => {
-    setDirectEditingId(host.id);
-    setDirectEditLabel(host.label);
-    setDirectEditUrl(host.apiUrl || host.url);
-    setDirectEditToken(host.clientToken || '');
-    setDirectEditHeaders(readRequestHeaderDrafts(host.requestHeaders));
-    setDirectError(null);
-  }, []);
-
-  const saveDirectHostEdit = React.useCallback(async () => {
-    if (!directEditingId) return;
-    const resolved = resolveDesktopHostUrl(directEditUrl);
-    if (!resolved || (resources && resolved.redeemUrl)) {
-      setDirectError(t('desktopHostSwitcher.error.invalidUrl'));
-      return false;
-    }
-    const url = resolved.persistedUrl;
-    const nextHosts = directHosts.map((host) => host.id === directEditingId
-      ? {
-        ...host,
-        label: directEditLabel.trim() || redactSensitiveUrl(url),
-        url,
-        apiUrl: url,
-        clientToken: directEditToken.trim() || undefined,
-        requestHeaders: buildRequestHeaders(directEditHeaders),
-      }
-      : host);
-    if (!await persistDirectHosts(nextHosts, directDefaultHostId)) return false;
-    setDirectEditingId(null);
-    if (!resources && resolved.redeemUrl) navigateToUrl(resolved.redeemUrl);
-    return true;
-  }, [resources, directDefaultHostId, directEditHeaders, directEditLabel, directEditToken, directEditUrl, directEditingId, directHosts, persistDirectHosts, t]);
-
   const createSshInstanceFromDialog = React.useCallback(async () => {
+    if (signal.aborted) return false;
     const command = sshCommandDraft.trim();
     if (!command) {
       toast.error(t('settings.remoteInstances.page.toast.sshCommandRequired'));
@@ -678,6 +254,7 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
     const id = `ssh-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
       await createFromCommand(id, command, sshNameDraft.trim() || t('settings.remoteInstances.sidebar.newSshInstanceName'));
+      if (signal.aborted) return false;
       setSelectedId(id);
       setSshAddDialogOpen(false);
       setSshCommandDraft('ssh user@example.com');
@@ -685,277 +262,14 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
       toast.success(t('settings.remoteInstances.page.toast.instanceCreated'));
       return true;
     } catch (error) {
+      if (signal.aborted) return false;
       toast.error(t('settings.remoteInstances.sidebar.toast.createFailed'), {
         description: error instanceof Error ? error.message : String(error),
       });
       return false;
     }
-  }, [createFromCommand, setSelectedId, sshCommandDraft, sshNameDraft, t]);
+  }, [createFromCommand, setSelectedId, signal, sshCommandDraft, sshNameDraft, t]);
 
-  const setDefaultDirectHost = React.useCallback(async (id: string) => {
-    await persistDirectHosts(directHosts, id);
-  }, [directHosts, persistDirectHosts]);
-
-  // Probe saved hosts whenever the list changes so each row shows a live
-  // Connected/Unreachable status like the host switcher does. One pass per
-  // list identity — no polling; the row set changes rarely.
-  React.useEffect(() => {
-    if (!showStaticHosts || directHosts.length === 0) return;
-    let cancelled = false;
-    void Promise.all(directHosts.map(async (host) => {
-      if (resources) {
-        const result = host.relay && !host.apiUrl ? { status: 'unreachable' as const, latencyMs: 0 }
-          : await resourceAPI.hosts.probe(host).catch((): HostProbeResult => ({ status: 'unreachable', latencyMs: 0 }));
-        return [host.id, result] as const;
-      }
-      const relayProbe = () => probeRelayDesktopHost(host.relay!, { clientToken: host.clientToken || null, requestHeaders: host.requestHeaders || null }).catch((): HostProbeResult => ({ status: 'unreachable', latencyMs: 0 }));
-      // Relay-only host: tunnel probe. Multi-transport host: direct first,
-      // relay as the away-from-home fallback.
-      if (host.relay && !host.apiUrl) {
-        return [host.id, await relayProbe()] as const;
-      }
-      const url = normalizeHostUrl(getDesktopHostApiUrl(host));
-      if (!url) {
-        return [host.id, host.relay ? await relayProbe() : ({ status: 'unreachable', latencyMs: 0 } as HostProbeResult)] as const;
-      }
-      const direct = await desktopHostProbe(url, { clientToken: host.clientToken || null, requestHeaders: host.requestHeaders || null })
-        .catch((): HostProbeResult => ({ status: 'unreachable', latencyMs: 0 }));
-      if (direct.status === 'unreachable' && host.relay) {
-        const relayResult = await relayProbe();
-        if (relayResult.status === 'ok') return [host.id, relayResult] as const;
-      }
-      return [host.id, direct] as const;
-    })).then((entries) => {
-      if (cancelled) return;
-      setDirectHostStatus(Object.fromEntries(entries));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [directHosts, showStaticHosts, resources, resourceAPI]);
-
-  const loadRemoteClients = React.useCallback(async (options?: { silent?: boolean }) => {
-    if (!clientAuth) return;
-    if (!options?.silent) setRemoteClientsLoading(true);
-    if (!options?.silent) setRemoteClientError(null);
-    try {
-      // Pending fetch failure returns null (NOT []) so a transient blip neither
-      // blanks the pending list nor fakes a "pairing redeemed" signal for the
-      // QR dialog's auto-close below.
-      const [clients, pending] = await Promise.all([
-        clientAuth.listClients(),
-        clientAuth.listPendingPairings().catch(() => null),
-      ]);
-      setRemoteClients(clients);
-      if (pending) setPendingPairings(pending);
-    } catch (err) {
-      // A silent poll must not surface a transient error over the live list.
-      if (!options?.silent) setRemoteClientError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (!options?.silent) setRemoteClientsLoading(false);
-    }
-  }, [clientAuth]);
-
-  // Auto-close the QR/link dialog once the device connects: the pairing session
-  // is single-use, so it leaving the pending list means it was redeemed (or
-  // expired/cancelled — the dialog is stale either way). Armed only after the
-  // pairing has been SEEN in the pending list — the result phase renders before
-  // the refreshed list arrives, and closing on that stale "absent" would blink
-  // the dialog shut immediately. Successful-fetch-only updates keep transient
-  // poll failures from faking the disappearance.
-  const pairingSeenPendingRef = React.useRef(false);
-  React.useEffect(() => {
-    if (!addDeviceOpen || addDevicePhase !== 'result' || !createdPairingId) return;
-    if (pendingPairings.some((pending) => pending.id === createdPairingId)) {
-      pairingSeenPendingRef.current = true;
-      return;
-    }
-    if (!pairingSeenPendingRef.current) return;
-    setCreatedPairingId(null);
-    setAddDeviceOpen(false);
-    // Celebrate only an actual redeem (a client minted from this pairing exists);
-    // an expired or cancelled session closes the stale dialog silently.
-    if (remoteClients.some((client) => client.pairingId === createdPairingId)) {
-      toast.success(t('settings.remoteInstances.clientAuth.addDevice.connectedToast'));
-    }
-  }, [addDeviceOpen, addDevicePhase, createdPairingId, pendingPairings, remoteClients, t]);
-
-  const cancelPendingPairing = React.useCallback(async (id: string) => {
-    if (!clientAuth) return;
-    try {
-      await clientAuth.cancelPairing(id);
-      setPendingPairings((prev) => prev.filter((entry) => entry.id !== id));
-      await loadRemoteClients({ silent: true });
-    } catch (err) {
-      setRemoteClientError(err instanceof Error ? err.message : String(err));
-    }
-  }, [clientAuth, loadRemoteClients]);
-
-  // Load on mount, then poll while the page is visible so a device that redeems
-  // a pairing link shows up in the list without reopening settings.
-  React.useEffect(() => {
-    if (!clientAuth || view !== 'access') return;
-    void loadRemoteClients();
-    const interval = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      void loadRemoteClients({ silent: true });
-    }, 5_000);
-    return () => window.clearInterval(interval);
-  }, [clientAuth, loadRemoteClients, view]);
-
-  // Available direct transports for the create dialog. The server is authoritative
-  // for LAN reachability (derived from its bind, not the UI origin), so "Local
-  // network" works even when the UI is opened on localhost. Falls back to the
-  // client-side guess if the endpoint is unavailable.
-  const resolveTransportOptions = React.useCallback(async (): Promise<PairingTransportOptions> => {
-    if (clientAuth?.getPairingTransports) {
-      try {
-        const transports = await clientAuth.getPairingTransports();
-        return { localUrl: transports.local, lanUrl: transports.lan, relayAvailable: transports.relayAvailable, lanReportedByHost: true };
-      } catch {
-        // fall through to the client-side guess
-      }
-    }
-    const port = getRuntimePort();
-    const localUrl = port ? `http://127.0.0.1:${port}` : (isLoopbackUrl(window.location.origin) ? window.location.origin : null);
-    let lanUrl: string | null = null;
-    try {
-      const resolved = normalizeHostUrl(await resolvePairingServerUrl());
-      lanUrl = resolved && !isLoopbackUrl(resolved) ? resolved : null;
-    } catch {
-      // keep null
-    }
-    // The relay needs a server-side endpoint (VARIN_RELAY_URL) the client cannot see, so it is not offered.
-    return { localUrl, lanUrl, relayAvailable: false };
-  }, [clientAuth]);
-
-  const openAddDevice = React.useCallback(async () => {
-    setRemoteClientError(null);
-    setPairingUrl(null);
-    setPairingQrDataUrl(null);
-    setCreatedPairingId(null);
-    setTransportOptions(null);
-    setAddDevicePhase('configure');
-    setAddDeviceFallback(true);
-    setAddDeviceOpen(true);
-    const opts = await resolveTransportOptions();
-    setTransportOptions(opts);
-    // "Anywhere" (relay, with home-network preference) is the right default when
-    // the server has a relay; otherwise fall back to the narrower options.
-    setAddDeviceTransport(opts.relayAvailable ? 'relay' : opts.lanUrl ? 'lan' : 'local');
-  }, [resolveTransportOptions]);
-
-  const createPairingLink = React.useCallback(async () => {
-    if (!clientAuth?.createPairingSession || !transportOptions) return;
-    setRemoteClientError(null);
-    setAddDeviceCreating(true);
-    try {
-      const label = remoteClientLabel.trim() || undefined;
-      // Map the chosen transport (+ fallback) to the per-link candidate request.
-      let serverUrl: string | undefined;
-      let includeRelay: boolean;
-      let includeDirect = true;
-      if (addDeviceTransport === 'local') {
-        serverUrl = transportOptions.localUrl ?? undefined;
-        includeRelay = false;
-      } else if (addDeviceTransport === 'lan') {
-        serverUrl = transportOptions.lanUrl ?? undefined;
-        includeRelay = addDeviceFallback && transportOptions.relayAvailable;
-      } else if (addDeviceFallback && transportOptions.lanUrl) {
-        // Relay, but prefer the local network when available: carry both.
-        serverUrl = transportOptions.lanUrl;
-        includeRelay = true;
-      } else {
-        // Relay only.
-        includeDirect = false;
-        includeRelay = true;
-      }
-      const { pairing, server } = await clientAuth.createPairingSession({
-        label,
-        allowedClientKinds: ['mobile', 'desktop'],
-        serverUrl,
-        includeRelay,
-        includeDirect,
-      });
-      const payload = buildPairingConnectionPayload({
-        pairingId: pairing.id,
-        secret: pairing.secret,
-        // The typed name (`label`) is the per-device label shown in THIS server's
-        // device list; it already went to createPairingSession above. The payload
-        // label is what the paired device names its connection by, which must be
-        // the issuing server's name (hostname), not the device's own name.
-        label: server.label,
-        fingerprint: pairing.fingerprint ?? undefined,
-        expiresAt: pairing.expiresAt,
-        candidates: server.candidates as unknown as PairingEndpointCandidate[],
-      });
-      const encoded = encodePairingConnectionPayload(payload);
-      setPairingUrl(encoded);
-      // Pairing payloads are dense (multiple transport candidates + the relay
-      // E2EE key), so render at high resolution with low error-correction.
-      setPairingQrDataUrl(await QRCode.toDataURL(encoded, { width: 1024, margin: 2, errorCorrectionLevel: 'L' }));
-      pairingSeenPendingRef.current = false;
-      setCreatedPairingId(pairing.id);
-      setAddDevicePhase('result');
-      // Loads the pending list including this pairing BEFORE the result phase
-      // polls it, so the auto-close effect sees "present -> gone" transitions.
-      await loadRemoteClients({ silent: true });
-    } catch (err) {
-      setRemoteClientError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAddDeviceCreating(false);
-    }
-  }, [clientAuth, transportOptions, addDeviceTransport, addDeviceFallback, remoteClientLabel, loadRemoteClients]);
-
-  const revokeRemoteClient = React.useCallback(async (client: RemoteClientRecord) => {
-    if (!clientAuth) return;
-    const isLocalDesktopClient = client.clientKind === 'desktop-local';
-    setRemoteClientError(null);
-    try {
-      await clientAuth.revokeClient(client.id);
-      if (isLocalDesktopClient && isDesktopShell()) {
-        const config = await desktopHostsGet();
-        await desktopHostsSet({
-          hosts: config.hosts,
-          defaultHostId: config.defaultHostId,
-          initialHostChoiceCompleted: config.initialHostChoiceCompleted,
-          localClientToken: null,
-        });
-        setRemoteClients((clients) => clients.map((entry) => entry.id === client.id
-          ? { ...entry, revokedAt: new Date().toISOString() }
-          : entry));
-        await switchRuntimeEndpointSafely({ apiBaseUrl: getRuntimeApiBaseUrl(), clientToken: null, runtimeKey: 'local' });
-        return;
-      }
-      await loadRemoteClients();
-    } catch (err) {
-      setRemoteClientError(err instanceof Error ? err.message : String(err));
-    }
-  }, [clientAuth, loadRemoteClients]);
-
-  const purgeRevokedRemoteClients = React.useCallback(async () => {
-    if (!clientAuth) return;
-    setRemoteClientError(null);
-    try {
-      await clientAuth.purgeRevokedClients();
-      await loadRemoteClients();
-    } catch (err) {
-      setRemoteClientError(err instanceof Error ? err.message : String(err));
-    }
-  }, [clientAuth, loadRemoteClients]);
-
-  React.useEffect(() => {
-    // Reachability refreshes must not replace an editor draft. Adopt a new
-    // snapshot only when opening another resource, or when the editor is clean.
-    setDraft(current => {
-      const clean = JSON.stringify(current) === JSON.stringify(baseline.current);
-      if (current?.id !== selectedInstance?.id || clean) {
-        baseline.current = selectedInstance;
-        return selectedInstance;
-      }
-      return current;
-    });
-  }, [selectedInstance]);
 
   React.useEffect(() => {
     if (!selectedId) {
@@ -973,136 +287,30 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
     };
   }, [refreshStatuses, selectedId]);
 
-  React.useEffect(() => {
-    // Use requestAnimationFrame for smoother clock updates without setInterval overhead
-    let rafId: number | null = null;
-    let lastTime = Date.now();
-
-    const tick = () => {
-      const now = Date.now();
-      // Update only once per second
-      if (now - lastTime >= 1_000) {
-        setClockMs(now);
-        lastTime = now;
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-
-    // Only run when visible
-    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-      rafId = requestAnimationFrame(tick);
-    }
-
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible' && rafId === null) {
-        rafId = requestAnimationFrame(tick);
-      } else if (document.visibilityState !== 'visible' && rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibility);
-
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-      }
-    };
-  }, []);
-
   const status = selectedId ? statusesById[selectedId] : null;
   const statusPhase = status?.phase;
-  const isReady = statusPhase === 'ready';
-  const isReconnecting = statusPhase === 'degraded';
-  const isConnecting = isConnectingPhase(statusPhase);
-  const isBusy = isConnecting || isReconnecting;
-  const canDisconnect = isReady || isBusy;
-  const statusAgeMs = status ? Math.max(0, clockMs - status.updatedAtMs) : 0;
-  const reconnectAppearsStuck = isReconnecting && statusAgeMs > 12_000;
+  const actions = useSshConnectionActions(selectedInstance, status, signal, { connect, disconnect, retry, upsertInstance });
 
-  const hasChanges = React.useMemo(() => {
-    if (!draft || !selectedInstance) return false;
-    return JSON.stringify(draft) !== JSON.stringify(baseline.current);
-  }, [draft, selectedInstance]);
-
-  const updateDraft = React.useCallback((updater: (current: DesktopSshInstance) => DesktopSshInstance) => {
-    setDraft((current) => (current ? updater(current) : current));
-  }, []);
-
-  const handleSave = React.useCallback(async () => {
-    if (!draft) return false;
-    const normalized = normalizeForSave(draft);
-
-    if (!normalized.sshCommand.trim()) {
-      toast.error(t('settings.remoteInstances.page.toast.sshCommandRequired'));
-      return;
-    }
-
-    if (normalized.localForward.bindHost === '0.0.0.0') {
-      const allow = window.confirm(
-        t('settings.remoteInstances.page.confirm.bindAllInterfaces'),
-      );
-      if (!allow) {
-        return;
-      }
-    }
-
-    if (
-      normalized.auth.sshPassword?.enabled &&
-      normalized.auth.sshPassword.value?.trim() &&
-      normalized.auth.sshPassword.store !== 'settings'
-    ) {
-      const store = window.confirm(t('settings.remoteInstances.page.confirm.storeSshPasswordPlaintext'));
-      normalized.auth.sshPassword.store = store ? 'settings' : 'never';
-      if (!store) {
-        normalized.auth.sshPassword.value = undefined;
-      }
-    }
-
-    if (
-      normalized.auth.varinPassword?.enabled &&
-      normalized.auth.varinPassword.value?.trim() &&
-      normalized.auth.varinPassword.store !== 'settings'
-    ) {
-      const store = window.confirm(t('settings.remoteInstances.page.confirm.storeUiPasswordPlaintext'));
-      normalized.auth.varinPassword.store = store ? 'settings' : 'never';
-      if (!store) {
-        normalized.auth.varinPassword.value = undefined;
-      }
-    }
-
-    try {
-      await upsertInstance(normalized);
-      baseline.current = normalized;
-      setDraft(current => current === draft ? normalized : current);
-      toast.success(t('settings.remoteInstances.page.toast.instanceSaved'));
-      return true;
-    } catch (error) {
-      toast.error(t('settings.remoteInstances.page.toast.saveFailed'), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-      return false;
-    }
-  }, [draft, t, upsertInstance]);
 
   const createImportedInstance = React.useCallback(
     async (host: string, destination: string): Promise<boolean> => {
+      if (signal.aborted) return false;
       const id = `ssh-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       try {
         await createFromCommand(id, `ssh ${destination}`, host);
+        if (signal.aborted) return false;
         setSelectedId(id);
         toast.success(t('settings.remoteInstances.page.toast.instanceCreated'));
         return true;
       } catch (error) {
+        if (signal.aborted) return false;
         toast.error(t('settings.remoteInstances.sidebar.toast.createFailed'), {
           description: error instanceof Error ? error.message : String(error),
         });
         return false;
       }
     },
-    [createFromCommand, setSelectedId, t],
+    [createFromCommand, setSelectedId, signal, t],
   );
 
   const closePatternDialog = React.useCallback(() => {
@@ -1150,127 +358,20 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
     }
   }, [createImportedInstance, patternCreating, patternDestination, patternHost, t]);
 
-  const connectWithPortRecovery = React.useCallback(async () => {
-    if (!selectedInstance) return;
-    try {
-      await connect(selectedInstance.id);
-      return;
-    } catch (error) {
-      if (!isPortInUseError(error)) {
-        throw error;
-      }
-
-      const allow = window.confirm(t('settings.remoteInstances.sidebar.confirm.localPortInUseRetry'));
-      if (!allow) {
-        throw error;
-      }
-
-      const nextInstance: DesktopSshInstance = {
-        ...selectedInstance,
-        localForward: {
-          ...selectedInstance.localForward,
-          preferredLocalPort: randomPort(),
-        },
-      };
-
-      await upsertInstance(nextInstance);
-      await connect(nextInstance.id);
-      toast.success(t('settings.remoteInstances.sidebar.toast.retriedWithRandomPort'));
-    }
-  }, [connect, selectedInstance, t, upsertInstance]);
-
-  const readLogsForInstance = React.useCallback(async (id: string) => {
-    const lines = await (resources ? resourceAPI.ssh.logs(id) : desktopSshLogs(id, 600));
-    return lines.map((line) => formatLogLine(line));
+  const readLogs = React.useCallback((id: string) => (
+    resources ? resourceAPI.ssh.logs(id) : desktopSshLogs(id, 600)
+  ), [resources, resourceAPI]);
+  const clearLogs = React.useCallback(async (id: string) => {
+    await (resources ? resourceAPI.ssh.clearLogs(id) : desktopSshLogsClear(id));
   }, [resources, resourceAPI]);
 
-  const handleOpenLogs = React.useCallback(async () => {
-    if (!draft) return;
-    setLogDialogOpen(true);
-    setLogDialogLoading(true);
-    setLogDialogError(null);
-    try {
-      const lines = await readLogsForInstance(draft.id);
-      setLogDialogLines(lines);
-    } catch (error) {
-      setLogDialogLines([]);
-      setLogDialogError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLogDialogLoading(false);
-    }
-  }, [draft, readLogsForInstance]);
-
-  React.useEffect(() => {
-    if (!logDialogOpen || !draft) {
-      return;
-    }
-
-    let disposed = false;
-    const run = async () => {
-      try {
-        const lines = await readLogsForInstance(draft.id);
-        if (!disposed) {
-          setLogDialogLines(lines);
-          setLogDialogError(null);
-        }
-      } catch (error) {
-        if (!disposed) {
-          setLogDialogError(error instanceof Error ? error.message : String(error));
-        }
-      }
-    };
-
-    void run();
-    const interval = window.setInterval(() => {
-      // Skip polling when tab is hidden
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-        return;
-      }
-      void run();
-    }, 1_000);
-
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [draft, logDialogOpen, readLogsForInstance]);
-
-  const logLinesText = React.useMemo(() => logDialogLines.join('\n'), [logDialogLines]);
-
-  const handleCopyAllLogs = React.useCallback(() => {
-    if (!logLinesText.trim()) {
-      toast.error(t('settings.remoteInstances.page.toast.noLogsToCopy'));
-      return;
-    }
-    void copyTextToClipboard(logLinesText).then((result) => {
-      if (result.ok) {
-        toast.success(t('settings.remoteInstances.page.toast.logsCopied'));
-      }
-    });
-  }, [logLinesText, t]);
-
-  const handleClearLogs = React.useCallback(async () => {
-    if (!draft) {
-      return;
-    }
-    try {
-      await (resources ? resourceAPI.ssh.clearLogs(draft.id) : desktopSshLogsClear(draft.id));
-      setLogDialogLines([]);
-      toast.success(t('settings.remoteInstances.page.toast.logsCleared'));
-    } catch (error) {
-      toast.error(t('settings.remoteInstances.page.toast.clearLogsFailed'), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }, [draft, t, resources, resourceAPI]);
-
   const handleOpenCurrentInstance = React.useCallback(async () => {
-    if (resources) return;
+    if (resources || signal.aborted) return;
     if (!isDesktopShell() && draft) {
       const gateway = (getRuntimeApiBaseUrl() || window.location.origin).replace(/\/$/u, '');
       await switchRuntimeEndpointSafely({ apiBaseUrl: `${gateway}/api/connections/hosts/${encodeURIComponent(draft.id)}/proxy`,
-        clientToken: getRuntimeBearerTokenSync(), requestHeaders: getRuntimeExtraHeadersSync(), runtimeKey: `connection:${gateway}:${draft.id}` });
-      setSelectedId(null);
+        clientToken: getRuntimeBearerTokenSync(), requestHeaders: getRuntimeExtraHeadersSync(), runtimeKey: `connection:${gateway}:${draft.id}` },
+      { beforeCommit: () => setSelectedId(null) });
       return;
     }
     if (!status?.localUrl) {
@@ -1285,443 +386,15 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
     }
 
     navigateToUrl(target);
-  }, [resources, draft, setSelectedId, status?.localUrl, t]);
+  }, [resources, draft, setSelectedId, signal, status?.localUrl, t]);
 
-  const handlePrimaryConnectionAction = React.useCallback(() => {
-    if (!draft) {
-      return;
-    }
-
-    setIsPrimaryActionPending(true);
-    const operation = canDisconnect ? disconnect(draft.id) : connectWithPortRecovery();
-    void operation
-      .catch((error) => {
-        const key = canDisconnect
-          ? (isReady
-            ? 'settings.remoteInstances.page.toast.disconnectFailed'
-            : 'settings.remoteInstances.page.toast.cancelConnectionFailed')
-          : 'settings.remoteInstances.page.toast.connectFailed';
-        toast.error(t(key), {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      })
-      .finally(() => {
-        setIsPrimaryActionPending(false);
-      });
-  }, [canDisconnect, connectWithPortRecovery, disconnect, draft, isReady, t]);
-
-  const handleRetryAction = React.useCallback(() => {
-    if (!draft) {
-      return;
-    }
-
-    if (isConnecting) {
-      return;
-    }
-
-    setIsRetryPending(true);
-    const operation = isReconnecting
-      ? disconnect(draft.id).then(() => connectWithPortRecovery())
-      : retry(draft.id);
-
-    void operation
-      .catch((error) => {
-        toast.error(t('settings.remoteInstances.page.toast.retryFailed'), {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      })
-      .finally(() => {
-        setIsRetryPending(false);
-      });
-  }, [connectWithPortRecovery, disconnect, draft, isConnecting, isReconnecting, retry, t]);
-
-  const retryButtonLabel = isConnecting
-    ? t('settings.remoteInstances.page.actions.connecting')
-    : isReconnecting
-      ? reconnectAppearsStuck
-        ? t('settings.remoteInstances.page.actions.reconnectNow')
-        : t('settings.remoteInstances.page.actions.reconnecting')
-      : t('settings.remoteInstances.sidebar.actions.retry');
-
-  const canRetry =
-    !isPrimaryActionPending &&
-    !isRetryPending &&
-    (statusPhase === 'error' || statusPhase === 'idle' || !statusPhase || (isReconnecting && reconnectAppearsStuck)) &&
-    !isConnecting;
-
-  const primaryButtonLabel = isReady
-    ? t('settings.remoteInstances.sidebar.actions.disconnect')
-    : canDisconnect
-      ? t('settings.remoteInstances.page.actions.cancel')
-      : t('settings.remoteInstances.sidebar.actions.connect');
-
-  const cancelDirectAdd = () => { setDirectAddDialogOpen(false); setDirectLabel(''); setDirectUrl(''); setDirectToken(''); setDirectHeaders([]); setDirectError(null); };
-  const cancelDirectEdit = () => { setDirectEditingId(null); setDirectError(null); };
-  const cancelDirectImport = () => { setDirectImportDialogOpen(false); setDirectConnectLink(''); setDirectError(null); };
   const cancelSshAdd = () => { setSshAddDialogOpen(false); setSshNameDraft(''); setSshCommandDraft('ssh user@example.com'); };
-  const editOriginal = directHosts.find(host => host.id === directEditingId);
-  const directEditDirty = Boolean(editOriginal && (directEditLabel !== editOriginal.label || directEditUrl !== (editOriginal.apiUrl || editOriginal.url)
-    || directEditToken !== (editOriginal.clientToken || '') || JSON.stringify(buildRequestHeaders(directEditHeaders)) !== JSON.stringify(editOriginal.requestHeaders)));
-
   if (!draft) {
     return (
-      <SettingsPageLayout title={t(resources ? 'settings.connections.resourceManage' : view === 'access' ? 'settings.page.remoteAccess.title' : 'settings.page.remoteInstances.title')}>
+      <SettingsPageLayout title={t(resources ? 'settings.connections.resourceManage' : 'settings.page.remoteInstances.title')}>
         {resources ? <p className="mb-5 typography-meta text-muted-foreground">{t('settings.connections.resourceManageDescription')}<span className="mt-1 block break-all font-mono">{redactSensitiveUrl(getRuntimeApiBaseUrl() || window.location.origin)}</span></p> : null}
         {intro}
-        {view === 'access' && clientAuth ? (
-          <Section
-            title={t('settings.remoteInstances.clientAuth.title')}
-            titleAccessory={<Info>{t('settings.remoteInstances.clientAuth.description')}</Info>}
-            item="remote-instances.client-auth"
-            actions={<>
-              {revokedClientCount > 0 ? <Btn kind="ghost" sm onClick={() => void purgeRevokedRemoteClients()}>
-                {t('settings.remoteInstances.clientAuth.actions.clearRevoked')}
-              </Btn> : null}
-              {showPairing && <Btn sm icon="add" onClick={() => void openAddDevice()}>
-                {t('settings.remoteInstances.clientAuth.actions.addDevice')}
-              </Btn>}
-            </>}
-            after={remoteClientError ? <Note kind="err">{remoteClientError}</Note> : null}
-          >
-            {remoteClientsLoading && remoteClients.length === 0 && pendingPairings.length === 0 ? (
-              <Loading label={t('settings.remoteInstances.clientAuth.state.loading')} />
-            ) : remoteClients.length === 0 && pendingPairings.length === 0 ? (
-              remoteClientError ? null : <Pad><span className="typography-meta text-muted-foreground">{t('settings.remoteInstances.clientAuth.state.empty')}</span></Pad>
-            ) : (
-              <>
-                {pendingPairings.map(pending => <ObjectRow key={`pending-${pending.id}`} lead={<LeadIcon name="qr-code" />}
-                  title={pending.label || t('settings.remoteInstances.clientAuth.field.labelPlaceholder')}
-                  description={<span className="inline-flex flex-wrap items-center gap-x-2">
-                    <Dot state="warn" />
-                    {t('settings.remoteInstances.clientAuth.state.pending')}
-                    {pending.usesRelay ? <> · {t('settings.remoteInstances.clientAuth.state.viaRelay')}</> : null}
-                  </span>}
-                  end={<Btn kind="ghost" sm onClick={() => void cancelPendingPairing(pending.id)}>
-                      {t('settings.common.actions.cancel')}
-                    </Btn>} />)}
-                {remoteClients.map((client) => {
-                  const isLocalDesktopClient = client.clientKind === 'desktop-local';
-                  // Live presence: the server refreshes lastUsedAt on every
-                  // authenticated request (writes throttled to 60s), so a
-                  // device with activity in the last 90s is connected NOW.
-                  // The list polls every 5s, keeping this fresh.
-                  const lastUsedMs = client.lastUsedAt ? Date.parse(client.lastUsedAt) : Number.NaN;
-                  const isOnline = !client.revokedAt
-                    && (isLocalDesktopClient || (Number.isFinite(lastUsedMs) && Date.now() - lastUsedMs < 90_000));
-                  const statusText = client.revokedAt
-                    ? t('settings.remoteInstances.clientAuth.state.revoked')
-                    : isOnline
-                      ? (client.lastTransport === 'relay' && !isLocalDesktopClient
-                        ? t('settings.remoteInstances.clientAuth.state.connectedRelay')
-                        : t('settings.remoteInstances.clientAuth.state.connectedDirect'))
-                      : Number.isFinite(lastUsedMs)
-                        ? t('settings.remoteInstances.clientAuth.lastUsed', {
-                            date: formatDateTimeForPreference(lastUsedMs, timeFormatPreference, {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: 'numeric',
-                              minute: '2-digit',
-                            }),
-                          })
-                        : t('settings.remoteInstances.clientAuth.neverUsed');
-                  const platform = devicePlatformLabel(client.devicePlatform);
-                  const icon = client.clientKind === 'mobile' ? 'smartphone' : client.clientKind === 'browser' ? 'global' : 'computer';
-                  return <ObjectRow key={client.id} item={`client-access:${client.id}`} lead={<LeadIcon name={icon} />}
-                    title={<>
-                      <span className="min-w-0">{client.label}</span>
-                      {isLocalDesktopClient ? <Chip tiny>{t('settings.remoteInstances.clientAuth.state.thisDevice')}</Chip> : null}
-                    </>}
-                    description={<span className="inline-flex flex-wrap items-center gap-x-2">
-                      <Dot state={isOnline ? 'ok' : 'off'} />
-                      <span>{platform ? `${platform} · ${statusText}` : statusText}</span>
-                    </span>}
-                    end={client.revokedAt ? null : <Btn kind="ghost-danger" sm onClick={() => void revokeRemoteClient(client)}>
-                      {t('settings.remoteInstances.clientAuth.actions.revoke')}
-                    </Btn>} />;
-                })}
-              </>
-            )}
-          </Section>
-        ) : null}
-
-        {showStaticHosts ? <SettingsSection
-          title={t('settings.remoteInstances.direct.title')}
-          info={t('settings.remoteInstances.direct.description')}
-          settingsItem="remote-instances.direct-hosts"
-          contentClassName="space-y-4"
-          headerAction={(
-            /* Importing a pairing link is the flagship path; add-by-address is
-               the manual fallback. The token-storage note lives in the add
-               dialog next to the token field it describes. */
-            <div className="flex shrink-0 items-center gap-2">
-              {!resources ? <Button type="button" size="xs" className="!font-normal" onClick={() => setDirectImportDialogOpen(true)} disabled={directSaving || directLoading || !directConfig.current}>
-                {t('settings.remoteInstances.direct.import.action')}
-              </Button> : null}
-              <Button type="button" variant="outline" size="xs" className="!font-normal" onClick={() => setDirectAddDialogOpen(true)} disabled={directSaving || directLoading || !directConfig.current}>
-                <Icon name="add" className="h-3.5 w-3.5" />
-                {t('settings.remoteInstances.direct.actions.add')}
-              </Button>
-            </div>
-          )}
-        >
-            <div className="space-y-2.5">
-              {directLoading ? (
-                <p className="typography-meta text-muted-foreground">{t('settings.remoteInstances.direct.state.loading')}</p>
-              ) : !directConfig.current ? null : directHosts.length === 0 ? (
-                <p className="typography-meta text-muted-foreground">{t('settings.remoteInstances.direct.state.empty')}</p>
-              ) : directHosts.map((host) => {
-                const probe = directHostStatus[host.id];
-                const statusKey: I18nKey = !probe
-                  ? 'desktopHostSwitcher.status.checking'
-                  : probe.status === 'ok'
-                    ? 'desktopHostSwitcher.status.connected'
-                    : probe.status === 'auth'
-                      ? 'desktopHostSwitcher.status.authRequired'
-                      : probe.status === 'update-recommended'
-                        ? 'desktopHostSwitcher.status.updateRecommended'
-                        : probe.status === 'incompatible'
-                          ? 'desktopHostSwitcher.status.incompatible'
-                          : probe.status === 'wrong-service'
-                            ? 'desktopHostSwitcher.status.wrongService'
-                            : 'desktopHostSwitcher.status.unreachable';
-                const isOnline = probe?.status === 'ok';
-                return (
-                <div key={host.id} className="py-1.5">
-                  <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className={cn(
-                            'h-2 w-2 shrink-0 rounded-full',
-                            !probe ? 'bg-muted-foreground/30 animate-pulse' : isOnline ? 'bg-[var(--status-success)]' : 'bg-[var(--status-error)]',
-                          )} />
-                          <p className="typography-ui-label text-foreground truncate">{redactSensitiveUrl(host.label)}</p>
-                          {!resources && directDefaultHostId === host.id ? <span className="typography-micro text-muted-foreground shrink-0">{t('desktopHostSwitcher.header.default')}</span> : null}
-                          <span className={cn('typography-micro shrink-0', isOnline ? 'text-[var(--status-success)]' : 'text-muted-foreground')}>
-                            {resources && host.relay && !host.apiUrl ? t('settings.connections.relayResourceUnsupported') : t(statusKey)}
-                            {isOnline && typeof probe?.latencyMs === 'number'
-                              ? t('desktopHostSwitcher.status.ping', { ms: Math.max(0, Math.round(probe.latencyMs)) })
-                              : ''}
-                          </span>
-                        </div>
-                        <p className={cn('typography-micro text-muted-foreground truncate', host.apiUrl && 'font-mono')}>
-                          {host.relay && !host.apiUrl ? t('mobile.connect.relay.badge') : redactSensitiveUrl(host.apiUrl || host.url)}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {!resources ? <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => void setDefaultDirectHost(host.id)} disabled={directSaving || directDefaultHostId === host.id} aria-label={t('desktopHostSwitcher.actions.setAsDefaultAria')}>
-                          {directDefaultHostId === host.id ? <Icon name="star-fill" className="h-3.5 w-3.5" /> : <Icon name="star" className="h-3.5 w-3.5" />}
-                        </Button> : null}
-                        {/* The edit form is URL/token-centric; relay-ONLY hosts have
-                            nothing it can edit and are re-imported via a fresh pairing
-                            link instead. Multi-transport hosts keep their relay leg
-                            through the edit (object spread preserves it). */}
-                        {host.relay && !host.apiUrl ? null : (
-                          <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => beginEditDirectHost(host)} disabled={directSaving}>
-                            <Icon name="pencil" className="h-3.5 w-3.5" />
-                            {t('desktopHostSwitcher.actions.edit')}
-                          </Button>
-                        )}
-                        <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => void handleRemoveDirectHost(host.id)} disabled={directSaving}>
-                          <Icon name="delete-bin" className="h-3.5 w-3.5" />
-                          {t('settings.common.actions.delete')}
-                        </Button>
-                      </div>
-                  </div>
-                </div>
-                );
-              })}
-            </div>
-
-            {directError ? <div role="alert" className="space-y-2 typography-meta text-[var(--status-error)]"><p>{directError}</p>{!directConfig.current ? <Button variant="outline" size="sm" disabled={directLoading} onClick={() => void loadDirectHosts()}>{t('settings.common.actions.refresh')}</Button> : null}</div> : null}
-        </SettingsSection> : null}
-
-        {showStaticHosts ? <Dialog open={directAddDialogOpen} onOpenChange={(open) => { if (open) setDirectAddDialogOpen(true); else if (!directSaving) requestSettingsNavigation(cancelDirectAdd); }}>
-          <DialogContent className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>{t('settings.remoteInstances.direct.actions.add')}</DialogTitle>
-              <DialogDescription>{t('settings.remoteInstances.direct.addDialog.description')}</DialogDescription>
-            </DialogHeader>
-            <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void handleAddDirectHost(); }}>
-              <Input className="h-8" value={directLabel} onChange={(event) => setDirectLabel(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.labelPlaceholder')} disabled={directSaving} />
-              <Input className="h-8" value={directUrl} onChange={(event) => setDirectUrl(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.urlPlaceholder')} disabled={directSaving} autoFocus />
-              <div className="space-y-1">
-                <Input className="h-8" value={directToken} onChange={(event) => setDirectToken(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.tokenPlaceholder')} type="password" disabled={directSaving} />
-                <p className="px-1 typography-micro text-muted-foreground">{t(resources ? 'settings.connections.resourceCredentialsNote' : 'settings.remoteInstances.direct.note')}</p>
-              </div>
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5">
-                  <SettingsGroupTitle>{t('settings.remoteInstances.direct.headers.title')}</SettingsGroupTitle>
-                  <SettingsInfoHint>{t('settings.remoteInstances.direct.headers.description')}</SettingsInfoHint>
-                </div>
-                {directHeaders.map((header) => (
-                  <div key={header.id} className="flex w-full gap-2">
-                    <Input className="h-8 font-mono text-xs" value={header.name} onChange={(event) => setDirectHeaders((headers) => headers.map((item) => item.id === header.id ? { ...item, name: event.target.value } : item))} placeholder={t('settings.remoteInstances.direct.headers.field.namePlaceholder')} disabled={directSaving} />
-                    <Input className="h-8 font-mono text-xs" value={header.value} onChange={(event) => setDirectHeaders((headers) => headers.map((item) => item.id === header.id ? { ...item, value: event.target.value } : item))} placeholder={t('settings.remoteInstances.direct.headers.field.valuePlaceholder')} type="password" disabled={directSaving} />
-                    <button type="button" onClick={() => setDirectHeaders((headers) => headers.filter((item) => item.id !== header.id))} className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-[var(--status-error-background)] hover:text-[var(--status-error)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--interactive-focus-ring)]" aria-label={t('settings.remoteInstances.direct.headers.removeAria')} disabled={directSaving}>
-                      <Icon name="close" className="h-4 w-4" />
-                    </button>
-                  </div>
-                ))}
-                <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => setDirectHeaders((headers) => [...headers, createHeaderDraft()])} disabled={directSaving}>
-                  <Icon name="add" className="h-3.5 w-3.5" />
-                  {t('settings.remoteInstances.direct.headers.actions.add')}
-                </Button>
-              </div>
-              <SettingsFooterContext.Provider value={null}><SettingsActionBar dirty={directAddDialogOpen} saving={directSaving} onSave={handleAddDirectHost} onCancel={cancelDirectAdd} saveDisabled={!directUrl.trim()} saveLabel={t('settings.remoteInstances.direct.actions.add')} error={directError} /></SettingsFooterContext.Provider>
-            </form>
-          </DialogContent>
-        </Dialog> : null}
-
-        {showStaticHosts ? <Dialog open={Boolean(directEditingId)} onOpenChange={(open) => { if (!open && !directSaving) requestSettingsNavigation(cancelDirectEdit); }}>
-          <DialogContent className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>{t('desktopHostSwitcher.actions.edit')}</DialogTitle>
-              <DialogDescription>{t('settings.remoteInstances.direct.description')}</DialogDescription>
-            </DialogHeader>
-            <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void saveDirectHostEdit(); }}>
-              <Input className="h-8" value={directEditLabel} onChange={(event) => setDirectEditLabel(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.labelPlaceholder')} disabled={directSaving} />
-              <Input className="h-8" value={directEditUrl} onChange={(event) => setDirectEditUrl(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.urlPlaceholder')} disabled={directSaving} autoFocus />
-              <Input className="h-8" value={directEditToken} onChange={(event) => setDirectEditToken(event.target.value)} placeholder={t('settings.remoteInstances.direct.field.tokenPlaceholder')} type="password" disabled={directSaving} />
-              {resources ? <p className="px-1 typography-micro text-muted-foreground">{t('settings.connections.resourceCredentialsNote')}</p> : null}
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5">
-                  <SettingsGroupTitle>{t('settings.remoteInstances.direct.headers.title')}</SettingsGroupTitle>
-                  <SettingsInfoHint>{t('settings.remoteInstances.direct.headers.description')}</SettingsInfoHint>
-                </div>
-                {directEditHeaders.map((header) => (
-                  <div key={header.id} className="flex w-full gap-2">
-                    <Input className="h-8 font-mono text-xs" value={header.name} onChange={(event) => setDirectEditHeaders((headers) => headers.map((item) => item.id === header.id ? { ...item, name: event.target.value } : item))} placeholder={t('settings.remoteInstances.direct.headers.field.namePlaceholder')} disabled={directSaving} />
-                    <Input className="h-8 font-mono text-xs" value={header.value} onChange={(event) => setDirectEditHeaders((headers) => headers.map((item) => item.id === header.id ? { ...item, value: event.target.value } : item))} placeholder={t('settings.remoteInstances.direct.headers.field.valuePlaceholder')} type="password" disabled={directSaving} />
-                    <button type="button" onClick={() => setDirectEditHeaders((headers) => headers.filter((item) => item.id !== header.id))} className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-[var(--status-error-background)] hover:text-[var(--status-error)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--interactive-focus-ring)]" aria-label={t('settings.remoteInstances.direct.headers.removeAria')} disabled={directSaving}>
-                      <Icon name="close" className="h-4 w-4" />
-                    </button>
-                  </div>
-                ))}
-                <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => setDirectEditHeaders((headers) => [...headers, createHeaderDraft()])} disabled={directSaving}>
-                  <Icon name="add" className="h-3.5 w-3.5" />
-                  {t('settings.remoteInstances.direct.headers.actions.add')}
-                </Button>
-              </div>
-              <SettingsFooterContext.Provider value={null}><SettingsActionBar dirty={directEditDirty} saving={directSaving} onSave={saveDirectHostEdit} onCancel={cancelDirectEdit} saveDisabled={!directEditUrl.trim()} error={directError} /></SettingsFooterContext.Provider>
-            </form>
-          </DialogContent>
-        </Dialog> : null}
-
-        {showStaticHosts && !resources ? <Dialog open={directImportDialogOpen} onOpenChange={(open) => { if (open) setDirectImportDialogOpen(true); else if (!directSaving && !directImporting) requestSettingsNavigation(cancelDirectImport); }}>
-          <DialogContent className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>{t('settings.remoteInstances.direct.import.action')}</DialogTitle>
-              <DialogDescription>{t('settings.remoteInstances.direct.import.description')}</DialogDescription>
-            </DialogHeader>
-            <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void importDirectConnectLink(); }}>
-              <Input className="h-8" value={directConnectLink} onChange={(event) => setDirectConnectLink(event.target.value)} placeholder={t('settings.remoteInstances.direct.import.placeholder')} disabled={directSaving} autoFocus />
-              <SettingsFooterContext.Provider value={null}><SettingsActionBar dirty={directImportDialogOpen} saving={directSaving || directImporting} onSave={importDirectConnectLink} onCancel={cancelDirectImport} saveDisabled={!directConnectLink.trim()} saveLabel={t('settings.remoteInstances.direct.import.action')} error={directError} /></SettingsFooterContext.Provider>
-            </form>
-          </DialogContent>
-        </Dialog> : null}
-
-        {showPairing && <Dialog open={addDeviceOpen} onOpenChange={setAddDeviceOpen}>
-          <DialogContent className={addDevicePhase === 'result' ? 'sm:max-w-lg' : 'sm:max-w-md'}>
-            <DialogHeader>
-              <DialogTitle>{addDevicePhase === 'result' ? t('settings.remoteInstances.clientAuth.qrDialogTitle') : t('settings.remoteInstances.clientAuth.actions.addDevice')}</DialogTitle>
-              {/* Configure phase: what this dialog will produce. Result phase: what
-                  to do with the QR code that is now on screen. */}
-              <DialogDescription>{addDevicePhase === 'result' ? t('settings.remoteInstances.clientAuth.qrScanHint') : t('settings.remoteInstances.clientAuth.addDevice.subtitle')}</DialogDescription>
-            </DialogHeader>
-            {addDevicePhase === 'configure' ? (
-              <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void createPairingLink(); }}>
-                <Input
-                  className="h-8"
-                  value={remoteClientLabel}
-                  onChange={(event) => setRemoteClientLabel(event.target.value)}
-                  placeholder={t('settings.remoteInstances.clientAuth.field.labelPlaceholder')}
-                  autoFocus
-                />
-                <div className="space-y-1.5">
-                  <p className="typography-ui-label text-foreground">{t('settings.remoteInstances.clientAuth.addDevice.transportLabel')}</p>
-                  {/* Ordered by how likely a first-time user is to want each option;
-                      "Anywhere" is the default. Every option explains its outcome in
-                      plain words — "relay" appears only inside the description. */}
-                  <div role="radiogroup" aria-label={t('settings.remoteInstances.clientAuth.addDevice.transportLabel')} className="space-y-1.5">
-                    {([
-                      {
-                        key: 'relay' as const,
-                        label: t('settings.remoteInstances.clientAuth.addDevice.transport.relay'),
-                        // Unavailable means the server has no relay endpoint; say how to get one.
-                        hint: transportOptions && !transportOptions.relayAvailable
-                          ? t('settings.remoteInstances.clientAuth.addDevice.transport.relayUnavailable')
-                          : t('settings.remoteInstances.clientAuth.addDevice.transport.relayHint'),
-                        available: Boolean(transportOptions?.relayAvailable),
-                      },
-                      { key: 'lan' as const, label: t('settings.remoteInstances.clientAuth.addDevice.transport.lan'), hint: t('settings.remoteInstances.clientAuth.addDevice.transport.lanHint'), available: Boolean(transportOptions?.lanUrl) },
-                      { key: 'local' as const, label: t('settings.remoteInstances.clientAuth.addDevice.transport.local'), hint: t('settings.remoteInstances.clientAuth.addDevice.transport.localHint'), available: Boolean(transportOptions?.localUrl) },
-                    ]).map((option) => {
-                      const selected = addDeviceTransport === option.key;
-                      return (
-                        <div
-                          key={option.key}
-                          className={cn('flex items-start gap-2 py-0.5', option.available ? 'cursor-pointer' : 'opacity-45')}
-                          onClick={() => { if (option.available) setAddDeviceTransport(option.key); }}
-                          role="presentation"
-                        >
-                          <Radio
-                            checked={selected}
-                            disabled={!option.available}
-                            onChange={() => setAddDeviceTransport(option.key)}
-                            ariaLabel={option.label}
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0">
-                            <p className={cn('typography-ui-label font-normal', selected ? 'text-foreground' : 'text-foreground/70')}>{option.label}</p>
-                            <p className="typography-meta text-muted-foreground">{option.hint}</p>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  {addDeviceTransport === 'lan' && transportOptions?.relayAvailable ? (
-                    <label className="flex w-fit cursor-pointer items-center gap-2 pt-1">
-                      <Checkbox checked={addDeviceFallback} onChange={setAddDeviceFallback} ariaLabel={t('settings.remoteInstances.clientAuth.addDevice.fallback.relay')} />
-                      <span className="typography-meta text-muted-foreground">{t('settings.remoteInstances.clientAuth.addDevice.fallback.relay')}</span>
-                    </label>
-                  ) : null}
-                  {addDeviceTransport === 'relay' && transportOptions?.lanUrl ? (
-                    <label className="flex w-fit cursor-pointer items-center gap-2 pt-1">
-                      <Checkbox checked={addDeviceFallback} onChange={setAddDeviceFallback} ariaLabel={t('settings.remoteInstances.clientAuth.addDevice.fallback.preferLocal')} />
-                      <span className="typography-meta text-muted-foreground">{t('settings.remoteInstances.clientAuth.addDevice.fallback.preferLocal')}</span>
-                    </label>
-                  ) : null}
-                </div>
-                {remoteClientError ? <p className="typography-meta text-[var(--status-error)]">{remoteClientError}</p> : null}
-                <div className="flex justify-end gap-2">
-                  <Button type="button" variant="outline" size="xs" className="!font-normal" onClick={() => setAddDeviceOpen(false)} disabled={addDeviceCreating}>{t('settings.common.actions.cancel')}</Button>
-                  <Button type="submit" size="xs" className="!font-normal" disabled={addDeviceCreating || !transportOptions}>{t('settings.remoteInstances.clientAuth.addDevice.create')}</Button>
-                </div>
-              </form>
-            ) : (
-              <div className="space-y-3">
-                {pairingQrDataUrl ? (
-                  <div className="flex justify-center">
-                    <img src={pairingQrDataUrl} alt={t('settings.remoteInstances.clientAuth.qrAlt')} className="w-full max-w-[420px] rounded-md bg-white p-4" />
-                  </div>
-                ) : null}
-                {pairingUrl ? (
-                  <PairingCopyRow value={pairingUrl} copyLabel={t('settings.common.actions.copyAll')} />
-                ) : null}
-                {transportOptions?.lanReportedByHost && transportOptions.lanUrl ? (
-                  <PairingCopyRow
-                    value={transportOptions.lanUrl}
-                    label={t('settings.remoteInstances.clientAuth.field.lanAddress')}
-                    copyLabel={t('settings.remoteInstances.clientAuth.actions.copyAddress')}
-                  />
-                ) : null}
-                <div className="flex justify-end">
-                  <Button type="button" size="xs" className="!font-normal" onClick={() => setAddDeviceOpen(false)}>{t('settings.remoteInstances.clientAuth.addDevice.done')}</Button>
-                </div>
-              </div>
-            )}
-          </DialogContent>
-        </Dialog>}
+        {showStaticHosts ? <StaticHostDirectory resources={resources} resourceAPI={resourceAPI} ownerGeneration={ownerGeneration} navigate={navigateToUrl} /> : null}
 
         {showSsh ? <SettingsSection
           title={t('settings.remoteInstances.sidebar.title')}
@@ -1743,7 +416,7 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
               const instanceStatus = statusesById[instance.id];
               const title = instance.nickname?.trim() || instance.sshParsed?.destination || instance.id;
               const phase = instanceStatus?.phase;
-              const ready = phase === 'ready';
+              const primary = actions.describePrimary(phase);
               return (
                 <div key={instance.id} className="flex items-center justify-between gap-3 py-1.5">
                   <div className="min-w-0 space-y-0.5">
@@ -1756,25 +429,24 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => {
-                      const op = ready ? disconnect(instance.id) : connect(instance.id);
-                      void op.catch((err) => toast.error(ready ? t('settings.remoteInstances.sidebar.toast.disconnectFailed') : t('settings.remoteInstances.sidebar.toast.connectFailed'), {
-                        description: err instanceof Error ? err.message : String(err),
-                      }));
-                    }}>
-                      {ready ? <Icon name="stop" className="h-3.5 w-3.5" /> : <Icon name="plug-2" className="h-3.5 w-3.5" />}
-                      {ready ? t('settings.remoteInstances.sidebar.actions.disconnect') : t('settings.remoteInstances.sidebar.actions.connect')}
+                    <Button type="button" variant="ghost" size="xs" className="!font-normal"
+                      disabled={actions.primaryBlockedFor(instance.id, primary.disconnect)} onClick={() => actions.primaryFor(instance, instanceStatus)}>
+                      <Icon name={primary.disconnect ? 'stop' : 'plug-2'} className="h-3.5 w-3.5" />
+                      {t(primary.label)}
                     </Button>
                     <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => setSelectedId(instance.id)}>
                       <Icon name="pencil" className="h-3.5 w-3.5" />
                       {t('desktopHostSwitcher.actions.edit')}
                     </Button>
                     <Button type="button" variant="ghost" size="xs" className="!font-normal" onClick={() => {
+                      if (signal.aborted) return;
                       const ok = window.confirm(t('settings.remoteInstances.page.confirm.removeInstance'));
                       if (!ok) return;
-                      void removeInstance(instance.id).catch((err) => toast.error(t('settings.remoteInstances.page.toast.removeInstanceFailed'), {
-                        description: err instanceof Error ? err.message : String(err),
-                      }));
+                      void removeInstance(instance.id).catch((err) => {
+                        if (!signal.aborted) toast.error(t('settings.remoteInstances.page.toast.removeInstanceFailed'), {
+                          description: err instanceof Error ? err.message : String(err),
+                        });
+                      });
                     }}>
                       <Icon name="delete-bin" className="h-3.5 w-3.5" />
                       {t('settings.common.actions.delete')}
@@ -1882,7 +554,7 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
           <span className={`h-2.5 w-2.5 rounded-full ${phaseDotClass(statusPhase)}`} />
           <span>{t(phaseLabelKey(statusPhase))}</span>
           {status?.localUrl ? <span className="font-mono text-foreground/80">{status.localUrl}</span> : null}
-          {reconnectAppearsStuck ? <span>{t('settings.remoteInstances.page.status.reconnectStale')}</span> : null}
+          {actions.reconnectAppearsStuck ? <span>{t('settings.remoteInstances.page.status.reconnectStale')}</span> : null}
         </div>
       </div>
 
@@ -1895,52 +567,51 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
-              variant={canDisconnect ? 'outline' : 'default'}
+              variant={actions.canDisconnect ? 'outline' : 'default'}
               size="xs"
               className="!font-normal"
-              onClick={handlePrimaryConnectionAction}
-              disabled={isPrimaryActionPending || isRetryPending}
+              onClick={actions.primary}
+              disabled={actions.primaryBlocked}
             >
-              {canDisconnect ? <Icon name="stop" className="h-3.5 w-3.5" /> : <Icon name="plug-2" className="h-3.5 w-3.5" />}
-              {primaryButtonLabel}
+              {actions.canDisconnect ? <Icon name="stop" className="h-3.5 w-3.5" /> : <Icon name="plug-2" className="h-3.5 w-3.5" />}
+              {actions.primaryLabel}
             </Button>
             <Button
               type="button"
               variant="outline"
               size="xs"
               className="!font-normal"
-              onClick={handleRetryAction}
-              disabled={!canRetry}
+              onClick={actions.retryCurrent}
+              disabled={!actions.canRetry}
             >
-              <Icon name="refresh" className={`h-3.5 w-3.5 ${isConnecting || (isReconnecting && !reconnectAppearsStuck) ? 'animate-spin' : ''}`} />
-              {retryButtonLabel}
+              <Icon name="refresh" className={`h-3.5 w-3.5 ${actions.retrying ? 'animate-spin' : ''}`} />
+              {actions.retryLabel}
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              className="!font-normal"
-              onClick={() => {
-                void handleOpenLogs();
-              }}
-            >
-              <Icon name="terminal-window" className="h-3.5 w-3.5" />
-              {t('settings.remoteInstances.page.actions.logs')}
-            </Button>
+            <SshConnectionLogs
+              key={JSON.stringify([resources ? ownerGeneration : 'desktop', draft.id])}
+              connectionId={draft.id}
+              label={draft.nickname?.trim() || draft.sshParsed?.destination || draft.id}
+              readLogs={readLogs}
+              clearLogs={clearLogs}
+            />
             <Button
               type="button"
               variant="outline"
               size="xs"
               className="!font-normal text-[var(--status-error)] border-[var(--status-error)]/30 hover:text-[var(--status-error)]"
               onClick={() => {
+                if (signal.aborted) return;
                 const ok = window.confirm(t('settings.remoteInstances.page.confirm.removeInstance'));
                 if (!ok) return;
                 void removeInstance(draft.id)
                   .then(() => {
-                    setSelectedId(null);
+                    if (signal.aborted) return;
+                    if (resources) setResourceSelectedId(id => id === draft.id ? null : id);
+                    else if (useUIStore.getState().settingsRemoteInstancesSelectedId === draft.id) setClientSelectedId(null);
                     toast.success(t('settings.remoteInstances.page.toast.instanceRemoved'));
                   })
                   .catch((err) => {
+                    if (signal.aborted) return;
                     toast.error(t('settings.remoteInstances.page.toast.removeInstanceFailed'), {
                       description: err instanceof Error ? err.message : String(err),
                     });
@@ -2569,7 +1240,7 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
 
       </div>
       <SettingsActionBar dirty={hasChanges} saving={isSaving} onSave={handleSave}
-        onCancel={() => { baseline.current = selectedInstance; setDraft(selectedInstance); }} error={error}>
+        onCancel={discard} error={error}>
           {status?.localUrl ? (
             <>
               <Button
@@ -2605,36 +1276,6 @@ const RemoteInstancesContent: React.FC<RemoteInstancesPageProps> = ({ view = 'ho
       </SettingsActionBar>
       </SettingsFooterContext.Provider>
       <div ref={setEditorFooter} className="shrink-0" />
-
-      <Dialog open={logDialogOpen} onOpenChange={setLogDialogOpen}>
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('settings.remoteInstances.page.logsDialog.title')}</DialogTitle>
-            <DialogDescription>
-              {draft?.nickname?.trim() || draft?.sshParsed?.destination || draft?.id || t('settings.remoteInstances.page.logsDialog.selectedInstanceFallback')}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" size="xs" className="!font-normal" onClick={handleCopyAllLogs} disabled={logDialogLoading || !logLinesText.trim()}>
-              <Icon name="file-copy" className="h-3.5 w-3.5" />
-              {t('settings.common.actions.copyAll')}
-            </Button>
-            <Button type="button" variant="outline" size="xs" className="!font-normal" onClick={() => void handleClearLogs()} disabled={logDialogLoading}>
-              <Icon name="delete-bin" className="h-3.5 w-3.5" />
-              {t('settings.common.actions.clear')}
-            </Button>
-          </div>
-          {logDialogLoading ? (
-            <div className="typography-meta text-muted-foreground">{t('settings.remoteInstances.page.logsDialog.loading')}</div>
-          ) : logDialogError ? (
-            <div className="typography-meta text-[var(--status-error)]">{logDialogError}</div>
-          ) : (
-            <pre className="max-h-[55vh] overflow-auto rounded-md border border-[var(--interactive-border)] bg-[var(--surface-elevated)] p-3 typography-micro text-foreground whitespace-pre-wrap break-words">
-              {logDialogLines.length > 0 ? logDialogLines.join('\n') : t('settings.remoteInstances.page.logsDialog.empty')}
-            </pre>
-          )}
-        </DialogContent>
-      </Dialog>
 
       <Dialog
         open={Boolean(patternHost)}

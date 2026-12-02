@@ -1,4 +1,4 @@
-import { createGitHttpClient } from '@varin/application-client';
+import { getRuntimeGitHttpClient } from '@varin/application-client';
 
 // Preserve the original local client API and per-Host cache behavior.
 export const {
@@ -47,15 +47,9 @@ export const {
   getGitLog,
   getCommitFiles,
   getCommitFileDiff,
-  getGitIdentities,
-  createGitIdentity,
-  updateGitIdentity,
-  deleteGitIdentity,
   getCurrentGitIdentity,
   hasLocalIdentity,
-  getGlobalGitIdentity,
   setGitIdentity,
-  discoverGitCredentials,
   getRemoteUrl,
   getRemotes,
   rebase,
@@ -73,4 +67,4 @@ export const {
   getConflictDetails,
   validateWorktreeDirectory,
   canonicalizeWorktreeState
-} = createGitHttpClient();
+} = getRuntimeGitHttpClient();

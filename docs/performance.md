@@ -27,7 +27,11 @@ Measure changes by user-perceived outcomes: streaming smoothness, action respons
 ### Catalog and Host memory
 
 - Recovery selects unfinished work, retained ownership and pending receipt repairs through SQLite indexes. It captures their row IDs inside the recovery transaction and reads each body immediately before processing it. A child receipt can settle another selected operation in the same transaction.
+- Memory and plan reconciliation use the operations index for the original Run. The query filters by executor and returns the pending operation metadata in one pass. The worker loads retained content after releasing the Catalog lock.
+- History paging and Bot history links follow the stored parent relation. A Bot link loads and decodes the selected item's body after validating the branch witness and item ownership.
 - Prepared context transforms belong to the Run compiler. Each Catalog reader keeps its most recent branch inspection and streams the ancestry metadata needed for a cache miss. Both can reconstruct their views from the durable checkpoint.
+- The active Runtime reuses its frozen model request when recording dispatch and completion. Recovery loads the request from the durable checkpoint when it needs to resume or reconcile an exchange.
+- The Document Registry coalesces unsaved edits per workspace and reuses hashes for unchanged buffers. Recovery barriers require a fresh publication, and Agent input capture publishes the exact buffers it pins.
 - An external Agent connection's idle check reads whether the conversation has turns, unfinished work or an outstanding child report. Fetching conversation history for this timer would allocate item bodies on both sides of the Host/kernel connection.
 - External Agent startup looks up conversations through the open-turn index. Draining the queue reads the first eligible turn and its conversation metadata. Finished turns and transcript bodies do not participate in queue discovery.
 - Kernel transport codecs and Catalog content readers create blocking workers when jobs arrive and retire idle workers. To measure this, sample native thread count before any file work, during a large transfer, and after the worker keep-alive.
@@ -55,6 +59,24 @@ node --import tsx packages/web/scripts/perf-knowledge-recall.ts 1000 8 2048 ipc
 - [measure-kernel.mjs](../scripts/measure-kernel.mjs): `--compute-hotpaths` against a staged release kernel.
 - Browser profiling: [scripts/profile-browser.md](../scripts/profile-browser.md).
 
+### Catalog index and column comparison
+
+The Windows development Catalog fixture contained 129 threads, 1,025 runs, 24,577 operations and 8,193 history items. The active-operation query with one matching row took 67 SQLite VM instructions. Over 21 warm calls, its median was 0.136 ms. The median for a recent 64-item history page was 1.39 ms, and for a page anchored about 7,700 links back it was 31.5 ms. History paging uses cached parent lookups with a cancellation check at each step.
+
+An isolated in-memory SQLite comparison used the active-operation and pending-wait predicates against 49,152 operations and 8,192 waits. Each layout used equivalent partial indexes and returned the same rows. For ten batches of 2,048 paired reads, the mean was 28.54 ms with the existing expressions, 29.89 ms with virtual generated columns, and 27.84 ms with physical columns. Physical columns increased page count from 4,303 to 4,906 with the current body retained. These samples support keeping the existing indexes and Catalog format for these predicates. The comparison excludes migration and on-disk commit cost.
+
+### Virtual workspace UUID indexes
+
+An isolated Windows SQLite comparison used 16,384 deterministic UUID keys, 2,048 point reads and 256 updates per layout. Each write kept its previous root. The cold column bypassed the decoded-node cache with SQLite pages already warm. The hot run repeatedly read 128 keys using a 2 MiB cache.
+
+| Layout | SQL lookups per cold read | Encoded bytes per cold read | New index rows per update | Allocated SQLite bytes per update |
+| --- | ---: | ---: | ---: | ---: |
+| Binary AVL | 13.01 | 4,059 | 13 | 6,448 |
+| 256 prefix buckets | 2 | 27,501 | 2 | 29,920 |
+| Fan-out 32 pages | 3 | 9,241 | 3 | 12,528 |
+
+All three layouts made zero SQL lookups on the hot working set. Fan-out 32 had the lowest elapsed time with the decoded cache bypassed. AVL wrote the fewest bytes when retaining each modified root, so Storage keeps that layout. The comparison isolates the index path. It excludes filesystem value rows, outer root lookups, disk-cold reads and whole-workspace GC. The actual Storage tests cover linked subtrees, historical roots and GC separately.
+
 ### Built-in preparation and process memory
 
 From a built runtime workspace, run `node --expose-gc --import tsx packages/web/scripts/measure-builtin-preparation.mts --bots=2`.
@@ -81,6 +103,26 @@ worker shared across concurrent requests; the last physically settled request st
 based on observed reload cost and estimated process RSS growth. Reacquisition keeps the same model
 and tokenizer. For deployment measurements separate the Host-wide RSS estimate from model weights
 and sample the first inference again after worker exit.
+
+### Durable document operations on Windows
+
+The Windows x64 Documents fixture used the native Storage writer on physical directories. The
+baseline (`0060d1b1f`) and current implementation (`92f77bbda`) used the same unoptimized Windows
+build configuration with workspace mounting disabled. For each operation and file size, five warm
+samples verified the bytes and receipt. The request counts include lease acquisition and release.
+
+| Operation | Host file-body reads per operation | Kernel requests per operation | Median at 15,111 bytes | Median at 966,663 bytes |
+| --- | --- | --- | --- | --- |
+| Save | 0 → 0 | 5 → 4 | 53 → 55 ms | 195 → 203 ms |
+| Move | 2 → 0 | 12 → 4 | 75 → 51 ms | 203 → 73 ms |
+| Delete | 1 → 0 | 8 → 4 | 58 → 43 ms | 166 → 67 ms |
+
+The current path registers the file root once per lease. Move and delete send the expected revision
+to Storage and consume its receipt, removing the Host's body reads and extra capture requests.
+The save path already used the native writer at the baseline. These measurements cover the Host
+operation and its kernel calls. Storage-internal hashes, filesystem I/O counters, and HTTP rendering
+are outside this measurement. The [native audit](../packages/web/application-host/lib/kernel/file-resource-audit.native.test.ts)
+checks the registration count, raw revisions and original receipts against the actual writer.
 
 ### Windows resource-lifecycle spot checks
 

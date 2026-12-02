@@ -4,10 +4,12 @@ import type { Express, Request, RequestHandler, Response as ExpressResponse } fr
 import { afterEach, expect, it, vi } from 'vitest';
 import { createThreadsHttpAPI, type ThreadIdentity } from '@varin/application-client';
 import { WEB_TOOL_DECLARATIONS } from '@varin/extension-builtins';
-import { createDocumentReader } from '../harness/document-reading.js';
-import { createWebFetch } from '../harness/web-fetch.js';
-import { createMaterialStoreFixture } from '../harness/web-materials.test-helper.js';
-import { makePdf } from '../harness/pdf-test-fixture.js';
+import { createDocumentReader } from '../materials/document-reading.js';
+import { createOfficeReader } from '../office/reader.js';
+import type { OfficeRenderer } from '../office/renderer.js';
+import { createWebFetch } from '../web-acquisition/web-fetch.js';
+import { createMaterialStoreFixture } from '../materials/web-materials.test-helper.js';
+import { makePdf } from '../materials/pdf-test-fixture.js';
 import type { AgentRuntimeClient } from './agent-runtime-client.js';
 import type { ExistingHostCredentialOwner } from './credential-owner.js';
 import type { Run } from './protocol.generated.js';
@@ -27,7 +29,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 /** Real client, Host admission, PDF engine, MaterialStore and document_read. Only Catalog
  * transport/blob persistence and model launch are controlled; this is not a Rust-storage test. */
-function fixture() {
+function fixture(officeRenderer?: OfficeRenderer) {
   const workspaceId = threadMaterialScope(identity.threadId);
   const store = createMaterialStoreFixture({ workspaceId });
   const unused = async (): Promise<never> => { throw new Error('PDF upload must not use network or source work'); };
@@ -51,6 +53,7 @@ function fixture() {
   const catalog = runtime as unknown as AgentRuntimeClient;
   const documentReader = createDocumentReader({ materials: store.materials });
   const web = createWebRuntime({ runtime: catalog, materials: store.materials, documentReader,
+    ...(officeRenderer ? { alternateDocumentReader: createOfficeReader({ materials: store.materials, pdf: documentReader, renderer: officeRenderer }).document } : {}),
     webFetch: createWebFetch({ materials: store.materials, documentReader }),
     fetch: unused, readAuth: unused,
     settings: async () => ({ global: {}, project: {}, globalRevision: 'global', projectRevision: 'project', projectTrusted: false }) });
@@ -92,6 +95,18 @@ function fixture() {
   };
   return { api, runtime, web, store, workspaceId, request, uploaded };
 }
+
+it('uploads legacy Office bytes based on their contents and returns the converted copy', async () => {
+  const { createOfficeFile } = await import('../office/create.js');
+  const original = Buffer.from('{\\rtf1 Monthly report}');
+  const converted = await createOfficeFile({ format: 'docx', blocks: [{ kind: 'paragraph', text: 'Monthly report' }] },
+    async () => { throw new Error('No image'); }, new AbortController().signal);
+  const convert = vi.fn(async () => ({ bytes: converted, engine: { name: 'Fixture', version: '1' } }));
+  const { api } = fixture({ convert, environment: async () => ({}) } as unknown as OfficeRenderer);
+  const result = await api.materials.upload(identity, { filename: 'monthly.rtf', mimeType: 'application/rtf', data: original.toString('base64') });
+  expect(convert).toHaveBeenCalledWith(original, 'rtf', 'docx', expect.any(AbortSignal));
+  expect(result).toMatchObject({ status: 'ok', snapshot: { document: { kind: 'docx', officeConversion: { format: 'rtf', engine: 'Fixture', version: '1' } } } });
+});
 
 it('uploads original PDF bytes through the authenticated Thread boundary and reads the same source through document_read', async () => {
   const f = fixture();

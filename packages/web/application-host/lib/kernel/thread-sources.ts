@@ -3,18 +3,18 @@ import { matchesSourcePreparation } from './source-preparation-binding.js';
 import { parseAgentInputContext, type SourceResourceOwner } from '@varin/protocol';
 import { waitWithSignal } from '../cancellation.js';
 import { normalizeWorkspaceRelativePath } from '../workspace/path-safety.js';
-import { readSourceDrafts } from '../harness/working-state/source-drafts.js';
-import { captureStableSourceBaseline, type StableSourcePreparationOwners, type SourceCaptureDocuments } from '../harness/working-state/source-preparation.js';
+import { readSourceDrafts } from '../workspace/working-state/source-drafts.js';
+import { captureStableSourceBaseline, type StableSourcePreparationOwners, type SourceCaptureDocuments } from '../workspace/working-state/source-preparation.js';
 import type { DocumentAuthority } from '../documents/authority.js';
 import type { ThreadResourceScopeOwners } from './thread-resource-scope.js';
 import { SourceAdmissionError } from './source-admission-error.js';
 import type { AgentRuntimeClient } from './agent-runtime-client.js';
 import type { LiveSourceOwner } from './live-source.js';
 import { createHash } from 'node:crypto';
-import { nativeExecutionWorkspaceId } from './native-workspaces.js';
+import { nativeExecutionWorkspaceId } from '../workspace/native-workspace-id.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { ThreadIdentity, ThreadSource, ThreadPrepareSource, ThreadPreparedSource, ThreadSourcesAPI } from '@varin/application-client';
-import type { WorkspaceWorkingStateRootAccess } from '../harness/working-state/types.js';
+import type { WorkspaceWorkingStateRootAccess } from '../workspace/working-state/types.js';
 
 /** Resource discovery is independent of Thread existence. Callers admit their own
  * project/Thread scope before using this shared directory; it never grants execution. */

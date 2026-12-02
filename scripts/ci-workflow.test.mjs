@@ -112,7 +112,7 @@ test('owner/dependency/build input decisions include the actual downstream bound
       [`packages/web/application-host/lib/ui-auth/${owner}`, ['native', 'production', 'windows', 'macos'], ['rust', 'container', 'android']]),
     ...['connections/ssh-manager.ts', 'tunnels/executable-search.ts', 'relay/host-lock.ts'].map(owner =>
       [`packages/web/application-host/lib/${owner}`, ['native', 'production', 'windows', 'macos'], []]),
-    ...['storage/service.ts', 'kernel/source-launch.ts', 'recovery/locations.ts', 'credentials/service.ts',
+    ...['storage/service.ts', 'kernel/source-launch.ts', 'recovery/journal-engine.ts', 'credentials/service.ts',
       'structure/grammar-store.ts', 'language-support/runtime.ts', 'projects/project-config.ts'].map(owner =>
       [`packages/web/application-host/lib/${owner}`, ['native', 'production', 'windows', 'macos'], []]),
     ['packages/web/cli/lib/cli-startup.ts', ['native', 'production', 'windows', 'macos'], []],
@@ -124,7 +124,7 @@ test('owner/dependency/build input decisions include the actual downstream bound
     ...['application-host/lib/memory/thread-remember.test.ts', 'application-host/lib/extensions/invocation-principal.test.ts',
       'application-host/lib/deadline.test.ts', 'cli/cli.test.ts'].map(owner =>
       [`packages/web/${owner}`, ['code', 'windows', 'macos'], ['native', 'rust', 'production', 'container', 'full']]),
-    ['packages/web/application-host/lib/harness/experiments.test.ts', ['code'], ['native', 'production', 'windows', 'macos']],
+    ['packages/web/application-host/lib/research/experiments.test.ts', ['code'], ['native', 'production', 'windows', 'macos']],
     ...['kernel/kernel-process.native.test.ts', 'knowledge/store.smoke.test.ts', 'kernel/kernel-client.test.ts',
       'kernel/process.test-helper.ts', 'kernel/process.fixture.ts'].map(owner =>
       [`packages/web/application-host/lib/${owner}`, ['native', 'production', 'windows', 'macos'], ['rust', 'container']]),
@@ -142,7 +142,7 @@ test('owner/dependency/build input decisions include the actual downstream bound
     ['scripts/build-container-images.mjs', ['container', 'toolbelt'], ['windows', 'rust']],
     ...['smoke-container-budget.mjs', 'smoke-container-stop.mjs'].map(helper =>
       [`scripts/${helper}`, ['container', 'toolbelt'], ['frontend', 'native', 'rust', 'production', 'windows', 'macos', 'android', 'full']]),
-    ['packages/web/application-host/lib/harness/resources-system.ts', ['native', 'production', 'container'], ['frontend', 'rust', 'windows', 'macos', 'toolbelt', 'android', 'full']],
+    ['packages/web/application-host/lib/research/resources-system.ts', ['native', 'production', 'container'], ['frontend', 'rust', 'windows', 'macos', 'toolbelt', 'android', 'full']],
     ['packages/web/package.json', surfaces, []],
     ['bun.lock', surfaces, []],
     ['scripts/build-products.mjs', surfaces, []],
@@ -352,7 +352,7 @@ test('platform discovery keeps native teardown, storage, observation and file-CA
   for (const suffix of ['mcp/settings.test.ts', 'connections/ssh-manager.test.ts',
     'tunnels/executable-search.test.ts', 'relay/host-lock.test.ts', 'memory/thread-remember.test.ts', 'cli/cli.test.ts',
     'extensions/invocation-principal.test.ts',
-    'storage/service.test.ts', 'kernel/source-launch.test.ts', 'recovery/locations.test.ts', 'credentials/service.test.ts',
+    'storage/service.test.ts', 'kernel/source-launch.test.ts', 'credentials/service.test.ts',
     'structure/grammar-store.test.ts', 'language-support/runtime.test.ts', 'projects/project-config.test.ts']) {
     assert.ok(portable.some(file => file.endsWith(suffix)), suffix);
   }

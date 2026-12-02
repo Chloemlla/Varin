@@ -168,27 +168,42 @@ impl Persistence for Mutex<Catalog> {
             completion: receipt.completion,
             executor_stopped: receipt.executor_stopped,
         };
-        let preparation = self
+        let mut preparation = self
             .lock()
             .map_err(catalog_lock_error)?
             .prepare_execution_bodies(&record)
             .map_err(policy_error)?;
+        let projected_record = preparation.projected_record.take();
+        let prepared = preparation
+            .write_projected(&record, projected_record.as_ref(), None)
+            .map_err(policy_error)?;
+        let submitted = prepared.completion.clone();
         // Domain owners can publish their raw acceptance before the tool bridge adds its
         // stable typed projection. Compare actual bodies outside the Catalog lock; a
         // projection may refine presentation exactly once, never effect or raw evidence.
         let original = {
-            let db=self.lock().map_err(catalog_lock_error)?;
-            db.operation(&context.operation_id).map_err(policy_error)?.call_completion.map(|metadata| {
-                (metadata.clone(), result_content::ToolCompletionRead { completion:metadata, content:db.content.clone(), _publication:db.content.begin_publication() })
-            })
+            let db = self.lock().map_err(catalog_lock_error)?;
+            db.operation(&context.operation_id)
+                .map_err(policy_error)?
+                .call_completion
+                .filter(|metadata| Some(metadata) != submitted.as_ref())
+                .map(|completion| result_content::ToolCompletionRead {
+                    completion,
+                    content: db.content.clone(),
+                    _publication: db.content.begin_publication(),
+                })
         };
-        let projected_record = preparation.projected_record.as_ref().unwrap_or(&record);
-        let projection = if let (Some((metadata,read)),ExecutionRecord::ToolSettled{completion,..})=(original,projected_record) {
-            let before=read.load().map_err(policy_error)?;
-            raw_equivalent_projection(&before,completion).then_some(metadata)
-        } else {None};
-        let prepared = preparation.write(&record).map_err(policy_error)?;
-        let (read, stopped) = {
+        let submitted_record = projected_record.as_ref().unwrap_or(&record);
+        let projection = if let (Some(read), ExecutionRecord::ToolSettled { completion, .. }) =
+            (original, submitted_record)
+        {
+            let metadata = read.completion.clone();
+            let before = read.load().map_err(policy_error)?;
+            raw_equivalent_projection(&before, completion).then_some(metadata)
+        } else {
+            None
+        };
+        let (reload, stopped) = {
             let mut db = self.lock().map_err(catalog_lock_error)?;
             let op = db.operation(&context.operation_id).map_err(policy_error)?;
             let admitted = ToolIntent::from_operation(&op).map_err(policy_error)?;
@@ -225,17 +240,27 @@ impl Persistence for Mutex<Catalog> {
             let completion = op.call_completion.ok_or_else(|| {
                 ExecutionError::new("tool_receipt_missing", "Original completion missing")
             })?;
-            (
+            let reload = (Some(&completion) != submitted.as_ref()).then(|| {
                 result_content::ToolCompletionRead {
                     completion,
                     content: db.content.clone(),
                     _publication: db.content.begin_publication(),
-                },
-                stopped,
-            )
+                }
+            });
+            (reload, stopped)
+        };
+        let completion = if let Some(read) = reload {
+            read.load().map_err(policy_error)?
+        } else {
+            let ExecutionRecord::ToolSettled { completion, .. } =
+                projected_record.unwrap_or(record)
+            else {
+                unreachable!("the prepared settlement came from a ToolSettled record");
+            };
+            completion
         };
         Ok(ToolExecutionReceipt {
-            completion: read.load().map_err(policy_error)?,
+            completion,
             executor_stopped: stopped,
         })
     }
@@ -245,6 +270,22 @@ impl Persistence for Mutex<Catalog> {
         c: &ToolExecutionContext,
     ) -> std::result::Result<bool, ExecutionError> {
         goals::tool_allowed(&self.lock().map_err(catalog_lock_error)?.db, c).map_err(policy_error)
+    }
+    fn dispatch_tool(
+        &self,
+        run_id: &str,
+        context: &ToolExecutionContext,
+        epoch: u64,
+        executor_owner: ExecutorOwner,
+    ) -> std::result::Result<(), ExecutionError> {
+        self.commit(
+            run_id,
+            epoch,
+            &ExecutionRecord::ToolDispatched {
+                context: context.clone(),
+                executor_owner,
+            },
+        )
     }
     fn goal_context(
         &self,
@@ -694,6 +735,15 @@ impl Persistence for Mutex<Catalog> {
             .and_then(|launch| launch.selection.source))
     }
 
+    fn retain_model_tool_batch(
+        &self, epoch: u64, snapshot: &Arc<RequestSnapshot>, frozen: Arc<FrozenToolContext>,
+    ) -> std::result::Result<Option<std::sync::Arc<super::tool_content::LiveToolBindingGuard>>, ExecutionError> {
+        self.lock()
+            .map_err(|_| ExecutionError::new("catalog_poisoned", "catalog owner failed"))?
+            .retain_model_tool_batch(epoch, snapshot, frozen)
+            .map_err(policy_error)
+    }
+
     fn resource_admission(&self) -> std::sync::Arc<crate::resource_admission::ResourceAdmission> {
         self.lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -758,21 +808,49 @@ impl Persistence for Mutex<Catalog> {
         epoch: u64,
         record: &ExecutionRecord,
     ) -> std::result::Result<(), ExecutionError> {
+        self.commit_with_request(run_id, epoch, record, None)
+    }
+
+    fn commit_with_request(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        record: &ExecutionRecord,
+        live_request: Option<&RequestSnapshot>,
+    ) -> std::result::Result<(), ExecutionError> {
+        if let Some(request) = live_request {
+            let request_id = match record {
+                ExecutionRecord::ModelDispatched { request_id }
+                | ExecutionRecord::ModelFinished { request_id, .. } => Some(request_id.as_str()),
+                _ => None,
+            };
+            if request.view.run_id != run_id || request_id != Some(request.view.request_id.as_str()) {
+                return Err(ExecutionError::new(
+                    "catalog_commit",
+                    "live snapshot belongs to another model exchange",
+                ));
+            }
+        }
         let preparation = self
             .lock()
             .map_err(|_| ExecutionError::new("catalog_poisoned", "catalog owner failed"))?
             .prepare_execution_bodies(record);
         // Hashing, body serialization and durable object I/O belong to the executing worker.
         // The publication lease keeps these objects alive until their metadata commits.
-        let prepared = preparation.and_then(|preparation| preparation.write(record));
+        let prepared = preparation
+            .and_then(|preparation| preparation.write_with_request(record, live_request));
         let result = prepared.and_then(|prepared| {
-            self.lock()
+            self
+                .lock()
                 .map_err(|_| RuntimeError::Invalid("catalog owner failed".into()))?
                 .commit_prepared_execution(run_id, epoch, record, prepared)
         });
         match result {
             Ok(()) => Ok(()),
-            Err(RuntimeError::BotSuspended) => Err(ExecutionError::new("bot_suspended", "Bot execution gate is closed")),
+            Err(RuntimeError::BotSuspended) => Err(ExecutionError::new(
+                "bot_suspended",
+                "Bot execution gate is closed",
+            )),
             Err(RuntimeError::GoalChanged) => Err(ExecutionError::new(
                 "goal_changed",
                 "Goal authorization or constraints changed",
@@ -799,7 +877,8 @@ impl Persistence for Mutex<Catalog> {
                         };
                         let originals = content.save_originals(&provider_originals(items))?;
                         let output = content.save(&json!({"status":"rejected","record":record}))?;
-                        self.lock()
+                        self
+                            .lock()
                             .map_err(|_| RuntimeError::Invalid("catalog owner failed".into()))?
                             .retain_rejected_model_output(run_id, epoch, record, originals, output)
                     })();
@@ -978,10 +1057,27 @@ pub(super) struct PreparedExecutionBodies {
 }
 impl ExecutionBodyPreparation {
     pub(super) fn write(self, record: &ExecutionRecord) -> Result<PreparedExecutionBodies> {
-        let projected_record=self.projected_record;
+        self.write_with_request(record, None)
+    }
+
+    fn write_with_request(
+        mut self,
+        record: &ExecutionRecord,
+        live_request: Option<&RequestSnapshot>,
+    ) -> Result<PreparedExecutionBodies> {
+        let projected_record = self.projected_record.take();
+        self.write_projected(record, projected_record.as_ref(), live_request)
+    }
+
+    fn write_projected(
+        self,
+        record: &ExecutionRecord,
+        projected_record: Option<&ExecutionRecord>,
+        live_request: Option<&RequestSnapshot>,
+    ) -> Result<PreparedExecutionBodies> {
         // Executor evidence belongs to the original output. Model-facing attachment
         // references are a projection and must never change that output's identity.
-        let original_completion = match (record, projected_record.as_ref()) {
+        let original_completion = match (record, projected_record) {
             (ExecutionRecord::ToolSettled { completion, .. }, Some(_)) =>
                 Some(ToolCompletionMetadata::write(&self.content, completion)?),
             _ => None,
@@ -990,7 +1086,7 @@ impl ExecutionBodyPreparation {
             ExecutionRecord::ToolSettled { completion: ToolCompletion::Result { content, .. }, .. } => unprojected_reference(content)?,
             _ => None,
         };
-        let record=projected_record.as_ref().unwrap_or(record);
+        let record = projected_record.unwrap_or(record);
         let request = match record {
             ExecutionRecord::RequestPrepared { snapshot } => {
                 if snapshot.view.binding.resource_activations
@@ -1077,14 +1173,13 @@ impl ExecutionBodyPreparation {
             }
             _ => (),
         }
-        let snapshot: Option<RequestSnapshot> = self
-            .frozen_request
-            .as_ref()
-            .map(|reference| self.content.load_snapshot(reference))
-            .transpose()?;
-        let driver_request = snapshot.as_ref().is_some_and(|s| matches!(s.view.origin, RequestOrigin::Driver { .. }));
+        let loaded_request = match (live_request, self.frozen_request.as_ref()) {
+            (None, Some(reference)) => Some(self.content.load_snapshot(reference)?),
+            _ => None,
+        };
+        let snapshot = live_request.or(loaded_request.as_ref());
+        let driver_request = snapshot.is_some_and(|s| matches!(s.view.origin, RequestOrigin::Driver { .. }));
         let frozen_history_range = snapshot
-            .as_ref()
             .map(|snapshot| snapshot.view.binding.history_range.clone());
         let memory_deliveries = match record {
             ExecutionRecord::RequestPrepared { snapshot } => {
@@ -1095,7 +1190,7 @@ impl ExecutionBodyPreparation {
                 outcome: ModelOutcome::Completed,
                 ..
             } => Some(super::memory::PreparedMemoryDeliveries::prepare(
-                snapshot.as_ref().ok_or_else(|| {
+                snapshot.ok_or_else(|| {
                     RuntimeError::Invalid("memory delivery request missing".into())
                 })?,
             )?),
@@ -1213,8 +1308,8 @@ impl ExecutionBodyPreparation {
             policy_continuation,
             calls,
             admitted,
-            frozen_goal: snapshot.as_ref().and_then(|s| s.view.binding.goal.clone()),
-            request_usage: snapshot.as_ref().and_then(|s| super::usage_ledger::frozen_request(&s.view)),
+            frozen_goal: snapshot.and_then(|s| s.view.binding.goal.clone()),
+            request_usage: snapshot.and_then(|s| super::usage_ledger::frozen_request(&s.view)),
             frozen_history_range,
             memory_deliveries,
             history,
@@ -3148,8 +3243,22 @@ impl Catalog {
     }
     /// Resource recovery queries only the jobs whose facts are still unresolved.
     pub fn pending_run_operations(&self, run_id: &str) -> Result<Vec<Operation>> {
-        let mut statement=self.db.prepare("SELECT body FROM operations WHERE run_id=?1 AND (json_extract(body,'$.phase')!='terminal' OR json_extract(body,'$.outcome')='indeterminate') ORDER BY id")?;
-        let rows = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+        self.pending_run_operations_filtered(run_id, None)
+    }
+
+    /// A reconciling executor should only capture receipts from its original Run.
+    pub fn pending_run_operations_for_executor(&self, run_id: &str, executor: &str) -> Result<Vec<Operation>> {
+        self.pending_run_operations_filtered(run_id, Some(executor))
+    }
+
+    fn pending_run_operations_filtered(&self, run_id: &str, executor: Option<&str>) -> Result<Vec<Operation>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT body FROM operations WHERE run_id=?1
+               AND (?2 IS NULL OR json_extract(body,'$.executor')=?2)
+               AND (json_extract(body,'$.phase')!='terminal' OR json_extract(body,'$.outcome')='indeterminate')
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![run_id, executor], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
     pub fn pending_external_operations(&self, executor: &str) -> Result<Vec<String>> {

@@ -3,6 +3,31 @@
 use super::*;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
+#[derive(Clone, Copy)]
+pub(crate) struct PageRequest {
+    pub offset: u64,
+    pub length: Option<u64>,
+    pub lines: Option<(u64, u64)>,
+    pub raw: bool,
+}
+
+impl PageRequest {
+    pub(crate) fn from_params(params: &Value) -> Self {
+        Self {
+            offset: params["offset"].as_u64().unwrap_or(0),
+            length: params["length"].as_u64(),
+            lines: params["startLine"].as_u64().map(|first| (first, params["endLine"].as_u64().unwrap_or(u64::MAX))),
+            raw: params["raw"] == true,
+        }
+    }
+
+    fn byte_range(self, size: u64) -> (u64, u64) {
+        let start = self.offset.min(size);
+        let end = start.saturating_add(self.length.unwrap_or(size - start)).min(size);
+        (start, end)
+    }
+}
+
 /// Capture the requested portion while the file owner already has the bytes for
 /// hashing and codec detection. Decode it only if the completed probe chose UTF-8.
 pub(crate) struct Utf8Page {
@@ -16,22 +41,21 @@ pub(crate) struct Utf8Page {
     overflow: bool,
 }
 impl Utf8Page {
-    pub(crate) fn new(params: &Value, size: u64) -> Self {
-        let start = params["offset"].as_u64().unwrap_or(0).min(size);
-        let end = start
-            .saturating_add(params["length"].as_u64().unwrap_or(size))
-            .min(size);
+    pub(crate) fn new(request: PageRequest, size: u64) -> Self {
+        let (start, end) = request.byte_range(size);
         Self {
             bytes: vec![],
             base: start.saturating_sub(3),
             end: end.saturating_add(3), // One partial UTF-8 scalar on either side.
-            lines: params["startLine"]
-                .as_u64()
-                .map(|n| (n, params["endLine"].as_u64().unwrap_or(u64::MAX))),
+            lines: request.lines,
             line: 1,
             last_selected: None,
             after_cr: false,
-            overflow: false,
+            // An initial BOM is omitted from text. All remaining bytes in
+            // this requested interval must fit even before scalar alignment.
+            overflow: request.lines.is_none()
+                && end.saturating_sub(start.max(3))
+                    > crate::protocol::MAX_BLOB_RESPONSE_BYTES as u64,
         }
     }
     pub(crate) fn push(&mut self, at: u64, chunk: &[u8]) {
@@ -51,12 +75,12 @@ impl Utf8Page {
                         self.base = at + i as u64;
                     }
                     self.last_selected = Some(self.line);
-                    self.bytes.push(byte);
-                    if self.bytes.len() > crate::protocol::MAX_BLOB_RESPONSE_BYTES + 3 {
+                    if self.bytes.len() == crate::protocol::MAX_BLOB_RESPONSE_BYTES + 3 {
                         self.overflow = true;
-                        self.bytes.clear();
+                        self.bytes = Vec::new();
                         return;
                     }
+                    self.bytes.push(byte);
                 }
                 self.after_cr = byte == b'\r';
                 if byte == b'\n' {
@@ -67,13 +91,20 @@ impl Utf8Page {
             let from = self.base.saturating_sub(at).min(chunk.len() as u64) as usize;
             let to = self.end.saturating_sub(at).min(chunk.len() as u64) as usize;
             if from < to {
+                // The capture includes up to three bytes on each side for scalar
+                // boundaries. finish() checks the exact decoded response length.
+                if self.bytes.len() + (to - from) > crate::protocol::MAX_BLOB_RESPONSE_BYTES + 6 {
+                    self.overflow = true;
+                    self.bytes = Vec::new();
+                    return;
+                }
                 self.bytes.extend_from_slice(&chunk[from..to]);
             }
         }
     }
     pub(crate) fn finish(
         &self,
-        params: &Value,
+        request: PageRequest,
         size: u64,
         format: &Format,
         check: &impl Fn() -> Result<(), KernelError>,
@@ -86,10 +117,7 @@ impl Utf8Page {
             return Err(too_big());
         }
         let bom = if format.bom { 3u64 } else { 0 };
-        let start = params["offset"].as_u64().unwrap_or(0).min(size);
-        let end = start
-            .saturating_add(params["length"].as_u64().unwrap_or(size))
-            .min(size);
+        let (start, end) = request.byte_range(size);
         let (from, to) = if self.lines.is_some() {
             (bom.saturating_sub(self.base) as usize, self.bytes.len())
         } else if start >= end || end <= bom {
@@ -140,6 +168,22 @@ impl Utf8Page {
 
 #[cfg(test)]
 #[test]
+fn oversized_utf8_byte_ranges_stop_retaining_chunks() {
+    let limit = crate::protocol::MAX_BLOB_RESPONSE_BYTES;
+    let size = (limit * 4) as u64;
+    let chunk = vec![b'x'; 128 * 1024];
+    for request in [json!({}), json!({"offset":7,"length":u64::MAX})] {
+        let mut page = Utf8Page::new(PageRequest::from_params(&request), size);
+        for at in (0..size).step_by(chunk.len()) {
+            page.push(at, &chunk);
+            assert!(page.bytes.len() <= limit + 6);
+        }
+        assert!(page.overflow && page.bytes.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn captured_utf8_pages_match_reader_at_scalar_and_line_boundaries() {
     for input in ["", "abc", "🐈春\r\nxyz\r第\n", "\u{feff}猫\n🐈\r\n"] {
         let bytes = input.as_bytes();
@@ -159,7 +203,8 @@ fn captured_utf8_pages_match_reader_at_scalar_and_line_boundaries() {
             }
         }
         for args in requests {
-            let mut captured = Utf8Page::new(&args, size);
+            let selection = PageRequest::from_params(&args);
+            let mut captured = Utf8Page::new(selection, size);
             for (i, chunk) in bytes.chunks(2).enumerate() {
                 captured.push((i * 2) as u64, chunk);
             }
@@ -173,7 +218,7 @@ fn captured_utf8_pages_match_reader_at_scalar_and_line_boundaries() {
             .unwrap();
             assert_eq!(
                 captured
-                    .finish(&args, size, &format, &|| Ok(()))
+                    .finish(selection, size, &format, &|| Ok(()))
                     .unwrap_or_else(|e| panic!("{input:?} {args}: {e}")),
                 expected,
                 "{input:?} {args}"
@@ -368,18 +413,23 @@ pub(crate) fn page<R: Read + Seek + ?Sized>(
     format: Result<Format, Failure>,
     check: &impl Fn() -> Result<(), KernelError>,
 ) -> Result<Value, KernelError> {
-    let start = params["offset"].as_u64().unwrap_or(0).min(total);
-    let end = start
-        .saturating_add(params["length"].as_u64().unwrap_or(total - start))
-        .min(total);
-    if params["raw"] == true && params["startLine"].is_u64() && format.is_ok() {
-        let mut selected = params.clone();
-        selected.as_object_mut().unwrap().remove("raw");
-        let mut value = page(reader, total, &selected, format, check)?;
+    page_with_request(reader, total, PageRequest::from_params(params), format, check)
+}
+
+pub(crate) fn page_with_request<R: Read + Seek + ?Sized>(
+    reader: &mut R,
+    total: u64,
+    request: PageRequest,
+    format: Result<Format, Failure>,
+    check: &impl Fn() -> Result<(), KernelError>,
+) -> Result<Value, KernelError> {
+    let (start, end) = request.byte_range(total);
+    if request.raw && request.lines.is_some() && format.is_ok() {
+        let mut value = page_with_request(reader, total, PageRequest { raw: false, ..request }, format, check)?;
         let offset = value["offset"].as_u64().unwrap();
         let end = value["nextOffset"].as_u64().unwrap();
         reader.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0; (end - offset) as usize];
+        let mut bytes = raw_response_buffer(end - offset)?;
         reader.read_exact(&mut bytes)?;
         value.as_object_mut().unwrap().remove("text");
         value.as_object_mut().unwrap().remove("format");
@@ -387,12 +437,12 @@ pub(crate) fn page<R: Read + Seek + ?Sized>(
         value["encoding"] = json!("base64");
         return Ok(value);
     }
-    if params["raw"] == true || format.is_err() {
-        if params["startLine"].is_u64() {
+    if request.raw || format.is_err() {
+        if request.lines.is_some() {
             return Err(KernelError::Operation("Cannot locate text lines in uninterpretable bytes; use an explicit encoding or an offset/length raw range".into()));
         }
         reader.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0; (end - start) as usize];
+        let mut bytes = raw_response_buffer(end - start)?;
         for part in bytes.chunks_mut(128 * 1024) {
             check()?;
             reader.read_exact(part)?;
@@ -405,8 +455,8 @@ pub(crate) fn page<R: Read + Seek + ?Sized>(
     }
     let format = format.unwrap();
     let enc = codec(&format.encoding).map_err(Failure::kernel)?;
-    let first = params["startLine"].as_u64();
-    let last = params["endLine"].as_u64().unwrap_or(u64::MAX);
+    let first = request.lines.map(|(first, _)| first);
+    let last = request.lines.map(|(_, last)| last).unwrap_or(u64::MAX);
     let skip = if format.bom {
         marker(enc).len() as u64
     } else {
@@ -495,4 +545,11 @@ pub(crate) fn page<R: Read + Seek + ?Sized>(
         });
     }
     Ok(result)
+}
+
+fn raw_response_buffer(length: u64) -> Result<Vec<u8>, KernelError> {
+    if length > crate::protocol::MAX_BLOB_RESPONSE_BYTES as u64 {
+        return Err(KernelError::Operation("Requested bytes exceed one response frame; request a smaller range".into()));
+    }
+    Ok(vec![0; length as usize])
 }

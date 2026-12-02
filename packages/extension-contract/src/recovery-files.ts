@@ -34,6 +34,8 @@ export interface FileRecoveryPreview {
   path: string;
   current: FileRecoveryTextSlice;
   target: FileRecoveryTextSlice;
+  office?: boolean;
+  pages?: { changed: number[]; image?: { page: number; current?: string; target?: string } };
 }
 export interface FileRecoveryPath {
   path: string;
@@ -44,6 +46,7 @@ export interface FileRecoveryPath {
 }
 export interface FileRecoveryOperation {
   message?: string;
+  resumable?: boolean;
   point?: string;
   undoOf?: string;
   sourceRunId?: string;
@@ -57,10 +60,12 @@ export interface FileRecoveryOperation {
 }
 export interface FileRecoveryRequest {
   conversation: RecoveryConversation;
-  action: 'list' | 'history' | 'inspect' | 'preview' | 'storage' | 'operation' | 'restore' | 'undo' | 'name' | 'release';
+  action: 'list' | 'history' | 'inspect' | 'preview' | 'storage' | 'operation' | 'restore' | 'resume' | 'undo' | 'name' | 'release';
   path?: string;
   currentOffset?: number;
   targetOffset?: number;
+  /** Zero compares all rendered pages. A positive value opens the selected page. */
+  visualPage?: number;
   sourceRunId?: string;
   sourceId?: string;
   point?: string;
@@ -89,7 +94,7 @@ export interface FileRecoveryResult {
 export function parseFileRecoveryRequest(input: unknown): FileRecoveryRequest {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('File recovery request is required');
   const value = input as FileRecoveryRequest;
-  if (!['list', 'history', 'inspect', 'preview', 'storage', 'operation', 'restore', 'undo', 'name', 'release'].includes(value.action)
+  if (!['list', 'history', 'inspect', 'preview', 'storage', 'operation', 'restore', 'resume', 'undo', 'name', 'release'].includes(value.action)
     || value.conversation?.kind !== 'thread' || !value.conversation.threadId || !value.conversation.branchId) throw new Error('File recovery requires its conversation');
   for (const key of ['sourceRunId', 'sourceId', 'point', 'operationId', 'requestId', 'name', 'path'] as const) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !value[key].trim())) throw new Error(`${key} must be a non-empty string`);
@@ -97,17 +102,17 @@ export function parseFileRecoveryRequest(input: unknown): FileRecoveryRequest {
   for (const key of ['paths', 'overwritePaths'] as const) {
     if (value[key] !== undefined && (!Array.isArray(value[key]) || value[key].some(path => typeof path !== 'string' || !path))) throw new Error(`${key} must contain file paths`);
   }
-  for (const key of ['cursor', 'limit', 'currentOffset', 'targetOffset'] as const) {
+  for (const key of ['cursor', 'limit', 'currentOffset', 'targetOffset', 'visualPage'] as const) {
     if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key]! < (key === 'limit' ? 1 : 0))) throw new Error(`${key} is invalid`);
   }
   if (['inspect', 'preview', 'restore', 'release'].includes(value.action) && !value.point) throw new Error('A recovery point is required');
   if (value.action === 'preview' && !value.path) throw new Error('Select a file to preview');
-  if (['undo', 'operation'].includes(value.action) && !value.operationId) throw new Error('An original restore operation is required');
+  if (['undo', 'operation', 'resume'].includes(value.action) && !value.operationId) throw new Error('An original restore operation is required');
   if (value.action === 'name' && !value.name) throw new Error('A recovery point name is required');
   return {
     action: value.action,
     conversation: { kind: 'thread', threadId: value.conversation.threadId, branchId: value.conversation.branchId },
-    ...Object.fromEntries(['sourceRunId', 'sourceId', 'point', 'operationId', 'requestId', 'paths', 'overwritePaths', 'name', 'cursor', 'limit', 'path', 'currentOffset', 'targetOffset']
+    ...Object.fromEntries(['sourceRunId', 'sourceId', 'point', 'operationId', 'requestId', 'paths', 'overwritePaths', 'name', 'cursor', 'limit', 'path', 'currentOffset', 'targetOffset', 'visualPage']
       .filter(key => (value as unknown as Record<string, unknown>)[key] !== undefined)
       .map(key => [key, (value as unknown as Record<string, unknown>)[key]])),
   };
@@ -133,6 +138,7 @@ export function parseFileRecoveryResult(input: unknown): FileRecoveryResult {
     if (!['applied', 'partial', 'failed', 'pending'].includes(text(row.status))) throw new Error('Invalid restore status');
     return { operationId: text(row.operationId), status: row.status as FileRecoveryOperation['status'],
       appliedPaths: strings(row.appliedPaths), conflictPaths: strings(row.conflictPaths), files: files(row.files),
+      ...(row.resumable === true ? { resumable: true } : {}),
       ...Object.fromEntries(['sourceRunId', 'sourceId', 'createdAt', 'point', 'undoOf', 'message'].filter(key => row[key] !== undefined && row[key] !== null).map(key => [key, text(row[key])])) };
   };
   const row = object(input);
@@ -158,7 +164,19 @@ export function parseFileRecoveryResult(input: unknown): FileRecoveryResult {
         nextOffset: part.nextOffset as number, eof: part.eof,
         ...(part.kind === 'text' ? { text: text(part.text) } : {}), ...(part.version ? { version: text(part.version) } : {}) };
     };
-    result.preview = { path: text(preview.path), current: slice(preview.current), target: slice(preview.target) };
+    result.preview = { path: text(preview.path), current: slice(preview.current), target: slice(preview.target), ...(preview.office === true ? { office:true } : {}) };
+    if (preview.pages !== undefined) {
+      const pages = object(preview.pages);
+      const isPage = (page: unknown): page is number => Number.isSafeInteger(page) && (page as number) > 0;
+      if (!Array.isArray(pages.changed) || !pages.changed.every(isPage)) throw new Error('Invalid page comparison');
+      result.preview.pages = { changed: pages.changed };
+      if (pages.image !== undefined) {
+        const image = object(pages.image);
+        if (!isPage(image.page)) throw new Error('Invalid comparison page');
+        result.preview.pages.image = { page:image.page,
+          ...(image.current ? { current:text(image.current) } : {}), ...(image.target ? { target:text(image.target) } : {}) };
+      }
+    }
   }
   if (row.points !== undefined) {
     if (!Array.isArray(row.points)) throw new Error('Invalid recovery points');

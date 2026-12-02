@@ -2,34 +2,6 @@
 use super::operations::idempotent;
 use super::*;
 
-fn recovery_transition(
-    storage: &mut Storage,
-    method: &str,
-    params: &Value,
-    action: impl FnOnce(&mut Storage) -> Result<Value, KernelError>,
-) -> Result<Value, KernelError> {
-    let transition_id = params
-        .get("transitionId")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| KernelError::Operation(format!("{method} requires transitionId")))?;
-    let mut identity = params.clone();
-    let object = identity
-        .as_object_mut()
-        .ok_or_else(|| KernelError::Protocol("request params must be an object".to_string()))?;
-    if let Some(target) = params.get("operationId").and_then(Value::as_str) {
-        object.insert(
-            "targetOperationId".to_string(),
-            Value::String(target.to_string()),
-        );
-    }
-    object.insert(
-        "operationId".to_string(),
-        Value::String(transition_id.to_string()),
-    );
-    idempotent(storage, method, &identity, action)
-}
-
 impl Storage {
     pub(crate) fn dispatch(
         &mut self,
@@ -38,13 +10,10 @@ impl Storage {
         grant_id: Option<&str>,
         authorized_grant: &Grant,
     ) -> Result<Value, KernelError> {
-        self.dispatch_body(method, authorized_params, grant_id, authorized_grant, None)
-    }
-    pub(crate) fn dispatch_body(&mut self, method: &str, authorized_params: &Value, grant_id: Option<&str>, authorized_grant: &Grant, binary: Option<&[u8]>) -> Result<Value, KernelError> {
         self.admit_workspace_branch_request(method, authorized_params)?;
         self.sweep_compute_readers()?;
         // Ownership is rechecked before idempotent dispatch can return a stored receipt.
-        if matches!(method, "storage.record.put" | "storage.record.release" | "working.result.put" | "working.result.release" | "working.draft.put" | "working.draft.release") {
+        if matches!(method, "working.result.put" | "working.result.release" | "working.draft.put" | "working.draft.release") {
             self.validate_domain_record_identity(authorized_params, grant_id.unwrap_or(""))?;
             if let (Some(workspace), Some(record)) = (
                 authorized_params.get("workspaceId").and_then(Value::as_str),
@@ -57,12 +26,9 @@ impl Storage {
                 }
             }
         }
-        if method.starts_with("recovery.") {
-            self.recovery_workspace(authorized_params, grant_id.unwrap_or(""))?;
-        }
         let storage = self;
         match method {
-            "recovery.statistics" => storage.recovery_statistics(authorized_params, authorized_grant),
+            #[cfg(test)]
             "recovery.points" | "recovery.files.restore" | "recovery.point.create" | "recovery.point.release" =>
                 storage.dispatch_file_recovery(method, authorized_params, authorized_grant),
             method if method.starts_with("compute.") => {
@@ -79,18 +45,18 @@ impl Storage {
                 Ok(health)
             },
             "storage.snapshot" => storage.snapshot(authorized_params),
-            "storage.putBlob.begin" => {
-                storage.begin_blob_stream(authorized_params, grant_id.unwrap_or(""))
-            }
-            "storage.putBlob.chunk" => {
-                storage.stream_blob_chunk(authorized_params, grant_id.unwrap_or(""), binary)?;
-                Ok(json!({"sequence": authorized_params["sequence"]}))
-            }
-            "storage.putBlob.finish" => idempotent(storage, method, authorized_params, |storage| {
-                storage.finish_blob_stream(authorized_params, grant_id.unwrap_or(""))
-            }),
-            "storage.putBlob.abort" => {
-                storage.abort_blob_stream(authorized_params, grant_id.unwrap_or(""))
+            #[cfg(test)]
+            method if method.starts_with("storage.putBlob.") => {
+                let mut wire = authorized_params.clone();
+                let workspace = wire["workspaceId"].as_str().map(str::to_owned);
+                let args = wire.as_object_mut().expect("fixture upload args");
+                args.remove("__pathScopes");
+                // Some Storage fixtures use one payload for begin and finish.
+                if method == "storage.putBlob.finish" { args.remove("byteLength"); }
+                if method == "storage.putBlob.chunk" { args.remove("workspaceId"); }
+                let upload = super::objects::BlobUpload::decode(method, &wire)?
+                    .ok_or_else(|| KernelError::Protocol(format!("Unknown upload method {method}")))?;
+                upload.execute(storage, authorized_grant, workspace, &wire, None)
             }
             "storage.blob.release" => storage.release_object_owner(
                 authorized_params,
@@ -124,9 +90,15 @@ impl Storage {
             "file.mkdir" => storage.file_mkdir(authorized_params, authorized_grant),
             "file.remove" => storage.file_remove(authorized_params, authorized_grant),
             "file.rename" => storage.file_rename(authorized_params, authorized_grant),
-            "storage.record.put" => idempotent(storage, method, authorized_params, |storage| {
-                storage.domain_record_put(authorized_params, grant_id.unwrap_or(""))
-            }),
+            #[cfg(test)]
+            "storage.record.put" | "storage.record.release" => {
+                let mut input = authorized_params.clone();
+                input.as_object_mut().expect("record mutation fixture").remove("__pathScopes");
+                super::records::RecordMutation::decode(method, &input)?
+                    .ok_or_else(|| KernelError::Protocol(format!("Unknown record method {method}")))?
+                    .execute(storage, authorized_grant, input)
+            }
+            #[cfg(test)]
             "storage.record.get" => {
                 storage.domain_record_get(authorized_params, grant_id.unwrap_or(""))
             }
@@ -139,16 +111,15 @@ impl Storage {
             "storage.experiment.recovery" => {
                 storage.experiment_recovery(authorized_params, grant_id.unwrap_or(""))
             }
+            #[cfg(test)]
             "storage.record.list" => {
-                storage.domain_record_list(authorized_params, grant_id.unwrap_or(""))
+                storage.domain_record_list(authorized_params, grant_id.unwrap_or(""), None)
             }
+            #[cfg(test)]
             "storage.record.workspaces" => {
                 storage.domain_record_workspaces(authorized_params, grant_id.unwrap_or(""))
             }
             "storage.ui.cleanup" => storage.ui_cleanup(authorized_params, grant_id.unwrap_or("")),
-            "storage.record.release" => idempotent(storage, method, authorized_params, |storage| {
-                storage.domain_record_release(authorized_params, grant_id.unwrap_or(""))
-            }),
             "working.result.prepare" => storage
                 .prepare_working_result(authorized_params, grant_id.unwrap_or(""))
                 .and_then(|receipt| {
@@ -227,7 +198,7 @@ impl Storage {
             "branch.create.abort" => {
                 storage.abort_branch_builder(authorized_params, grant_id.unwrap_or(""))
             }
-            "branch.read" => storage.branch_read(authorized_params),
+            "branch.read" => storage.branch_read_scoped(authorized_params, Some(&authorized_grant.path_scopes)),
             "branch.path.inspect" => storage.branch_path_inspect(authorized_params),
             "branch.path.apply" => idempotent(storage, method, authorized_params, |storage| {
                 storage.branch_path_apply(authorized_params, grant_id.unwrap_or(""))
@@ -259,12 +230,12 @@ impl Storage {
             "branch.unpin" => idempotent(storage, method, authorized_params, |storage| {
                 storage.branch_pin(authorized_params, false, grant_id.unwrap_or(""))
             }),
-            "branch.diff" => storage.branch_diff(authorized_params),
+            "branch.diff" => storage.branch_diff(authorized_params, &authorized_grant.path_scopes),
             "branch.objects" => storage.branch_objects(authorized_params),
             "branch.delete" => idempotent(storage, method, authorized_params, |storage| {
                 storage.branch_delete(authorized_params)
             }),
-            "pin.read" => storage.pin_read(authorized_params, grant_id.unwrap_or("")),
+            "pin.read" => storage.pin_read_scoped(authorized_params, grant_id.unwrap_or(""), Some(&authorized_grant.path_scopes)),
             "storage.gc" => {
                 let selected = authorized_params.get("objectHashes").map(|value| {
                     value.as_array().ok_or_else(|| KernelError::Protocol("objectHashes must be an array".into()))?
@@ -279,62 +250,22 @@ impl Storage {
             "recovery.operation.conflicts" => {
                 storage.recovery_operation_conflicts(authorized_params, authorized_grant)
             }
-            "recovery.operation.get" => {
-                storage.recovery_operation_get(authorized_params, grant_id.unwrap_or(""))
+            #[cfg(test)]
+            "recovery.operation.get" | "recovery.operation.branch" | "recovery.operation.list"
+            | "recovery.change.list" | "recovery.change.get" | "recovery.checkpoint.list"
+            | "recovery.turn.get" | "recovery.turn.pending" | "recovery.entry.resolve" | "recovery.statistics" => {
+                let mut wire = authorized_params.clone();
+                wire.as_object_mut().expect("fixture Recovery args").remove("__pathScopes");
+                let query = super::recovery::RecoveryQuery::decode(method, &wire)?.expect("Recovery query");
+                query.execute(storage, authorized_grant)
             }
-            "recovery.turn.start" => {
-                storage.recovery_turn_start(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.turn.get" => {
-                storage.recovery_turn_get(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.turn.settle" => {
-                storage.recovery_turn_settle(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.checkpoint.create" => {
-                storage.recovery_checkpoint_create(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.checkpoint.list" => {
-                storage.recovery_checkpoint_list(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.entry.resolve" => {
-                storage.recovery_entry_resolve(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.change.before" => idempotent(storage, method, authorized_params, |storage| {
-                storage.recovery_change_before(authorized_params, grant_id.unwrap_or(""))
-            }),
-            "recovery.change.get" => {
-                storage.recovery_change_get(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.change.list" => {
-                storage.recovery_change_list(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.change.after" => idempotent(storage, method, authorized_params, |storage| {
-                storage.recovery_change_after(authorized_params, grant_id.unwrap_or(""))
-            }),
-            "recovery.operation.create" => {
-                storage.recovery_operation_create(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.operation.file.cas" => {
-                recovery_transition(storage, method, authorized_params, |storage| {
-                    storage.recovery_operation_file_cas(authorized_params, grant_id.unwrap_or(""))
-                })
-            }
-            "recovery.operation.complete" => {
-                recovery_transition(storage, method, authorized_params, |storage| {
-                    storage.recovery_operation_complete(authorized_params, grant_id.unwrap_or(""))
-                })
-            }
-            "recovery.operation.branch" => {
-                storage.recovery_branch_operations(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.operation.list" => {
-                storage.recovery_operation_list(authorized_params, grant_id.unwrap_or(""))
-            }
-            "recovery.operation.release" => {
-                recovery_transition(storage, method, authorized_params, |storage| {
-                    storage.recovery_operation_release(authorized_params, grant_id.unwrap_or(""))
-                })
+            #[cfg(test)]
+            "recovery.operation.create" | "recovery.operation.file.cas" | "recovery.operation.complete" | "recovery.operation.release"
+            | "recovery.turn.start" | "recovery.turn.settle" | "recovery.checkpoint.create"
+            | "recovery.change.before" | "recovery.change.after" => {
+                let wire = super::file_resources::file_params_value(authorized_params);
+                let transition = super::recovery::RecoveryTransition::decode(method, &wire)?.expect("Recovery transition");
+                transition.execute(storage, authorized_grant, wire)
             }
             "file.text.conversions" => storage.file_text_conversions(authorized_params, authorized_grant),
             "operation.get" => storage.operation_get(authorized_params),

@@ -10,8 +10,8 @@ import { freezeDraftContentReferences, acknowledgeDraftMarkers, insertDraftMarke
 import { DraftContentReferences } from './DraftContentReferences';
 import { useThreadComposerWorkflows } from './useThreadComposerWorkflows';
 import { useThreadComposerCommands } from './ThreadComposerCommands';
-import { composerFileSelections, composerHistoryAttachments, selectComposerFile, removeComposerFile } from '@/components/chat/composer/submit/fileSelections';
-import { ComposerSelectedFiles } from './ComposerSelectedFiles';
+import { composerFileSelections, composerHistoryAttachments, selectComposerFile } from '@/components/chat/composer/submit/fileSelections';
+import { DraftAttachmentTray } from './DraftAttachmentTray';
 import { composerInputReferences } from '@/components/chat/composer/submit/references';
 import { canRespondToQuestion, hasPendingThreadInteraction } from './threadOperations';
 import { useOpenThreadContext } from '@/lib/openThreadContext';
@@ -66,12 +66,10 @@ import { useWorkLocationLabel } from './useWorkLocationLabel';
 import { useThreadRecovery } from './useThreadRecovery';
 import { ThreadRecovery } from './ThreadRecovery';
 import type { ImageAttachment } from '@varin/protocol';
-import { ImageAttachmentStrip } from '@/components/chat/composer/ImageAttachmentStrip';
-import { removeDraftImage, updateDraftImage } from '@/components/chat/composer/imageAttachments';
 import { prepareAnnotatedImages } from '@/lib/images/annotations';
 import { prepareDraftMarkerImages, hasDraftInlineImages, convertDraftMarkerImagesToFiles } from '@/lib/agent-runtime/draftImages';
-import { removeDraftFile, attachmentImageReferences, selectThreadFiles, prepareThreadFiles } from '@/lib/agent-runtime/fileAttachments';
-import { ThreadFileDrafts } from './ThreadAttachments';
+import { attachmentImageReferences, selectThreadFiles, prepareThreadFiles } from '@/lib/agent-runtime/fileAttachments';
+import { captureDraftReceipt, submitDraftOnce } from '@/lib/agent-runtime/draftSubmission';
 import { useI18n } from '@/lib/i18n';
 import { runFailureMessage } from '@/lib/agent-runtime/runFailure';
 import { subscribeVarinEvents } from '@/lib/varinEvents';
@@ -710,9 +708,9 @@ export function ThreadConversation({ api, identity, onBranchCreated, initialWork
         if (pending || !draft.firstSend && sendDisabled) return;
         try {
         const settings = useUIStore.getState();
-        const request = draft.firstSend ?? { key: crypto.randomUUID(), status: 'sending' as const, editorText: text, text: projectedText,
+        const request = draft.firstSend ?? { ...captureDraftReceipt(draft), key: crypto.randomUUID(), status: 'sending' as const, text: projectedText,
           images: requestImages, imageObjects: draft.markerObjects, files: draft.files ?? [], directoryImportIds, selectedAttachments: draft.selectedAttachments, referenceScope, model: { providerId, modelId, thinkingLevel, ...(temperature === undefined ? {} : { temperature }) }, ...(!botSurface && !snapshot?.thread.bot_id && !delegated ? { agent } : {}), workspacePath,
-          sourceSelection: draft.sourceSelection, sourceDisabled: draft.sourceDisabled, attachmentImageReferences: draftAttachmentImageReferences(draft), editorContext, inlineContext, markerObjectIds: draft.markerObjects?.map(object => object.id), markerOccurrenceIds: draft.references?.filter(reference => reference.target.kind === 'quote' || reference.target.kind === 'image').map(reference => reference.id), ...freezeDraftContentReferences(draft), ...composerInputReferences(text, draft.references, referenceScope),
+          sourceSelection: draft.sourceSelection, sourceDisabled: draft.sourceDisabled, attachmentImageReferences: draftAttachmentImageReferences(draft), editorContext, inlineContext, ...freezeDraftContentReferences(draft), ...composerInputReferences(text, draft.references, referenceScope),
           ...(draft.goalArmed && text.trim() ? { goalObjective: text.trim(), ...(settings.sessionGoalDefaultBudgetEnabled ? { goalBudget: settings.sessionGoalDefaultBudget } : {}) } : {}) };
         tapHaptic();
         handoff.submit(request.key, draftKey, handoff.captureDraft());
@@ -726,7 +724,7 @@ export function ThreadConversation({ api, identity, onBranchCreated, initialWork
       tapHaptic();
       const generation = identityGeneration.current;
       const sourceRect = handoff.captureDraft();
-      void act(async () => {
+      void act(() => submitDraftOnce('thread', draftKey, async () => {
         const fingerprint = submissionFingerprint();
         if (!pendingInput.current) {
           // Navigation is not a source change. Reopened conversations retain their
@@ -764,7 +762,7 @@ export function ThreadConversation({ api, identity, onBranchCreated, initialWork
           const goalSettings = useUIStore.getState();
           const goal = !botSurface && draft.goalArmed && !active && !delegated && text.trim() ? { goalObjective: text.trim(),
             ...(goalSettings.sessionGoalDefaultBudgetEnabled ? { goalBudget: goalSettings.sessionGoalDefaultBudget } : {}) } : {};
-          pendingInput.current = { fingerprint, directoryImportIds, editorText: text, editorImages: requestImages, markerObjectIds: draft.markerObjects?.map(object => object.id), markerOccurrenceIds: draft.references?.filter(reference => reference.target.kind === 'quote' || reference.target.kind === 'image').map(reference => reference.id), fileIds: files.map(file => file.id), selectedAttachmentIds: draft.selectedAttachments?.map(file => file.id), editorContext, inlineContext, preparedSource: sourceForInput, ...goal, status: 'sending', ...(active ? { kind: 'enqueue' as const, input: queued }
+          pendingInput.current = { ...captureDraftReceipt(draft), fingerprint, directoryImportIds, editorImages: requestImages, editorContext, inlineContext, preparedSource: sourceForInput, ...goal, status: 'sending', ...(active ? { kind: 'enqueue' as const, input: queued }
             : delegated ? { kind: 'continue' as const, input: continuation } : { kind: 'submit' as const, input: submit }) };
         }
         const original = pendingInput.current;
@@ -797,7 +795,7 @@ export function ThreadConversation({ api, identity, onBranchCreated, initialWork
           handoff.submit(original.input.key, draftKey, sourceRect);
           handoff.accepted(original.input.key, acceptedInputId);
         }
-      });
+      }));
     }}>
       {sourceCannotBeApplied && <p role="status" className="text-sm text-muted-foreground">The prepared workspace needs a new run. Keep the current workspace to queue this message, or wait for this run to finish.</p>}
       {pause && <p role="status" aria-label="Policy pause" className="text-sm text-muted-foreground">Paused: {pause.reason || 'Waiting for your explicit resume.'} Messages can be queued while paused.</p>}
@@ -876,14 +874,12 @@ export function ThreadConversation({ api, identity, onBranchCreated, initialWork
           {item.fileLabel} · {item.startLine}–{item.endLine} ×
         </Button>))}
       </div>}
-      <ImageAttachmentStrip key={draftKey} images={images} removeLabel={t('chat.fileAttachment.actions.removeImage')}
-        onUpdate={pending || draft.pendingInput || draft.firstSend ? undefined : (index,image)=>updateDraftImage(draftKey,index,image)}
-        onReference={pending || draft.pendingInput || draft.firstSend ? undefined : insertImageReference}
-        onRemove={pending || draft.pendingInput || draft.firstSend ? undefined : index => removeDraftImage(draftKey, index)} />
-      <ThreadMaterialAttachments materials={materials} locked={pending || Boolean(draft.firstSend || draft.pendingInput)}
-        onRemove={snapshotId => { if (!pendingAction.current && !pendingInput.current) setMaterials(current => current.filter(material => material.snapshotId !== snapshotId)); }} />
-      <ComposerSelectedFiles files={draft.selectedAttachments} locked={pending || Boolean(draft.firstSend || draft.pendingInput)} onRemove={id => removeComposerFile(draftKey, id)} />
-      <ThreadFileDrafts draftKey={draftKey} onReference={insertImageReference} files={draft.files} locked={pending || Boolean(draft.firstSend || draft.pendingInput)} onRemove={id => removeDraftFile(draftKey, id)} />
+      <DraftAttachmentTray draftKey={draftKey} images={images} files={draft.files} selectedFiles={draft.selectedAttachments}
+        locked={pending || Boolean(draft.firstSend || draft.pendingInput)} onReference={insertImageReference}
+        materials={<ThreadMaterialAttachments materials={materials} locked={pending || Boolean(draft.firstSend || draft.pendingInput)}
+          onRemove={snapshotId => {
+            if (!pendingAction.current && !pendingInput.current) setMaterials(current => current.filter(material => material.snapshotId !== snapshotId));
+          }} />} />
         </div>
       </ThreadComposer>
       <div className="chat-input-column flex gap-2">

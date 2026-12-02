@@ -1,4 +1,5 @@
 import { getEditorResourceWorkspace } from '@/lib/workbench/editors/resource-workspace';
+import { subscribeRuntimeEndpointChanged } from '@varin/application-client';
 import React from 'react';
 
 import { TerminalView } from '@/components/views/TerminalView';
@@ -6,19 +7,14 @@ import { cn } from '@/lib/utils';
 import { useI18n, type I18nKey } from '@/lib/i18n';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/icon/Icon';
-import {
-  peekWorkbenchPanelLayout,
-  getWorkbenchOutput,
-  getWorkbenchProblems,
-  setWorkbenchPanelLayout,
-  subscribeWorkbenchPanels,
-} from '@/lib/workbench/editors/panels';
-import type { WorkbenchPanelId, WorkbenchPanelLayout } from '@/lib/workbench/editors/types';
+import { getWorkbenchPanelSession, HIDDEN_WORKBENCH_PANEL } from '@/lib/workbench/editors/panels';
+import type { WorkbenchPanelId } from '@/lib/workbench/editors/types';
 import { useUIStore } from '@/stores/useUIStore';
-import { listAgentFileChangeHints, subscribeAgentFileChangeHints } from '@/lib/agent-editor/hints';
+import { getAgentEditorSession } from '@/lib/agent-editor/session';
+import type { AgentFileChangeHint } from '@/lib/agent-editor/types';
 import { getDocumentRegistry } from '@/lib/documents/session';
 import { useDirtyResourceIds } from '@/lib/documents/hooks';
-import { peekEditorSessionLink, revealResourceInEditor } from '@/lib/agent-editor/navigation';
+import { revealResourceInEditor } from '@/lib/agent-editor/navigation';
 import { openThreadFromNavigation } from '@/lib/agent-runtime/threadNavigation';
 import {
   VARIN_WORKBENCH_REPLACEMENT_TARGETS,
@@ -45,14 +41,7 @@ const PANEL_TITLE_KEYS: Record<WorkbenchPanelId, I18nKey> = {
   changes: 'workbench.panel.changes',
 };
 
-const HIDDEN_LAYOUT: WorkbenchPanelLayout = {
-  workspaceId: '',
-  visible: false,
-  activePanelId: 'terminal',
-  size: 0.3,
-};
-
-const EMPTY_HINTS: ReturnType<typeof listAgentFileChangeHints> = [];
+const EMPTY_HINTS: AgentFileChangeHint[] = [];
 
 export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
   workspaceId,
@@ -64,15 +53,25 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
   const registry = resource?.scope.documents ?? getDocumentRegistry();
   const documentWorkspaceId = resource?.documentWorkspaceId ?? workspaceId;
   const terminalSource = React.useMemo(() => resource ? { cwd: resource.location.root, resourceOwner: resource.location.resourceOwner, selection: resource.location.selection } : undefined, [resource]);
-  const layout = React.useSyncExternalStore(
-    subscribeWorkbenchPanels,
-    () => peekWorkbenchPanelLayout(workspaceId) ?? HIDDEN_LAYOUT,
-    () => HIDDEN_LAYOUT,
+  const panels = React.useSyncExternalStore(subscribeRuntimeEndpointChanged, getWorkbenchPanelSession, getWorkbenchPanelSession);
+  const subscribePanel = React.useCallback(
+    (listener: () => void) => panels.subscribe(workspaceId, listener),
+    [panels, workspaceId],
+  );
+  const { layout, problems, output } = React.useSyncExternalStore(
+    subscribePanel,
+    () => panels.getSnapshot(workspaceId),
+    () => HIDDEN_WORKBENCH_PANEL,
   );
   const dirtyIds = useDirtyResourceIds(documentWorkspaceId, registry);
+  const editorSession = React.useSyncExternalStore(subscribeRuntimeEndpointChanged, getAgentEditorSession, getAgentEditorSession);
+  const subscribeHints = React.useCallback(
+    (listener: () => void) => editorSession.subscribeHints(workspaceId, listener),
+    [editorSession, workspaceId],
+  );
   const hints = React.useSyncExternalStore(
-    subscribeAgentFileChangeHints,
-    () => listAgentFileChangeHints(workspaceId),
+    subscribeHints,
+    () => editorSession.getHints(workspaceId),
     () => EMPTY_HINTS,
   );
   const documentEpoch = React.useSyncExternalStore(
@@ -80,9 +79,6 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
     () => registry.workspaceVersion(documentWorkspaceId),
     () => 0,
   );
-  const problems = getWorkbenchProblems(workspaceId);
-  const output = getWorkbenchOutput(workspaceId);
-
   if (!layout.visible) return null;
 
   const content = (
@@ -95,7 +91,7 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
             size="xs"
             aria-pressed={layout.activePanelId === panelId}
             onClick={() => {
-              setWorkbenchPanelLayout(workspaceId, { activePanelId: panelId });
+              panels.setLayout(workspaceId, { activePanelId: panelId });
               if (panelId === 'terminal' && !resource) useUIStore.getState().openContextSurface(directory, 'terminal');
             }}
             className={cn(layout.activePanelId === panelId && 'bg-[var(--interactive-selection)]')}
@@ -176,8 +172,8 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
                   <ul className="flex flex-col gap-1">
                     {resourceIds.map((resourceId) => {
                       const meta = registry.meta({ workspaceId: documentWorkspaceId, resourceId });
-                      const hint = hints.find((item) => item.resourceId === resourceId);
-                      const link = peekEditorSessionLink({ workspaceId, resourceId });
+                      const hint = editorSession.peekHint({ workspaceId, resourceId });
+                      const link = editorSession.peekLink({ workspaceId, resourceId });
                       const stateLabel = meta?.status === 'conflict'
                         ? t('workbench.panel.changesConflict')
                         : meta?.dirty
@@ -194,6 +190,7 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
                             className="h-auto w-full justify-start whitespace-normal py-1 text-left"
                             aria-label={t('workbench.panel.changesOpenAria', { resourceId })}
                             onClick={() => {
+                              if (editorSession.signal.aborted) return;
                               revealResourceInEditor({
                                 workspaceId,
                                 resourceId,
@@ -246,7 +243,7 @@ export const WorkbenchPanelArea: React.FC<WorkbenchPanelAreaProps> = ({
         variant="ghost"
         size="xs"
         className="absolute right-2 top-1 z-10"
-        onClick={() => setWorkbenchPanelLayout(workspaceId, { visible: false })}
+        onClick={() => panels.setLayout(workspaceId, { visible: false })}
         aria-label={t('filesView.editor.closeFileAria', { name: t(PANEL_TITLE_KEYS[layout.activePanelId]) })}
       >
         <Icon name="close" className="size-3.5" />

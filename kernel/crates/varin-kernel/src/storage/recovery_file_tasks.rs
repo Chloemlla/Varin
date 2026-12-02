@@ -1,11 +1,13 @@
 //! Recovery keeps its original journal and receipts. Filesystem work runs beside
 //! the mounted source and returns metadata stages to the same Storage owner.
-use super::file_effects::{Control, Local};
+use super::file_effects::{Control, Local, RestoreBinding, RestoreFileEffect};
 use super::file_mutations::TextMutation;
-use super::file_resources::parse_file_params;
+use super::file_resources::FileState;
+use super::recovery::{LocalRecoveryOperation, RecoveryFileRegistration};
 use super::recovery_points::{restored_file, FileRestoreArgs, RecoveryPointsArgs};
+use super::text_formats::RestoredText;
 use super::*;
-use crate::protocol_generated::KernelFileRecoveryParams;
+use crate::protocol_generated::{KernelFileRecoveryParams, KernelRecoveryOperationFile, KernelRecoveryReference};
 use varin_runtime::catalog::journal::JournalAnchor;
 
 /// A reservation query resolves filesystem aliases on a worker, just like file
@@ -14,29 +16,23 @@ use varin_runtime::catalog::journal::JournalAnchor;
 pub(crate) struct ConflictTask {
     root: FileRoot,
     grant: Grant,
+    authority: Arc<super::authority_store::FileAuthority>,
     paths: Vec<String>,
     except: Option<String>,
     cancellation: Arc<AtomicBool>,
     _native_retention: Option<Arc<super::native_sources::NativeReadRetention>>,
 }
 impl ConflictTask {
-    fn authorize(&self, storage: &Storage) -> Result<Grant, KernelError> {
+    fn authorize(&self, storage: &Storage) -> Result<(), KernelError> {
         if self.cancellation.load(Ordering::Acquire) { return Err(KernelError::Cancelled); }
-        let grant = storage.load_grant(&self.grant.grant_id)?;
-        if grant.state != crate::model::GrantState::Active
-            || grant.kernel_epoch != self.grant.kernel_epoch
-            || grant.host_id != self.grant.host_id
-            || grant.host_generation != self.grant.host_generation {
-            return Err(KernelError::Authorization("Original reservation query grant is no longer active".into()));
-        }
-        require_capability(&grant, "recovery.operation.conflicts")?;
-        let root = storage.admitted_file_root(&self.root.root_id, &grant)?;
+        let grant = self.authority.grant()?;
+        let root = storage.admitted_file_root(&self.root.root_id, grant)?;
         if root.canonical_root != self.root.canonical_root
             || root.owning_workspace_id != self.root.owning_workspace_id
             || root.execution_workspace_id != self.root.execution_workspace_id {
             return Err(KernelError::Authorization("Original reservation query root changed".into()));
         }
-        Ok(grant)
+        Ok(())
     }
     fn requested(&self) -> Result<Vec<crate::model::CanonicalFileLeaseResource>, KernelError> {
         self.paths.iter().map(|path| {
@@ -76,10 +72,10 @@ impl ConflictTask {
     }
 }
 impl Storage {
-    pub(crate) fn prepare_recovery_conflicts(&self, params: &Value, grant: &Grant,
+    pub(crate) fn prepare_recovery_conflicts(&self, params: crate::protocol_generated::KernelRecoveryOperationConflictsParams, grant: &Grant,
         cancellation: Arc<AtomicBool>) -> Result<ConflictTask, KernelError> {
-        let params: crate::protocol_generated::KernelRecoveryOperationConflictsParams = parse_file_params(params)?;
-        self.recovery_workspace(&json!({"workspaceId":params.workspace_id}), &grant.grant_id)?;
+        require_capability(grant, "recovery.operation.conflicts")?;
+        Self::require_recovery_workspace(grant, &params.workspace_id)?;
         let root = self.admitted_file_root(&params.root_id, grant)?;
         if root.owning_workspace_id != params.workspace_id {
             return Err(KernelError::Authorization("Reservation query workspace differs from its original root".into()));
@@ -89,18 +85,69 @@ impl Storage {
             if !path_allowed(grant, &path) { return Err(KernelError::Authorization("Reservation query is outside grant scope".into())); }
         }
         Ok(ConflictTask { _native_retention:self.retain_native_reader(&params.root_id)?, root,
-            grant:grant.clone(), paths:params.paths, except:params.except_operation_id, cancellation })
+            grant:grant.clone(), authority:self.file_authorities.retain(grant)?,
+            paths:params.paths, except:params.except_operation_id, cancellation })
     }
 }
 
-pub(crate) fn parse_params(input: &Value) -> Result<KernelFileRecoveryParams, KernelError> {
-    parse_file_params(input)
+pub(crate) fn journal_anchor(
+    anchor: crate::protocol_generated::RecoveryAnchor,
+) -> Result<JournalAnchor, KernelError> {
+    Ok(JournalAnchor {
+        execution_id: anchor.execution_id,
+        thread_id: anchor.thread_id,
+        branch_id: anchor.branch_id,
+        run_id: anchor.run_id,
+        entry_id: anchor.entry_id,
+        epoch: u64::try_from(anchor.epoch)
+            .map_err(|_| KernelError::Protocol("Recovery journal epoch must be nonnegative".into()))?,
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct NamedPoint {
+    pub operation: String,
+    pub source_run: String,
+    pub name: String,
+}
+
+impl NamedPoint {
+    pub(crate) fn from_params(params: &KernelFileRecoveryParams) -> Result<Self, KernelError> {
+        Ok(Self {
+            operation: params.operation_id.clone()
+                .ok_or_else(|| KernelError::Operation("Point operation is required".into()))?,
+            source_run: params.source_run_id.clone()
+                .ok_or_else(|| KernelError::Operation("Point source is required".into()))?,
+            name: params.arguments.get("name").and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| KernelError::Operation("Point name is required".into()))?.to_owned(),
+        })
+    }
 }
 
 pub(super) enum RestorePlan {
     Ready(Value),
-    Existing,
+    Existing(Value),
     Targets(BTreeMap<String, (Value, Value, Option<Value>)>),
+}
+
+struct RestoreFile {
+    target: FileState,
+    safety: FileState,
+    text: Option<Arc<RestoredText>>,
+}
+
+enum RestoreInspection<'a> {
+    Observe,
+    SettleReceipt,
+    Resume {
+        leases: &'a mut Vec<String>, dispatched: &'a mut bool,
+        blocked: Option<&'a BTreeMap<String, String>>,
+    },
+}
+
+fn restore_lease(operation: &str, path: &str) -> String {
+    format!("restore:{operation}:{}", hex::encode(Sha256::digest(path.as_bytes())))
 }
 #[derive(Clone)]
 pub(crate) enum Action {
@@ -121,10 +168,7 @@ pub(crate) enum Action {
         mutation: TextMutation,
         executor: String,
     },
-    CreatePoint {
-        params: Value,
-        args: Value,
-    },
+    CreatePoint(NamedPoint),
 }
 impl Action {
     fn method(&self) -> &'static str {
@@ -132,13 +176,13 @@ impl Action {
             Self::Points(_) | Self::Reconcile { .. } => "recovery.points",
             Self::Restore { .. } => "recovery.files.restore",
             Self::RestoreReceipt { .. } | Self::TextReceipt { .. } => "file.operation.reconcile",
-            Self::CreatePoint { .. } => "recovery.point.create",
+            Self::CreatePoint(_) => "recovery.point.create",
         }
     }
     fn reservation(&self) -> Option<&str> {
         match self {
             Self::Restore { operation, .. } => Some(operation),
-            Self::CreatePoint { params, .. } => params["operationId"].as_str(),
+            Self::CreatePoint(point) => Some(&point.operation),
             _ => None,
         }
     }
@@ -150,6 +194,7 @@ pub(crate) struct Task {
     thread: String,
     action: Arc<Action>,
     grant: Grant,
+    authority: Arc<super::authority_store::FileAuthority>,
     anchor: Option<JournalAnchor>,
     mode: varin_runtime::SourceMode,
     pub cancellation: Arc<AtomicBool>,
@@ -175,16 +220,8 @@ impl Task {
         if self.cancellation.load(Ordering::Acquire) {
             return Err(KernelError::Cancelled);
         }
-        let grant = s.load_grant(&self.grant.grant_id)?;
-        if grant.state != crate::model::GrantState::Active
-            || grant.kernel_epoch != self.grant.kernel_epoch
-        {
-            return Err(KernelError::Authorization(
-                "Original recovery grant is no longer active".into(),
-            ));
-        }
-        require_capability(&grant, self.action.method())?;
-        let root = s.admitted_file_root(&self.root.root_id, &grant)?;
+        let grant = self.authority.grant()?;
+        let root = s.admitted_file_root(&self.root.root_id, grant)?;
         if root.canonical_root != self.root.canonical_root
             || root.owning_workspace_id != self.workspace
             || root.execution_workspace_id != self.root.execution_workspace_id
@@ -194,13 +231,9 @@ impl Task {
             ));
         }
         if let Some(live) = &self.live_root {
-            s.validate_recorded_live_root(live, &grant, &grant.host_id)?;
+            s.validate_recorded_live_root(live, grant, &grant.host_id)?;
         }
-        s.recovery_workspace(
-            &json!({"workspaceId":self.workspace,"threadId":self.thread}),
-            &grant.grant_id,
-        )?;
-        Ok(grant)
+        Ok(grant.clone())
     }
     pub(crate) fn run(
         &self,
@@ -227,9 +260,13 @@ impl Task {
         let (path, id) = (path.to_owned(), id.to_owned());
         let task = self.control(owner, move |t, s| {
             s.prepare_file_lease_task(
-                "file.lease.acquire",
-                &json!({"workspaceId":t.workspace,"rootId":t.root.root_id,"leaseId":id,
-                "resources":[{"path":path,"scope":"exact"}]}),
+                super::file_lease_tasks::LeaseAction::Acquire,
+                crate::protocol_generated::KernelFileLeaseAcquireParams {
+                    workspace_id: t.workspace.clone(), root_id: t.root.root_id.clone(), lease_id: id,
+                    resources: vec![crate::protocol_generated::KernelFileLeaseResource {
+                        path, scope: "exact".into(),
+                    }],
+                },
                 &t.authorize(s)?,
                 t.cancellation.clone(),
             )
@@ -244,8 +281,10 @@ impl Task {
     }
     fn release_lease(&self, owner: &mut impl Control, id: String) -> Result<(), KernelError> {
         self.control(owner, move |t, s| {
-            s.file_lease_release(
-                &json!({"workspaceId":t.workspace,"rootId":t.root.root_id,"leaseId":id}),
+            s.release_file_lease(
+                crate::protocol_generated::KernelFileLeaseReleaseParams {
+                    workspace_id: t.workspace.clone(), root_id: t.root.root_id.clone(), lease_id: id,
+                },
                 &t.grant,
             )
             .map(|_| ())
@@ -263,7 +302,8 @@ impl Task {
                 "path":path,"leaseId":id,"store":true}), &t.authorize(s)?, t.cancellation.clone()))?;
         let resolved = prepared.resolve()?;
         let task = self.control(owner, move |t, s| {
-            s.finish_capture_resolution(prepared, resolved, &t.authorize(s)?)
+            t.authorize(s)?;
+            s.finish_capture_resolution(prepared, resolved)
         })?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let hashed = task.hash_sources()?;
@@ -295,9 +335,12 @@ impl Task {
     fn inspect(&self, owner: &mut impl Control, operation: String) -> Result<Value, KernelError> {
         let task =
             self.control(owner, move |t, s| {
-                s.prepare_file_inspection("file.operation.reconcile",
-            &json!({"workspaceId":t.workspace,"rootId":t.root.root_id,"operationId":operation}),
-            &t.authorize(s)?, t.cancellation.clone())
+                let inspection = super::file_inspections::Inspection::Reconcile(
+                    crate::protocol_generated::KernelFileOperationReconcileParams {
+                        workspace_id: t.workspace.clone(), root_id: t.root.root_id.clone(), operation_id: operation,
+                    },
+                );
+                s.prepare_file_inspection(inspection, &t.authorize(s)?, t.cancellation.clone())
             })?;
         task.run_with(owner)
     }
@@ -305,17 +348,14 @@ impl Task {
         &self,
         owner: &mut impl Control,
         operation: &str,
-        own_reservation: bool,
+        inspection: RestoreInspection<'_>,
     ) -> Result<Value, KernelError> {
         let id = operation.to_owned();
         let (row, active) = self.control(owner, move |t, s| {
             t.authorize(s)?;
             Ok((
-                s.recovery_operation_get(
-                    &json!({"workspaceId":t.workspace,"operationId":id}),
-                    &t.grant.grant_id,
-                )?,
-                s.active_recoveries.contains(&id) && !own_reservation,
+                s.recovery_operation_get(&t.workspace, &id, &t.grant)?,
+                s.active_recoveries.contains(&id),
             ))
         })?;
         if active && row.is_null() {
@@ -343,24 +383,137 @@ impl Task {
             "appliedPaths":[],"conflictPaths":[],"files":row["data"]["files"]}),
             );
         }
+        self.reconcile_restore_files(owner, operation, row, inspection)
+    }
+
+    fn reconcile_restore_files(
+        &self, owner: &mut impl Control, operation: &str, row: Value, mut inspection: RestoreInspection<'_>,
+    ) -> Result<Value, KernelError> {
         let mut results = row["data"]["files"].as_array().cloned().unwrap_or_default();
+        let mut resumable = false;
+        let previous = row["result"]["files"].as_array().into_iter().flatten()
+            .filter_map(|file| Some((file["path"].as_str()?, file)))
+            .collect::<BTreeMap<_, _>>();
         for (index, file) in row["files"].as_array().into_iter().flatten().enumerate() {
             let receipt = self.inspect(owner, format!("{operation}:file:{index}"))?;
-            results.push(restored_file(
-                file,
-                if receipt["status"] == "pending" {
+            if receipt["status"] == "missing" {
+                if let Some(prior) = file["path"].as_str().and_then(|path| previous.get(path))
+                    .filter(|prior| prior["status"] != "pending")
+                {
+                    results.push((*prior).clone());
+                    continue;
+                }
+                let result = match &mut inspection {
+                    RestoreInspection::Observe => restored_file(file, "pending")?,
+                    RestoreInspection::SettleReceipt => restored_file(file, "interrupted")?,
+                    RestoreInspection::Resume { leases, dispatched, blocked } => self.resume_unstarted_file(
+                        owner, operation, index, file, &row["data"], leases, dispatched, *blocked,
+                    )?,
+                };
+                if result["status"] == "pending" { resumable = true; }
+                results.push(result);
+            } else {
+                results.push(restored_file(file, if receipt["status"] == "pending" {
                     "pending"
                 } else {
-                    receipt["result"]["status"]
-                        .as_str()
-                        .unwrap_or("interrupted")
-                },
-            )?);
+                    receipt["result"]["status"].as_str().unwrap_or("interrupted")
+                })?);
+            }
         }
         let id = operation.to_owned();
         self.control(owner, move |t, s| {
-            s.finish_file_restore(&t.workspace, &id, results, &t.grant)
+            s.finish_file_restore(&t.workspace, &id, results, resumable, &t.grant)
         })
+    }
+
+    fn resume_unstarted_file(
+        &self, owner: &mut impl Control, operation: &str, index: usize, file: &Value, data: &Value,
+        leases: &mut Vec<String>, dispatched: &mut bool, blocked: Option<&BTreeMap<String, String>>,
+    ) -> Result<Value, KernelError> {
+        let path = file["path"].as_str().ok_or_else(|| KernelError::Storage("Recovery plan omitted its path".into()))?;
+        if let Some(message) = blocked.and_then(|paths| paths.get(path)) {
+            let mut result = restored_file(file, "pending")?;
+            result["message"] = json!(message);
+            return Ok(result);
+        }
+        let lease = restore_lease(operation, path);
+        if !self.lease(owner, path, &lease)? {
+            let mut result = restored_file(file, "pending")?;
+            result["reason"] = json!("busy");
+            return Ok(result);
+        }
+        leases.push(lease);
+        let state = |field| -> Result<Value, KernelError> {
+            let raw = file[field].as_str().ok_or_else(|| KernelError::Storage(format!("Recovery plan omitted {field}")))?;
+            Ok(serde_json::from_str(raw)?)
+        };
+        let safety = state("safetyJson")?;
+        let target = state("targetJson")?;
+        let planned_format = data["textFormats"][path].clone();
+        let (before, after, source_path) = (safety.clone(), target.clone(), path.to_owned());
+        let (format_matches, text) = self.control(owner, move |t, s| {
+            let metadata = s.restore_text_metadata(&t.authorize(s)?, &t.root.root_id, &source_path,
+                &before, &after, planned_format.get("target"), t.mode)?;
+            let planned_safety = planned_format.get("safety").cloned().map(serde_json::from_value).transpose()?;
+            Ok((metadata.safety == planned_safety, metadata.intent))
+        })?;
+        if !format_matches {
+            let mut result = restored_file(file, "conflict")?;
+            result["reason"] = json!("text-format-changed");
+            return Ok(result);
+        }
+        let effect = RestoreFile {
+            target: serde_json::from_value(target)?,
+            safety: serde_json::from_value(safety)?,
+            text: text.map(Arc::new),
+        };
+        let mut result = self.apply_restore_file(owner, operation, index, file, effect,
+            data.get("journal").filter(|journal| !journal.is_null()).cloned(), dispatched)?;
+        if result["status"] == "busy" {
+            result["status"] = json!("pending");
+            result["reason"] = json!("busy");
+        }
+        Ok(result)
+    }
+
+    fn apply_restore_file(
+        &self, owner: &mut impl Control, operation: &str, index: usize, file: &Value, effect: RestoreFile,
+        journal: Option<Value>, dispatched: &mut bool,
+    ) -> Result<Value, KernelError> {
+        let path = file["path"].as_str().ok_or_else(|| KernelError::Storage("Recovery plan omitted its path".into()))?;
+        let id = format!("{operation}:file:{index}");
+        let input = RestoreFileEffect {
+            operation: id.clone(), path: path.to_owned(), lease: restore_lease(operation, path),
+            target: effect.target, expected: effect.safety, record: format!("operation-file:{operation}:{path}"),
+            binding: RestoreBinding { turn: journal, text: effect.text },
+        };
+        let effect = self.control(owner, move |t, s| {
+            s.prepare_restore_file_effect(&t.root, &t.authorize(s)?, input, t.cancellation.clone())
+        });
+        let receipt = effect.and_then(|effect| {
+            *dispatched = true;
+            effect.run_control(owner)
+        });
+        match receipt {
+            Ok(receipt) => restored_file(file, receipt["status"].as_str().unwrap_or("unknown")),
+            Err(error) => {
+                let prior = self.control(owner, move |_, s| s.operation_get(&json!({"operationId":id})))?;
+                let status = if prior["state"] == "committed" {
+                    prior["result"]["status"].as_str().unwrap_or("failed")
+                } else if prior["state"] == "started" {
+                    "pending"
+                } else if matches!(error, KernelError::ActiveProcessWriter(..)) {
+                    "busy"
+                } else if matches!(error, KernelError::Cancelled) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                let mut result = restored_file(file, status)?;
+                result["message"] = json!(error.to_string());
+                Ok(result)
+            }
+        }
     }
     fn restore(
         &self,
@@ -385,7 +538,9 @@ impl Task {
         })?;
         let targets = match plan {
             RestorePlan::Ready(value) => return Ok(value),
-            RestorePlan::Existing => return self.reconcile(owner, operation, true),
+            RestorePlan::Existing(row) => return self.reconcile_restore_files(
+                owner, operation, row, RestoreInspection::Resume { leases, dispatched, blocked: args.blocked_paths.as_ref() },
+            ),
             RestorePlan::Targets(targets) => targets,
         };
         let mut files = Vec::new();
@@ -401,10 +556,7 @@ impl Task {
                 results.push(json!({"path":path,"status":"busy","message":message}));
                 continue;
             }
-            let lease = format!(
-                "restore:{operation}:{}",
-                hex::encode(Sha256::digest(path.as_bytes()))
-            );
+            let lease = restore_lease(operation, &path);
             if !self.lease(owner, &path, &lease)? {
                 results.push(json!({"path":path,"status":"busy"}));
                 continue;
@@ -422,7 +574,7 @@ impl Task {
                 })?)?;
             let (observed,desired,format,path_key)=(state.clone(),target.clone(),target_format.clone(),path.clone());
             let text_metadata=self.control(owner,move |t,s|s.restore_text_metadata(&t.authorize(s)?,&t.root.root_id,&path_key,&observed,&desired,format.as_ref(),t.mode))?;
-            if state == target && text_metadata["changed"] != true {
+            if state == target && !text_metadata.changed {
                 results.push(json!({"path":path,"status":"unchanged"}));
                 continue;
             }
@@ -436,138 +588,98 @@ impl Task {
                 continue;
             }
             let mut references = Vec::new();
+            let mut receipt_refs = Vec::new();
             for (slot, value) in [
                 ("expected", &state),
                 ("target", &target),
                 ("safety", &state),
             ] {
                 if let Some(hash) = value["objectHash"].as_str() {
-                    let mut reference = json!({"slot":slot,"objectHash":hash});
+                    let mut receipt_reference = json!({"slot":slot,"objectHash":hash});
                     if slot != "target" {
-                        reference["ownerId"] = safety["ownerId"].clone();
+                        receipt_reference["ownerId"] = safety["ownerId"].clone();
                     }
-                    references.push(reference);
+                    references.push(KernelRecoveryReference {
+                        slot: slot.into(), object_hash: hash.into(), owner_id: receipt_reference["ownerId"].as_str().map(str::to_owned),
+                    });
+                    receipt_refs.push(receipt_reference);
                 }
             }
-            files.push(
-                json!({"path":path,"expectedJson":state.to_string(),"targetJson":target.to_string(),
-                "safetyJson":state.to_string(),"references":references,"textMetadata":text_metadata}),
-            );
-        }
-        files.sort_by_key(|file| {
-            let target: Value =
-                serde_json::from_str(file["targetJson"].as_str().unwrap()).expect("prepared state");
-            let depth = file["path"].as_str().unwrap().split('/').count() as i64;
-            let group = if target["kind"] == "missing" {
-                0
-            } else if target["kind"] == "directory" {
-                1
-            } else {
-                2
+            let observed = state.to_string();
+            let desired = target.to_string();
+            let depth = path.split('/').count() as i64;
+            let order = match target["kind"].as_str() {
+                Some("missing") => (0, -depth),
+                Some("directory") => (1, depth),
+                _ => (2, depth),
             };
-            (
-                group,
-                if group == 0 { -depth } else { depth },
-                file["path"].as_str().unwrap().to_owned(),
-            )
+            let text_record = text_metadata.legacy_record();
+            let effect = RestoreFile {
+                target: serde_json::from_value(target)?,
+                safety: serde_json::from_value(state)?,
+                text: text_metadata.intent.map(Arc::new),
+            };
+            files.push((order, RecoveryFileRegistration {
+                receipt: json!({"path":path,"expectedJson":observed,"targetJson":desired,
+                    "safetyJson":observed,"references":receipt_refs,"textMetadata":text_record}),
+                file: KernelRecoveryOperationFile {
+                    path, expected_json: Some(observed.clone()), target_json: Some(desired),
+                    safety_json: Some(observed), phase: None, references: Some(references),
+                },
+            }, effect));
+        }
+        files.sort_unstable_by(|(left_order, left, _), (right_order, right, _)| {
+            left_order.cmp(right_order).then_with(|| left.file.path.cmp(&right.file.path))
         });
+        let (registrations, effects): (Vec<_>, Vec<_>) = files.into_iter().map(|(_, registration, effect)| (registration, effect)).unzip();
+        let registrations = Arc::new(registrations);
         let (id, arguments, initial, selected) = (
             operation.to_owned(),
             args.clone(),
             results.clone(),
-            files.clone(),
+            registrations.clone(),
         );
         let journal = self.control(owner, move |t, s| {
             let grant = t.authorize(s)?;
             let journal = if selected.is_empty() {None} else {Some(s.restore_journal(&t.workspace,&t.root.root_id,
                 &t.thread,&id,t.anchor.as_ref(),t.mode,&grant)?)};
-            let formats:serde_json::Map<String,Value>=selected.iter().filter_map(|file|Some((file["path"].as_str()?.into(),file.get("textMetadata")?.clone()))).collect();
-            s.recovery_operation_create(&json!({"operationId":id,"workspaceId":t.workspace,"threadId":t.thread,
-                "kind":"file-restore","state":"applying","dataJson":json!({"rootId":t.root.root_id,"runId":grant.run_id,
-                "pointRunId":t.anchor.as_ref().map(|a|&a.run_id),"epoch":grant.kernel_epoch,"arguments":arguments,
-                "files":initial,"journal":journal,"textFormats":formats}).to_string(),"files":selected}), &grant.grant_id)?;
+            let formats: serde_json::Map<String,Value> = selected.iter()
+                .map(|file| (file.file.path.clone(), file.receipt["textMetadata"].clone())).collect();
+            s.create_local_recovery_operation(LocalRecoveryOperation {
+                workspace: &t.workspace, operation: &id, thread: &t.thread, kind: "file-restore", state: "applying",
+                data: json!({"rootId":t.root.root_id,"runId":grant.run_id,
+                    "pointRunId":t.anchor.as_ref().map(|a|&a.run_id),"epoch":grant.kernel_epoch,"arguments":arguments,
+                    "files":initial,"journal":journal,"textFormats":formats}), files: &selected,
+            }, &grant)?;
             Ok(journal)
         })?;
-        for (index, file) in files.iter().enumerate() {
-            let path = file["path"].as_str().unwrap();
-            let id = format!("{operation}:file:{index}");
-            let mut params = json!({"workspaceId":self.workspace,"rootId":self.root.root_id,"path":path,"operationId":id,
-                "leaseId":format!("restore:{operation}:{}",hex::encode(Sha256::digest(path.as_bytes()))),
-                "targetJson":file["targetJson"],"expectedJson":file["safetyJson"]});
-            if let Some(metadata)=file["textMetadata"]["intent"].as_object(){for(key,value)in metadata{params[key]=value.clone();}}
-            let target: Value = serde_json::from_str(file["targetJson"].as_str().unwrap())?;
-            if target["kind"] == "regular-file" {
-                params["recordId"] = json!(format!("operation-file:{operation}:{path}"));
-                params["slot"] = json!("target");
-            }
-            if let Some(journal) = &journal {
-                params["__recoveryTurn"] = journal.clone();
-                params["__recoveryTool"] = json!("file_restore");
-            }
-            let effect = self.control(owner, move |t, s| {
-                s.prepare_file_effect(
-                    "file.apply",
-                    &params,
-                    &t.authorize(s)?,
-                    t.cancellation.clone(),
-                )
-            });
-            let receipt = effect.and_then(|effect| {
-                *dispatched = true;
-                effect.run_control(owner)
-            });
-            match receipt {
-                Ok(receipt) => results.push(restored_file(
-                    file,
-                    receipt["status"].as_str().unwrap_or("unknown"),
-                )?),
-                Err(error) => {
-                    // Observe only the durable original receipt after a failed
-                    // executor. Revocation never initiates a new physical read.
-                    let prior = self.control(owner, move |_, s| {
-                        s.operation_get(&json!({"operationId":id}))
-                    })?;
-                    let status = if prior["state"] == "committed" {
-                        prior["result"]["status"].as_str().unwrap_or("failed")
-                    } else if prior["state"] == "started" {
-                        "pending"
-                    } else if matches!(error, KernelError::ActiveProcessWriter(..)) {
-                        "busy"
-                    } else if matches!(error, KernelError::Cancelled) {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    };
-                    let mut value = restored_file(file, status)?;
-                    value["message"] = json!(error.to_string());
-                    results.push(value);
-                }
-            }
+        for (index, (registration, effect)) in registrations.iter().zip(effects).enumerate() {
+            results.push(self.apply_restore_file(
+                owner, operation, index, &registration.receipt, effect, journal.clone(), dispatched,
+            )?);
         }
         let id = operation.to_owned();
         self.control(owner, move |t, s| {
-            s.finish_file_restore(&t.workspace, &id, results, &t.grant)
+            s.finish_file_restore(&t.workspace, &id, results, false, &t.grant)
         })
     }
     fn create_point(
         &self,
         owner: &mut impl Control,
-        params: &Value,
-        args: &Value,
+        point: &NamedPoint,
         leases: &mut Vec<String>,
         owners: &mut Vec<String>,
     ) -> Result<Value, KernelError> {
-        let parsed: KernelFileRecoveryParams = parse_file_params(params)?;
-        let (p, a) = (params.clone(), args.clone());
+        let request = point.clone();
         let paths = self.control(owner, move |t, s| {
-            s.prepare_named_point_metadata(&parse_file_params(&p)?, &a, &t.authorize(s)?)
+            s.prepare_named_point_metadata(&t.workspace, &t.root.root_id, &t.thread, &request, &t.authorize(s)?)
         })?;
         let files = if let Some(paths) = paths {
             let mut files = Vec::new();
             for path in paths {
                 let id = format!(
                     "point:{}:{}",
-                    parsed.operation_id.as_deref().unwrap(),
+                    point.operation,
                     hex::encode(Sha256::digest(path.as_bytes()))
                 );
                 if !self.lease(owner, &path, &id)? {
@@ -586,20 +698,30 @@ impl Task {
                     serde_json::from_str(captured["stateJson"].as_str().ok_or_else(|| {
                         KernelError::Storage("Point capture omitted state".into())
                     })?)?;
-                let refs=state["objectHash"].as_str().map(|hash|vec![json!({"slot":"target","objectHash":hash,"ownerId":captured["ownerId"]})]).unwrap_or_default();
+                let hash = state["objectHash"].as_str();
+                let refs = hash.map(|hash| vec![json!({"slot":"target","objectHash":hash,"ownerId":captured["ownerId"]})]).unwrap_or_default();
                 let (path_key,observed)=(path.clone(),state.clone());
                 let format=self.control(owner,move |t,s|s.restore_text_metadata(&t.authorize(s)?,&t.root.root_id,&path_key,&observed,&observed,None,t.mode))?;
-                let mut file=json!({"path":path,"targetJson":state.to_string(),"references":refs});
-                if let Some(format)=format.get("safety"){file["textFormat"]=format.clone();}
-                files.push(file);
+                let target_json = state.to_string();
+                let mut receipt = json!({"path":path,"targetJson":target_json,"references":refs});
+                if let Some(format) = format.safety { receipt["textFormat"] = json!(format); }
+                files.push(RecoveryFileRegistration {
+                    file: KernelRecoveryOperationFile {
+                        path, target_json: Some(target_json), expected_json: None, safety_json: None, phase: None,
+                        references: Some(hash.map(|hash| vec![KernelRecoveryReference {
+                            slot: "target".into(), object_hash: hash.into(), owner_id: captured["ownerId"].as_str().map(str::to_owned),
+                        }]).unwrap_or_default()),
+                    },
+                    receipt,
+                });
             }
             Some(files)
         } else {
             None
         };
-        let a = args.clone();
+        let point = point.clone();
         self.control(owner, move |t, s| {
-            s.commit_named_point_metadata(&parsed, &a, files, &t.authorize(s)?)
+            s.commit_named_point_metadata(&t.workspace, &t.root.root_id, &t.thread, &point, files, &t.authorize(s)?)
         })
     }
     fn run_with(
@@ -627,10 +749,10 @@ impl Task {
                 Action::Restore { operation, args } => {
                     self.restore(owner, operation, args, &mut leases, &mut owners, dispatched)
                 }
-                Action::Reconcile { operation } => self.reconcile(owner, operation, false),
+                Action::Reconcile { operation } => self.reconcile(owner, operation, RestoreInspection::Observe),
                 Action::Points(args) => {
                     if let Some(operation) = &args.operation {
-                        self.reconcile(owner, operation, false)
+                        self.reconcile(owner, operation, RestoreInspection::Observe)
                     } else {
                         let args = args.clone();
                         self.control(owner, move |t, s| {
@@ -645,8 +767,8 @@ impl Task {
                         })
                     }
                 }
-                Action::CreatePoint { params, args } => {
-                    self.create_point(owner, params, args, &mut leases, &mut owners)
+                Action::CreatePoint(point) => {
+                    self.create_point(owner, point, &mut leases, &mut owners)
                 }
                 Action::RestoreReceipt { operation, args } => {
                     let (id, a) = (operation.clone(), args.clone());
@@ -661,7 +783,7 @@ impl Task {
                             None,
                         )
                     })?;
-                    let result = self.reconcile(owner, operation, false)?;
+                    let result = self.reconcile(owner, operation, RestoreInspection::SettleReceipt)?;
                     let (id, a) = (operation.clone(), args.clone());
                     self.control(owner, move |t, s| {
                         Ok(serde_json::to_value(s.file_restore_receipt_metadata(
@@ -696,9 +818,8 @@ impl Task {
                     }
                     let id = operation.clone();
                     let inspectable = self.control(owner, move |_, s| {
-                        let row = s.operation_get(&json!({"operationId":id}))?;
-                        Ok(row["state"] == "started"
-                            && row["result"]["intent"]["__nativeRequestHash"].is_string())
+                        let Some(row) = s.stored_operation(&id)?.filter(|row| row.state == "started") else { return Ok(false) };
+                        Ok(row.file()?.is_some_and(|file| file.journal().hash().is_some()))
                     })?;
                     if !inspectable {
                         return Ok(Value::Null);
@@ -767,6 +888,8 @@ impl Storage {
                 "Recovery journal belongs to a different conversation".into(),
             ));
         }
+        require_capability(grant, action.method())?;
+        Self::require_recovery_file_scope(grant, workspace, thread)?;
         let admitted=self.admitted_file_root(root, grant)?;
         if let Action::Points(args)=&mut action {
             if let Some(paths)=&mut args.paths {
@@ -791,6 +914,7 @@ impl Storage {
             anchor: anchor.cloned(),
             mode,
             grant: grant.clone(),
+            authority: self.file_authorities.retain(grant)?,
             cancellation,
             live_root: None,
         };

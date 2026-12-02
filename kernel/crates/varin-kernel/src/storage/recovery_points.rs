@@ -38,6 +38,15 @@ pub(crate) struct FileRestoreArgs {
     pub blocked_paths: Option<BTreeMap<String, String>>,
 }
 
+fn same_restore_selection(stored: &Value, args: &FileRestoreArgs) -> Result<bool, KernelError> {
+    let mut previous = stored.clone();
+    let mut current = serde_json::to_value(args)?;
+    for value in [&mut previous, &mut current] {
+        if let Some(fields) = value.as_object_mut() { fields.remove("blockedPaths"); }
+    }
+    Ok(previous == current)
+}
+
 #[derive(Clone)]
 struct Change {
     checkpoint: String,
@@ -60,13 +69,13 @@ fn round_ref(run: &str) -> String {
 impl Storage {
     pub(crate) fn recovery_statistics(
         &self,
-        input: &Value,
+        workspace: &str,
         grant: &Grant,
     ) -> Result<Value, KernelError> {
-        let workspace = self.recovery_workspace(input, &grant.grant_id)?;
+        Self::require_recovery_workspace(grant, workspace)?;
         let mut retained = BTreeMap::new();
         let mut statement = self.conn.prepare("SELECT hash,byte_length FROM blobs WHERE hash IN (SELECT DISTINCT object_hash FROM recovery_refs WHERE workspace_id=?1)")?;
-        for row in statement.query_map([&workspace], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))? {
+        for row in statement.query_map([workspace], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))? {
             let (hash, length) = row?;
             let length = u64::try_from(length).map_err(|_| KernelError::Storage("Invalid retained content length".into()))?;
             if super::file_content::is_range(&hash) {
@@ -81,6 +90,7 @@ impl Storage {
             .ok_or_else(|| KernelError::Storage("Retained content size overflow".into()))?;
         Ok(json!({"objectCount":retained.len(),"byteLength":bytes,"scope":"workspace"}))
     }
+    #[cfg(test)]
     pub(crate) fn dispatch_file_recovery(
         &mut self,
         method: &str,
@@ -127,8 +137,8 @@ impl Storage {
                 grant,
                 &mut false,
             ),
-            "recovery.point.create" => self.create_named_file_point(&params, &args, grant),
-            "recovery.point.release" => self.release_file_point(&params, &args, grant),
+            "recovery.point.create" => self.create_named_file_point(&params, grant),
+            "recovery.point.release" => self.release_file_point(&params, grant),
             _ => Err(KernelError::Protocol("Unknown file recovery method".into())),
         }
     }
@@ -208,41 +218,23 @@ impl Storage {
         Ok(targets)
     }
 
-    fn create_named_file_point(&mut self,params:&KernelFileRecoveryParams,args:&Value,grant:&Grant)->Result<Value,KernelError>{
-        let input=serde_json::to_value(args)?;
+    #[cfg(test)]
+    fn create_named_file_point(&mut self,params:&KernelFileRecoveryParams,grant:&Grant)->Result<Value,KernelError>{
+        use super::recovery_file_tasks::{Action, NamedPoint};
         let task=self.prepare_recovery_file_task(&params.workspace_id,&params.root_id,&params.thread_id,
-            super::recovery_file_tasks::Action::CreatePoint{params:json!({"workspaceId":params.workspace_id,"rootId":params.root_id,"threadId":params.thread_id,
-                "operationId":params.operation_id,"sourceRunId":params.source_run_id,"arguments":input}),args:args.clone()},None,
+            Action::CreatePoint(NamedPoint::from_params(params)?),None,
             varin_runtime::SourceMode::LiveRoot,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
         task.run_local(self,&mut false)
     }
-    pub(super) fn prepare_named_point_metadata(&self,params:&KernelFileRecoveryParams,args:&Value,grant:&Grant)->Result<Option<Vec<String>>,KernelError>{
-        let workspace = &params.workspace_id;
-        let root = &params.root_id;
-        let thread = &params.thread_id;
-        let operation = params
-            .operation_id
-            .as_deref()
-            .ok_or_else(|| KernelError::Operation("Point operation is required".into()))?;
-        let source = params
-            .source_run_id
-            .as_deref()
-            .ok_or_else(|| KernelError::Operation("Point source is required".into()))?;
-        let name = args["name"]
-            .as_str()
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| KernelError::Operation("Point name is required".into()))?;
+    pub(super) fn prepare_named_point_metadata(&self,workspace:&str,root:&str,thread:&str,point:&super::recovery_file_tasks::NamedPoint,grant:&Grant)->Result<Option<Vec<String>>,KernelError>{
         let changes = self.point_changes(workspace, root, thread, grant)?;
-        let existing = self.recovery_operation_get(
-            &json!({"workspaceId":workspace,"operationId":operation}),
-            &grant.grant_id,
-        )?;
+        let existing = self.recovery_operation_get(workspace, &point.operation, grant)?;
         if !existing.is_null()
             && (existing["kind"] != "file-point"
-                || existing["threadId"] != *thread
-                || existing["data"]["rootId"] != *root
-                || existing["data"]["name"] != name
-                || existing["data"]["sourceRunId"] != source)
+                || existing["threadId"] != thread
+                || existing["data"]["rootId"] != root
+                || existing["data"]["name"] != point.name
+                || existing["data"]["sourceRunId"] != point.source_run)
         {
             return Err(KernelError::Operation(
                 "Named point operation changed".into(),
@@ -250,42 +242,42 @@ impl Storage {
         }
         Ok(existing.is_null().then(||changes.iter().map(|change|change.path.clone()).collect::<BTreeSet<_>>().into_iter().collect()))
     }
-    pub(super) fn commit_named_point_metadata(&mut self,params:&KernelFileRecoveryParams,args:&Value,files:Option<Vec<Value>>,grant:&Grant)->Result<Value,KernelError>{
-        let (workspace,root,thread)=(&params.workspace_id,&params.root_id,&params.thread_id);
-        let operation=params.operation_id.as_deref().ok_or_else(||KernelError::Operation("Point operation is required".into()))?;
-        let source=params.source_run_id.as_deref().ok_or_else(||KernelError::Operation("Point source is required".into()))?;
-        let name=args["name"].as_str().ok_or_else(||KernelError::Operation("Point name is required".into()))?;
+    pub(super) fn commit_named_point_metadata(&mut self,workspace:&str,root:&str,thread:&str,point:&super::recovery_file_tasks::NamedPoint,files:Option<Vec<super::recovery::RecoveryFileRegistration>>,grant:&Grant)->Result<Value,KernelError>{
+        let (operation, source, name) = (&point.operation, &point.source_run, &point.name);
         if let Some(files)=files {
-            let formats:serde_json::Map<String,Value>=files.iter().filter_map(|file|Some((file["path"].as_str()?.into(),file.get("textFormat")?.clone()))).collect();
-            self.recovery_operation_create(&json!({"operationId":operation,"workspaceId":workspace,"threadId":thread,"kind":"file-point","state":"planned",
-                "dataJson":json!({"rootId":root,"sourceRunId":source,"name":name,"textFormats":formats}).to_string(),"files":files}),&grant.grant_id)?;
+            let formats:serde_json::Map<String,Value>=files.iter().filter_map(|file|Some((file.file.path.clone(),file.receipt.get("textFormat")?.clone()))).collect();
+            self.create_local_recovery_operation(super::recovery::LocalRecoveryOperation {
+                workspace, operation, thread, kind: "file-point", state: "planned",
+                data: json!({"rootId":root,"sourceRunId":source,"name":name,"textFormats":formats}), files: &files,
+            }, grant)?;
         }
-        let checkpoint=self.recovery_checkpoint_create(&json!({"workspaceId":workspace,"operationId":format!("point-label:{operation}"),"label":name}),&grant.grant_id)?;
+        let checkpoint = self.create_local_recovery_checkpoint(workspace, format!("point-label:{operation}"), name, grant)?;
         self.conn.execute(
             "UPDATE recovery_checkpoints SET execution_id=?3 WHERE workspace_id=?1 AND id=?2",
             params![workspace, checkpoint["id"].as_str(), operation],
         )?;
-        let row = self.recovery_operation_get(
-            &json!({"workspaceId":workspace,"operationId":operation}),
-            &grant.grant_id,
-        )?;
+        let row = self.recovery_operation_get(workspace, operation, grant)?;
         if row["state"] != "complete" {
-            self.recovery_operation_complete(&json!({"workspaceId":workspace,"operationId":operation,"expectedRevision":row["revision"],"state":"complete","resultJson":json!({"checkpointId":checkpoint["id"]}).to_string()}),&grant.grant_id)?;
+            let revision = row["revision"].as_i64()
+                .ok_or_else(|| KernelError::Storage("recovery operation revision is missing".into()))?;
+            self.complete_local_recovery_operation(workspace, operation, revision, "complete", &json!({"checkpointId":checkpoint["id"]}), grant)?;
         }
         Ok(json!({"points":self.named_file_points(workspace,root,thread,grant)?}))
     }
 
-    fn release_file_point(
+    pub(crate) fn release_file_point(
         &mut self,
         params: &KernelFileRecoveryParams,
-        args: &Value,
         grant: &Grant,
     ) -> Result<Value, KernelError> {
         let workspace = &params.workspace_id;
         let root = &params.root_id;
         let thread = &params.thread_id;
-        let point = args["point"]
-            .as_str()
+        if let Some(operation) = params.operation_id.as_deref() {
+            self.recovery_operation_owner(workspace, operation, grant)?;
+        }
+        let point = params.arguments.get("point")
+            .and_then(Value::as_str)
             .ok_or_else(|| KernelError::Operation("Recovery point is required".into()))?;
         let changes = self.point_changes(workspace, root, thread, grant)?;
         let named = self.named_file_points(workspace, root, thread, grant)?;
@@ -297,10 +289,7 @@ impl Storage {
                     "DELETE FROM recovery_checkpoints WHERE workspace_id=?1 AND execution_id=?2",
                     params![workspace, id],
                 )?;
-                self.recovery_operation_release(
-                    &json!({"workspaceId":workspace,"operationId":id}),
-                    &grant.grant_id,
-                )
+                self.release_local_recovery_operation(workspace, id, grant)
             })();
             match result {
                 Ok(_) => self.conn.execute_batch("COMMIT")?,
@@ -327,9 +316,10 @@ impl Storage {
         let run = &selected[0].run;
         // Removing a point hides it immediately. Shared journal records remain until
         // older retained points no longer need their expected states and new paths.
-        self.recovery_operation_create(&json!({"workspaceId":workspace,"operationId":format!("release-point:{root}:{thread}:{run}"),
-            "threadId":thread,"kind":"file-point-release","state":"complete",
-            "dataJson":json!({"rootId":root,"runId":run}).to_string(),"files":[]}),&grant.grant_id)?;
+        self.create_local_recovery_operation(super::recovery::LocalRecoveryOperation {
+            workspace, operation: &format!("release-point:{root}:{thread}:{run}"), thread,
+            kind: "file-point-release", state: "complete", data: json!({"rootId":root,"runId":run}), files: &[],
+        }, grant)?;
         self.prune_released_file_points(workspace, root, thread, grant)
     }
 
@@ -427,10 +417,7 @@ impl Storage {
         thread: &str,
         grant: &Grant,
     ) -> Result<Vec<Change>, KernelError> {
-        self.recovery_workspace(
-            &json!({"workspaceId":workspace,"threadId":thread}),
-            &grant.grant_id,
-        )?;
+        Self::require_recovery_file_scope(grant, workspace, thread)?;
         self.admitted_file_root(root, grant)?;
         let mut query = self.conn.prepare(
             "SELECT c.sequence,t.run_id,d.path,d.before_json,d.after_json,c.created_at,t.status,json_extract(t.file_target_json,'$.runId'),c.id,d.mutation_id
@@ -560,10 +547,7 @@ impl Storage {
             return self.reconcile_file_restore(workspace, root, thread, operation, grant);
         }
         if args.operations == Some(true) {
-            self.recovery_workspace(
-                &json!({"workspaceId":workspace,"threadId":thread}),
-                &grant.grant_id,
-            )?;
+            Self::require_recovery_file_scope(grant, workspace, thread)?;
             self.admitted_file_root(root, grant)?;
             let cursor = args.cursor.unwrap_or(0);
             let limit = args.limit.unwrap_or(20);
@@ -750,11 +734,13 @@ impl Storage {
             KernelError::Operation("Original file journal source is unavailable".into())
         })?;
         let target: Value = serde_json::from_str(&target)?;
-        let conversation: Value = serde_json::from_str(&conversation)?;
+        let conversation: varin_runtime::RecoveryConversation = serde_json::from_str(&conversation)?;
         let execution = format!("restore:{operation}");
-        let turn=self.recovery_turn_start(&json!({"operationId":format!("restore-turn:{operation}"),"workspaceId":workspace,
-            "executionId":execution,"runId":execution,"conversation":conversation,"fileTarget":target,"userEntryId":operation,
-            "workerId":"user","runtimeGeneration":0,"activeWriterScopes":[],"provenance":"caused-by"}),&grant.grant_id)?;
+        let turn = self.start_local_recovery_turn(super::recovery::LocalRecoveryTurn {
+            operation: format!("restore-turn:{operation}"), workspace, execution: &execution,
+            conversation: &conversation, file_target: &target, run: Some(&execution),
+            entry: operation, worker: "user", generation: Some(0),
+        }, grant)?;
         self.conn.execute(
             "UPDATE recovery_checkpoints SET source='restore' WHERE workspace_id=?1 AND id=?2",
             params![workspace, turn["checkpointId"].as_str()],
@@ -772,13 +758,11 @@ impl Storage {
     }
     pub(super) fn prepare_restore_metadata(&mut self,workspace:&str,root:&str,thread:&str,operation:&str,args:&FileRestoreArgs,
         anchor:Option<&JournalAnchor>,grant:&Grant)->Result<super::recovery_file_tasks::RestorePlan,KernelError>{
-        if args.point.is_some() == args.undo.is_some() {
+        if args.point.is_some() && args.undo.is_some() {
             return Err(KernelError::Operation("Provide point or undo".into()));
         }
-        self.recovery_workspace(
-            &json!({"workspaceId":workspace,"threadId":thread}),
-            &grant.grant_id,
-        )?;
+        let resume = args.point.is_none() && args.undo.is_none();
+        Self::require_recovery_file_scope(grant, workspace, thread)?;
         let admitted = self.admitted_file_root(root, grant)?;
         for path in args
             .paths
@@ -789,15 +773,13 @@ impl Storage {
             let canonical=super::file_resources::resource_path(&admitted,path,grant,true)?;
             if !path_allowed(grant,&canonical){return Err(KernelError::Authorization("Restore path is outside grant scope".into()));}
         }
-        let original = self.recovery_operation_get(
-            &json!({"workspaceId":workspace,"operationId":operation}),
-            &grant.grant_id,
-        )?;
+        let original = self.recovery_operation_get(workspace, operation, grant)?;
         if !original.is_null() {
             if original["kind"] != "file-restore"
                 || original["threadId"] != thread
                 || original["data"]["rootId"] != root
-                || original["data"]["arguments"] != serde_json::to_value(args)?
+                || (!resume && !same_restore_selection(&original["data"]["arguments"], args)?)
+                || (resume && (args.paths.is_some() || args.overwrite_paths.is_some()))
             {
                 return Err(KernelError::Operation(
                     "Restore operation identity changed".into(),
@@ -806,7 +788,10 @@ impl Storage {
             if original["state"] == "complete" {
                 return Ok(super::recovery_file_tasks::RestorePlan::Ready(original["result"].clone()));
             }
-            return Ok(super::recovery_file_tasks::RestorePlan::Existing);
+            return Ok(super::recovery_file_tasks::RestorePlan::Existing(original));
+        }
+        if resume {
+            return Err(KernelError::Operation("The original restore plan is unavailable".into()));
         }
         let targets = if let Some(undo) = &args.undo {
             let old = self.read_recovery_operation(workspace, undo, None)?;
@@ -865,6 +850,7 @@ impl Storage {
         workspace: &str,
         operation: &str,
         files: Vec<Value>,
+        resumable: bool,
         grant: &Grant,
     ) -> Result<Value, KernelError> {
         let applied = files
@@ -880,10 +866,8 @@ impl Storage {
         let pending = files.iter().any(|f| f["status"] == "pending");
         let mut result = json!({"operationId":operation,"status":if pending {"pending"} else if conflicts.is_empty() {"applied"} else if applied.is_empty() {"failed"} else {"partial"},
             "appliedPaths":applied,"conflictPaths":conflicts,"files":files});
-        let row = self.recovery_operation_get(
-            &json!({"workspaceId":workspace,"operationId":operation}),
-            &grant.grant_id,
-        )?;
+        if resumable { result["resumable"] = json!(true); }
+        let row = self.recovery_operation_get(workspace, operation, grant)?;
         if let Some(point) = row["data"]["arguments"]["point"].as_str() {
             result["point"] = json!(match (
                 point.strip_prefix("current:"),
@@ -898,14 +882,20 @@ impl Storage {
         if let Some(undo) = row["data"]["arguments"]["undo"].as_str() {
             result["undoOf"] = json!(undo);
         }
+        if pending && row["result"] == result {
+            return Ok(result);
+        }
         if !pending && row["data"]["journal"]["synthetic"] == true {
             let execution = row["data"]["journal"]["executionId"].as_str().unwrap();
             if let Some(turn) = self.recovery_turn_value(workspace, execution)? {
-                self.recovery_turn_settle(&json!({"operationId":format!("restore-settle:{operation}"),"workspaceId":workspace,"executionId":execution,
-                    "expectedRevision":turn["revision"],"status":"ready","observedResourceIds":[],"unrecordedResourceIds":[],"activeWriterScopes":[],"provenance":"caused-by"}),&grant.grant_id)?;
+                let revision = turn["revision"].as_i64()
+                    .ok_or_else(|| KernelError::Storage("recovery turn revision is missing".into()))?;
+                self.settle_local_recovery_turn(workspace, execution, format!("restore-settle:{operation}"), revision, grant)?;
             }
         }
-        self.recovery_operation_complete(&json!({"workspaceId":workspace,"operationId":operation,"expectedRevision":row["revision"],"state":if pending {"applying-files"} else {"complete"},"resultJson":result.to_string()}),&grant.grant_id)?;
+        let revision = row["revision"].as_i64()
+            .ok_or_else(|| KernelError::Storage("recovery operation revision is missing".into()))?;
+        self.complete_local_recovery_operation(workspace, operation, revision, if pending {"applying-files"} else {"complete"}, &result, grant)?;
         Ok(result)
     }
 
@@ -925,10 +915,7 @@ impl Storage {
         grant: &Grant,
         result: Option<Value>,
     ) -> Result<Option<varin_runtime::ExternalReceipt>, KernelError> {
-        let row = self.recovery_operation_get(
-            &json!({"workspaceId":workspace,"operationId":operation}),
-            &grant.grant_id,
-        )?;
+        let row = self.recovery_operation_get(workspace, operation, grant)?;
         if row.is_null() {
             return Ok(None);
         }
@@ -1085,6 +1072,71 @@ mod tests {
     }
 
     #[test]
+    fn retrying_an_interrupted_restore_continues_only_its_unstarted_files() {
+        use crate::protocol_generated::{KernelRecoveryOperationFile, KernelRecoveryReference};
+        use crate::storage::recovery::{LocalRecoveryOperation, RecoveryFileRegistration};
+        use crate::storage::recovery_file_tasks::RestorePlan;
+        let mut f = Fixture::new();
+        for path in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(f.workspace.join(path), "before").unwrap();
+            f.write(path, "after");
+        }
+        let operation = "interrupted-restore";
+        let args = FileRestoreArgs { point: Some("current:before".into()), undo: None, paths: None, overwrite_paths: None, blocked_paths: None };
+        let RestorePlan::Targets(targets) = f.storage.prepare_restore_metadata(
+            "workspace", &f.root_id, "thread", operation, &args, Some(&f.anchor), &f.grant,
+        ).unwrap() else { panic!("new restore has a file plan") };
+        let files = targets.into_iter().map(|(path, (before, target, _))| {
+            let references = [("expected", &before), ("target", &target), ("safety", &before)].map(|(slot, state)| {
+                KernelRecoveryReference { slot: slot.into(), object_hash: state["objectHash"].as_str().unwrap().into(), owner_id: None }
+            });
+            RecoveryFileRegistration {
+                receipt: json!({"path":path, "expectedJson":before.to_string(), "targetJson":target.to_string(), "safetyJson":before.to_string()}),
+                file: KernelRecoveryOperationFile {
+                    path, expected_json: Some(before.to_string()), target_json: Some(target.to_string()),
+                    safety_json: Some(before.to_string()), phase: None, references: Some(references.to_vec()),
+                },
+            }
+        }).collect::<Vec<_>>();
+        let journal = f.storage.restore_journal(
+            "workspace", &f.root_id, "thread", operation, Some(&f.anchor), varin_runtime::SourceMode::LiveRoot, &f.grant,
+        ).unwrap();
+        f.storage.create_local_recovery_operation(LocalRecoveryOperation {
+            workspace: "workspace", operation, thread: "thread", kind: "file-restore", state: "applying",
+            data: json!({"rootId":f.root_id,"runId":f.grant.run_id,"arguments":args,"files":[],"journal":journal}),
+            files: &files,
+        }, &f.grant).unwrap();
+        // The first file had a committed receipt before the worker stopped.
+        let first = format!("{operation}:file:0");
+        f.storage.operation_begin(&first, "file.apply", "original").unwrap();
+        f.storage.record_operation_workspace(&first, Some("workspace")).unwrap();
+        f.storage.operation_finish(&first, &json!({"status":"applied","stateJson":files[0].file.target_json})).unwrap();
+        fs::write(f.workspace.join("a.txt"), "changed after its receipt").unwrap();
+        fs::write(f.workspace.join("c.txt"), "changed while stopped").unwrap();
+
+        let observed = f.storage.reconcile_file_restore("workspace", &f.root_id, "thread", operation, &f.grant).unwrap();
+        assert_eq!(observed["status"], "pending");
+        assert_eq!(observed["resumable"], true);
+        assert_eq!(fs::read_to_string(f.workspace.join("b.txt")).unwrap(), "after");
+        let mut resume = FileRestoreArgs { point: None, undo: None, paths: None, overwrite_paths: None,
+            blocked_paths: Some(BTreeMap::from([("b.txt".into(), "unsaved draft".into())])) };
+        let deferred = f.storage.restore_recorded_files("workspace", &f.root_id, "thread", operation, &resume,
+            None, varin_runtime::SourceMode::LiveRoot, &f.grant, &mut false).unwrap();
+        assert_eq!(deferred["resumable"], true);
+        assert_eq!(fs::read_to_string(f.workspace.join("b.txt")).unwrap(), "after");
+        resume.blocked_paths = None;
+        let result = f.storage.restore_recorded_files("workspace", &f.root_id, "thread", operation, &resume,
+            None, varin_runtime::SourceMode::LiveRoot, &f.grant, &mut false).unwrap();
+        assert_eq!(result["status"], "partial", "{result}");
+        assert_eq!(result["appliedPaths"], json!(["a.txt", "b.txt"]));
+        assert_eq!(result["conflictPaths"], json!(["c.txt"]));
+        assert_eq!(fs::read_to_string(f.workspace.join("a.txt")).unwrap(), "changed after its receipt");
+        assert_eq!(fs::read_to_string(f.workspace.join("b.txt")).unwrap(), "before");
+        assert_eq!(fs::read_to_string(f.workspace.join("c.txt")).unwrap(), "changed while stopped");
+        f.close();
+    }
+
+    #[test]
     fn round_restore_spans_input_checkpoints_and_can_be_undone() {
         let mut f = Fixture::new();
         fs::write(f.workspace.join("a.txt"), "A").unwrap();
@@ -1181,7 +1233,7 @@ mod tests {
         let params:KernelFileRecoveryParams=serde_json::from_value(json!({"workspaceId":"workspace","rootId":f.root_id,"threadId":"thread","sourceRunId":"run","operationId":"named","arguments":{"name":"Before the next change"}})).unwrap();
         let point = f
             .storage
-            .create_named_file_point(&params, &json!({"name":"Before the next change"}), &f.grant)
+            .create_named_file_point(&params, &f.grant)
             .unwrap()["points"][0]["id"]
             .as_str()
             .unwrap()
@@ -1236,11 +1288,14 @@ mod tests {
             .recovery_turn_value("workspace", &f.anchor.execution_id)
             .unwrap()
             .unwrap();
-        f.storage.recovery_turn_settle(&json!({"operationId":"settle","workspaceId":"workspace","executionId":f.anchor.execution_id,
-            "expectedRevision":turn["revision"],"status":"ready","observedResourceIds":[],"unrecordedResourceIds":[],"activeWriterScopes":[],"provenance":"caused-by"}),&f.grant.grant_id).unwrap();
+        f.storage.settle_local_recovery_turn(
+            "workspace", &f.anchor.execution_id, "settle".into(), turn["revision"].as_i64().unwrap(), &f.grant,
+        ).unwrap();
+        let mut release_params = params.clone();
+        release_params.arguments.insert("point".into(), json!(round_ref("run")));
         assert_eq!(
             f.storage
-                .release_file_point(&params, &json!({"point":round_ref("run")}), &f.grant)
+                .release_file_point(&release_params, &f.grant)
                 .unwrap()["released"],
             true
         );
@@ -1262,9 +1317,10 @@ mod tests {
             .point_changes("workspace", &f.root_id, "thread", &f.grant)
             .unwrap()
             .is_empty());
+        release_params.arguments.insert("point".into(), json!(point));
         assert_eq!(
             f.storage
-                .release_file_point(&params, &json!({"point":point}), &f.grant)
+                .release_file_point(&release_params, &f.grant)
                 .unwrap()["released"],
             true
         );
@@ -1297,10 +1353,12 @@ mod tests {
             .unwrap();
         let target = serde_json::to_value(target).unwrap();
         let expected: Value = serde_json::from_str(before["stateJson"].as_str().unwrap()).unwrap();
-        f.storage.recovery_operation_create(&json!({"workspaceId":"workspace","operationId":"integration-parent","threadId":"thread","runId":"run","kind":"integration","state":"applying",
+        let original = json!({"workspaceId":"workspace","operationId":"integration-parent","threadId":"thread","runId":"run","kind":"integration","state":"applying",
             "dataJson":json!({"operationBinding":{"parentRunId":"run","parentThreadId":"thread","parentBranchId":"main","journal":f.anchor,"target":{"mode":"live_root"}}}).to_string(),
             "files":[{"path":"a.txt","expectedJson":expected.to_string(),"targetJson":target.to_string(),"safetyJson":expected.to_string(),
-                "references":[{"slot":"before","objectHash":expected["objectHash"],"ownerId":before["ownerId"]},{"slot":"target","objectHash":target["objectHash"]}]}]}),&f.grant.grant_id).unwrap();
+                "references":[{"slot":"before","objectHash":expected["objectHash"],"ownerId":before["ownerId"]},{"slot":"target","objectHash":target["objectHash"]}]}]});
+        crate::storage::recovery::RecoveryTransition::decode("recovery.operation.create", &original).unwrap().unwrap()
+            .execute(&mut f.storage, &f.grant, original).unwrap();
         let applied=f.storage.file_apply(&json!({"workspaceId":"workspace","rootId":f.root_id,"operationId":"integration-file","reservationOperationId":"integration-parent","path":"a.txt",
             "leaseId":lease,"expectedJson":expected.to_string(),"targetJson":target.to_string(),"recordId":"operation-file:integration-parent:a.txt","slot":"target"}),&f.grant).unwrap();
         assert_eq!(applied["status"], "applied");

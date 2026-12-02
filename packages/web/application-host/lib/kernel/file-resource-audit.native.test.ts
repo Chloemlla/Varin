@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, it as vitestIt } from "vitest";
+import { afterEach, it as vitestIt, vi } from "vitest";
 import { createDocumentAuthorityHarness } from "../documents/contract-fixtures.js";
 import { KernelRecoveryContentStore, KernelRecoveryStore } from "./kernel-recovery-store.js";
 import { KernelFileResourceBackend } from "./file-resource-backend.js";
@@ -125,6 +125,35 @@ it("audit: retrying a remove after terminal loss never deletes newly created use
   await fs.writeFile(target, "new user edit");
   await f.client.fileRemove(request).catch(() => undefined);
   assert.equal(await fs.readFile(target, "utf8"), "new user edit");
+});
+
+it("audit: interrupted document rename reconciles its own move without reading or overwriting the recreated source", async () => {
+  const f = await fixture({ VARIN_KERNEL_FAIL_OPERATION_FINISH: "1" });
+  const fromPath = "original.txt";
+  const toPath = "nested/renamed.txt";
+  const from = path.join(f.workspace, fromPath);
+  const to = path.join(f.workspace, toPath);
+  const content = "document before a lost receipt";
+  await fs.writeFile(from, content);
+  const expectedRevision = "d1_" + createHash("sha256").update(content).digest("base64url");
+  const request = { operationId: "document-rename-lost-terminal", fromPath, toPath, expectedRevision, targetMustBeMissing: true };
+  const lease = { leaseId: "document-move", resources: [{ path: fromPath, scope: "subtree" as const }, { path: toPath, scope: "subtree" as const }] };
+  await f.client.fileLeaseAcquire({ ...f.address, ...lease });
+  await assert.rejects(f.client.fileRename({ ...f.address, ...request, leaseId: lease.leaseId }), /finish failure/i);
+  assert.equal(await fs.readFile(to, "utf8"), content);
+  const resumed = await restart(f);
+  const root = await resumed.fileRootRegister({ workspaceId: "ws", executionWorkspaceId: "ws", canonicalRoot: f.workspace });
+  const address = { workspaceId: "ws", rootId: String(root.rootId) };
+  await resumed.fileLeaseAcquire({ ...address, ...lease });
+  const reconciled = await resumed.fileRename({ ...address, ...request, leaseId: lease.leaseId });
+  assert.equal(reconciled.status, "renamed");
+  assert.equal(reconciled.reconciled, true);
+  await fs.writeFile(from, "new user file");
+  const replay = await resumed.fileRename({ ...address, ...request, leaseId: lease.leaseId });
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.stateJson, reconciled.stateJson);
+  assert.equal(await fs.readFile(from, "utf8"), "new user file");
+  assert.equal(await fs.readFile(to, "utf8"), content);
 });
 
 it("audit: file apply cannot consume another grant's temporary object owner", async () => {
@@ -385,11 +414,12 @@ it("audit: a pending materialization retains its source root across branch delet
 
 it("audit: real Documents write, stale save, move and delete use the kernel Recovery gate", async () => {
   const f = await fixture();
+  const registerRoot = vi.spyOn(f.host, "fileRootRegister");
   let sourceReads = 0;
   const countedFs = new Proxy(fs, {
     get(target, prop, receiver) {
       if (prop === "readFile") return (...args: Parameters<typeof fs.readFile>) => {
-        if (String(args[0]).endsWith(`${path.sep}saved.txt`)) sourceReads += 1;
+        if (['saved.txt', 'moved.txt'].includes(path.basename(String(args[0])))) sourceReads += 1;
         return Reflect.apply(target.readFile, target, args) as ReturnType<typeof fs.readFile>;
       };
       return Reflect.get(target, prop, receiver);
@@ -414,19 +444,62 @@ it("audit: real Documents write, stale save, move and delete use the kernel Reco
     assert.equal(written.status, "written");
     if (written.status !== "written") throw new Error("expected a real disk write");
     sourceReads = 0;
-    const updated = await h.authority.write({ resource: h.resource("saved.txt"), token: h.token(), content: "edited", encoding: "utf-8", bom: false, expectedRevision: written.revision, operationId: "editor-update" });
+    registerRoot.mockClear();
+    const edit = { resource: h.resource("saved.txt"), token: h.token(), content: "edited\n".repeat(50_000), encoding: "utf-8", bom: false, expectedRevision: written.revision, operationId: "editor-update" };
+    const updated = await h.authority.write(edit);
     if (updated.status !== "written") throw new Error("expected a real disk update");
-    assert.equal(sourceReads, 1, "Host inspects and serializes the same baseline read");
-    assert.equal(await fs.readFile(path.join(h.workspaceRoot, "saved.txt"), "utf8"), "edited");
+    assert.equal(sourceReads, 0, "The kernel owns the successful save's baseline read");
+    assert.equal(registerRoot.mock.calls.length, 1);
+    assert.equal(await fs.readFile(path.join(h.workspaceRoot, "saved.txt"), "utf8"), edit.content);
+    assert.deepEqual(await h.authority.write(edit), updated, "A retry returns the original receipt");
     const stale = await h.authority.write({ resource: h.resource("saved.txt"), token: h.token(), content: "stale", encoding: "utf-8", bom: false, expectedRevision: null });
     assert.equal(stale.status, "conflict");
-    const moved = await h.authority.move({ from: h.resource("saved.txt"), to: h.resource("nested/moved.txt"), token: h.token(), expectedRevision: updated.revision, operationId: "editor-move" });
+    await fs.writeFile(path.join(h.workspaceRoot, "saved.txt"), "externally edited");
+    assert.equal((await h.authority.write(edit)).status, "conflict", "A replay never overwrites a subsequent edit");
+    assert.equal((await h.authority.write({ ...edit, operationId: "another-edit" })).status, "conflict");
+    assert.equal(await fs.readFile(path.join(h.workspaceRoot, "saved.txt"), "utf8"), "externally edited");
+    await fs.writeFile(path.join(h.workspaceRoot, "saved.txt"), edit.content);
+    sourceReads = 0;
+    registerRoot.mockClear();
+    const move = { from: h.resource("saved.txt"), to: h.resource("nested/moved.txt"), token: h.token(), expectedRevision: updated.revision, operationId: "editor-move" };
+    const moved = await h.authority.move(move);
     assert.equal(moved.status, "moved");
     if (moved.status !== "moved") throw new Error("expected a real disk rename");
-    assert.equal(await fs.readFile(path.join(h.workspaceRoot, "nested/moved.txt"), "utf8"), "edited");
-    const removed = await h.authority.delete({ resource: h.resource("nested/moved.txt"), token: h.token(), expectedRevision: moved.revision, operationId: "editor-delete" });
+    assert.equal(registerRoot.mock.calls.length, 1);
+    assert.equal(await fs.readFile(path.join(h.workspaceRoot, "nested/moved.txt"), "utf8"), edit.content);
+    assert.equal(moved.revision, updated.revision);
+    assert.equal(moved.byteLength, Buffer.byteLength(edit.content));
+    assert.deepEqual(await h.authority.move(move), moved);
+    assert.equal(sourceReads, 0, "Moving and replaying return the kernel receipt without reading the body in Host");
+    registerRoot.mockClear();
+    const remove = { resource: h.resource("nested/moved.txt"), token: h.token(), expectedRevision: moved.revision, operationId: "editor-delete" };
+    const removed = await h.authority.delete(remove);
     assert.equal(removed.status, "deleted");
+    assert.equal(registerRoot.mock.calls.length, 1);
     await assert.rejects(fs.stat(path.join(h.workspaceRoot, "nested/moved.txt")), { code: "ENOENT" });
+    const movedPath = path.join(h.workspaceRoot, "nested/moved.txt");
+    await fs.writeFile(movedPath, "replacement");
+    assert.equal((await h.authority.delete(remove)).status, "deleted");
+    assert.equal(await fs.readFile(movedPath, "utf8"), "replacement");
+    assert.equal(sourceReads, 0, "Deleting and replaying do not read the body in Host");
+    assert.equal((await h.authority.delete({ ...remove, operationId: "editor-delete-stale" })).status, "conflict");
+    await fs.writeFile(path.join(h.workspaceRoot, "saved.txt"), edit.content);
+    assert.equal((await h.authority.move({ ...move, operationId: "editor-move-occupied" })).status, "target-exists");
+    assert.equal(await fs.readFile(movedPath, "utf8"), "replacement");
+    const legacyPath = path.join(h.workspaceRoot, "legacy.txt");
+    const baseline = Buffer.from("bcd70d0ad2d20ab1fb0d", "hex");
+    await fs.writeFile(legacyPath, baseline);
+    const decoded = await f.host.textDecode({ bytes: baseline, encoding: "gbk" });
+    if (decoded.kind !== "text") throw new Error("expected a legacy encoding baseline");
+    const legacyEdit = { resource: h.resource("legacy.txt"), token: h.token(), content: "甲\n乙乙\n丙\n", encoding: "gbk", bom: false,
+      expectedRevision: "d1_" + createHash("sha256").update(baseline).digest("base64url"), sourceFormat: decoded.format,
+      edits: [{ start: 2, end: 3, text: "乙乙" }] };
+    assert.equal((await h.authority.write(legacyEdit)).status, "written");
+    const legacyBytes = await fs.readFile(legacyPath);
+    assert.deepEqual(legacyBytes, Buffer.from("bcd70d0ad2d2d2d20ab1fb0d", "hex"));
+    const revision = "d1_" + createHash("sha256").update(legacyBytes).digest("base64url");
+    await assert.rejects(h.authority.write({ ...legacyEdit, expectedRevision: revision, content: "🙂", edits: [{ start: 0, end: 7, text: "🙂" }] }), { code: "unrepresentable" });
+    assert.deepEqual(await fs.readFile(legacyPath), legacyBytes);
     let invoked = false;
     await h.authority.runResourceOperation(h.identity.workspaceId, [{ resourceId: "nested", scope: "exact" }], async () => {
       await assert.rejects(h.authority.runResourceOperation(h.identity.workspaceId, [{ resourceId: "nested", scope: "subtree" }], async () => { invoked = true; }), /scope|lease/i);

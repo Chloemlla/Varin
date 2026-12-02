@@ -501,6 +501,33 @@ describe("computer service (BC4)", () => {
     expect(order.lastIndexOf("release_input")).toBeGreaterThan(order.indexOf("type_text"));
   });
 
+  it('can retire after a desktop input release settles', async () => {
+    const release = deferred<DriverResponse>();
+    const enteredRelease = deferred();
+    let stopping = false;
+    const driver = makeDriver(async op => {
+      if (!stopping || op.tool !== 'release_input') return okResponse();
+      enteredRelease.resolve();
+      return release.promise;
+    });
+    const { service } = makeService(driver);
+    try {
+      await service.ensureLocal();
+      await service.listApps('local-console');
+      expect(await service.canRetire()).toBe(true);
+      stopping = true;
+      const pending = service.cancel('local-console');
+      await enteredRelease.promise;
+      expect(await service.canRetire()).toBe(false);
+      release.resolve(okResponse());
+      expect(await pending).toMatchObject({ released: true });
+      expect(await service.canRetire()).toBe(true);
+    } finally {
+      release.resolve(okResponse());
+      await service.dispose();
+    }
+  });
+
   it.each(['cancel-read', 'takeover-revoke', 'takeover-write', 'automation-cancel-read'] as const)(
     'physically stops the bound desktop before a blocked %s dependency', async mode => {
       const gate = deferred(), gateEntered = deferred(), actionStarted = deferred(), physicallyStopped = deferred();
@@ -1578,6 +1605,40 @@ describe("computer service (BC7 virtual machines)", () => {
     const stopped = await service.vmAction({ machineId: machine.id, action: "shutdown" });
     expect(stopped.state).toBe("shutoff");
     expect(calls.some(({ args }) => args[0] === "shutdown" && args[1] === machine.vm!.domainUuid)).toBe(true);
+  });
+
+  it("drains an admitted VM operation and its receipt before Computer shutdown completes", async () => {
+    const { exec } = libvirtFixture();
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const { service, kernel } = makeVmService(async (command, args, options) => {
+      if (args[2] === "define") {
+        enter();
+        await hold;
+      }
+      return exec(command, args, options);
+    });
+    const events: string[] = [];
+    const creation = service.createVm({ providerId: "hv1", name: "devbox" }).then(result => {
+      events.push("recorded");
+      return result;
+    });
+    await entered;
+    const shutdown = service.dispose().then(() => { events.push("stopped"); });
+    try {
+      await expect(service.listVms()).rejects.toThrow("Computer VM service is closed");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(events).toEqual([]);
+    } finally {
+      release();
+    }
+    const { machine } = await creation;
+    await shutdown;
+    expect(events).toEqual(["recorded", "stopped"]);
+    const record = await kernel.client.scoped().getRecord("__varin_computers__", `computer.machine:${machine.id}`);
+    expect(JSON.parse(record!.payloadJson).vm.steps.at(-1)).toMatchObject({ step: "define", status: "done" });
   });
 
   it("delete archives the record and only removes disks when asked", async () => {

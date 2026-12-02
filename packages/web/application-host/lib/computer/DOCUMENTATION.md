@@ -10,7 +10,9 @@
 | [`computer-actor.ts`](computer-actor.ts), [`computer-request.ts`](computer-request.ts), [`computer-records.ts`](computer-records.ts) | Work/execution refs, child request/decision orchestration, and `runtimeVersion: 5` desktop record codec |
 | [`action-receipt.ts`](action-receipt.ts), [`computer-evidence.ts`](computer-evidence.ts), [`computer-error.ts`](computer-error.ts), [`semantic-wait.ts`](semantic-wait.ts) | Typed action receipts, evidence journal, error classification, and `computer_await` sampling |
 | [`desktop-drivers.ts`](desktop-drivers.ts), [`driver-host.ts`](driver-host.ts), [`desktop-media.ts`](desktop-media.ts), [`desktop-artifact-files.ts`](desktop-artifact-files.ts) | Native helper pool, media decoding/frame streams, and registered desktop artifact downloads |
-| [`linux-desktop.ts`](linux-desktop.ts), [`vm-provider.ts`](vm-provider.ts), [`libvirt-provider.ts`](libvirt-provider.ts), [`vm-guest-*.ts`](vm-guest-connection.ts) | Managed Linux sessions and VM guest lifecycle/provisioning |
+| [`observations.ts`](observations.ts) | Retained observation lookup, screenshot identity, tree pagination, and native element release for the original desktop and execution |
+| [`input-release.ts`](input-release.ts) | Physical input release from the original helper and the lane drain receipt. A settled stop no longer keeps an idle Computer Node awake |
+| [`linux-desktop.ts`](linux-desktop.ts), [`vm-lifecycle.ts`](vm-lifecycle.ts), [`libvirt-provider.ts`](libvirt-provider.ts), [`vm-guest-*.ts`](vm-guest-connection.ts) | Managed Linux sessions, serialized VM operations, and VM guest provisioning and reconciliation |
 | [`computer-routes.ts`](computer-routes.ts) | Authenticated `/api/computers/*` routes (viewer streams, desktop stop, remote peer dispatch, artifact download) |
 
 Thread-scoped UI routes (`/api/threads/computer/state`, `/decide`, `/stop`) are served through [`../kernel/thread-routes.ts`](../kernel/thread-routes.ts) and [`../kernel/computer-runtime.ts`](../kernel/computer-runtime.ts). Platform driver build/signing details live in [`packages/computer-driver/README.md`](../../../../computer-driver/README.md).
@@ -35,7 +37,7 @@ Thread-scoped UI routes (`/api/threads/computer/state`, `/decide`, `/stop`) are 
   - `computer_control` awaits control reservation before returning state; upgrading a root's observation to control invalidates the old read epoch and requires a fresh scene read by the current controller to clear any handback fence.
   - `computer_put` returns stored managed-home revisions; `computer_install` preserves per-package results; `computer_prepare` and `computer_desktop_lifecycle` acquire control, invalidate old observations/queued input, and wait for actual helper exit (remote stop returns exact reset assignment IDs for the calling peer).
   - Browser screenshot data URLs decode into typed media parts. The evidence journal records work/Run provenance without typed text, expressions, credentialed URLs, or file bytes.
-  - `computer_environment` reports frozen Run placement only; service forwarding belongs to [`environment_forward`](../harness/DOCUMENTATION.md#service-forward-ownership).
+  - `computer_environment` reports frozen Run placement only; service forwarding belongs to [`environment_forward`](../HOST-SERVICES.md#service-forward-ownership).
   - `computer_artifact` registers `computer.artifact` records under local Thread/Bot scope (peer ops never register foreign Threads locally); downloads verify byte length and SHA-256 against the registered revision.
 
 ## Cancellation, human takeover and physical-control barrier
@@ -47,6 +49,8 @@ Thread-scoped UI routes (`/api/threads/computer/state`, `/decide`, `/stop`) are 
 - **Receipts**: `ComputerActionReceipt` separates `effect` (`none`, `dispatched`, `partial`, `verified`, `unknown`) from `inputWriterStopped`. OS acceptance is not application completion; only value readback confirms `set_value`. Lost responses remain `unknown` even if later cancellation confirms writer drain.
 
 ## Catalog discovery and on-demand acquisition
+
+The VM lifecycle owns provider instances, guest polling, and serialized operations on each VM identity. It reads and writes the Computer catalog through the service that owns those records. On shutdown it stops admission and polling, then drains admitted operations and their receipts before the Host closes the kernel.
 
 Catalog reads and changing the default target do not start native helpers or
 probe capabilities. The catalog keeps the owning Host's last observation and

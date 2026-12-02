@@ -5,6 +5,7 @@
 //! kernel. File roots are epoch-local registrations: the Host must re-admit a
 //! Documents-authorized canonical root after every kernel restart.
 use super::*;
+use super::file_operation_record::FileRecord;
 use serde::de::DeserializeOwned;
 use std::path::{Component, Path};
 
@@ -77,9 +78,12 @@ impl Storage {
             params![read.operation_id, read.source.workspace_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
         let Some((kind, state, body)) = row else { return Ok(Value::Null); };
         if kind != "file.apply" { return Err(KernelError::Authorization("The original operation is not a binary file write".into())); }
-        let body: Value = serde_json::from_str(body.as_deref().ok_or_else(|| KernelError::Storage("File receipt has no body".into()))?)?;
-        let identity = if state == "started" { &body["intent"] } else { &body };
-        let turn = &identity["__recoveryTurn"];
+        let record = FileRecord::read(
+            body.as_deref().ok_or_else(|| KernelError::Storage("File receipt has no body".into()))?,
+            state == "started",
+        )?;
+        let journal = record.journal();
+        let turn = journal.turn().unwrap_or(&Value::Null);
         let target = &turn["fileTarget"];
         let source = &read.source;
         let expected_root = match source.mode {
@@ -100,11 +104,20 @@ impl Storage {
             || target["threadId"] != read.thread_id || target["runId"] != read.run_id || target["workspaceId"] != source.workspace_id
             || target["executionWorkspaceId"] != source.execution_workspace_id || target["sourceMode"] != serde_json::to_value(source.mode)?
             || target["canonicalRoot"].as_str() != expected_root.to_str() || target["rootId"] != root_id
-            || !matches!(identity["__recoveryTool"].as_str(), Some("file_write" | "file_edit" | "office_write" | "office_export" | "browser_files")) {
+            || !matches!(journal.tool(), Some("file_write" | "file_edit" | "office_write" | "office_export" | "browser_files")) {
             return Err(KernelError::Authorization("File receipt differs from its original Run, source or tool".into()));
         }
-        Ok(json!({"state":state,"grantId":identity.get("__artifactGrantId").or_else(||identity.get("__nativeGrantId")),"tool":identity["__recoveryTool"],"turn":turn,"receipt":if state=="committed"{body.clone()}else{Value::Null}}))
+        let mut reply = json!({"state":state,"epoch":journal.epoch(),"grantId":journal.artifact_grant().or_else(||journal.grant()),"tool":journal.tool(),"turn":turn});
+        reply["receipt"] = if state == "committed" { record.into_wire()? } else { Value::Null };
+        Ok(reply)
     }
+}
+
+pub(super) fn matches_document_revision(state: &FileState, revision: &str) -> bool {
+    let FileState::RegularFile { object_hash, .. } = state else { return false };
+    object_hash.strip_prefix("sha256-")
+        .and_then(|hash| hex::decode(hash).ok())
+        .is_some_and(|hash| revision == format!("d1_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)))
 }
 
 pub(super) fn file_params_value(params_value: &Value) -> Value {
@@ -115,8 +128,48 @@ pub(super) fn file_params_value(params_value: &Value) -> Value {
     params
 }
 
+// The on-disk digest and old reader use the original field names. Live file
+// executors pass the journal and encoding bindings separately.
+pub(super) fn file_effect_receipt_input<'a>(
+    args: &'a Value,
+    text: Option<&super::text_commit::TextIntent>,
+    restore: Option<&super::file_effects::RestoreBinding>,
+    journal: Option<&super::recovery_journal::FileJournalIntent>,
+    restored_text: Option<&super::text_formats::RestoredText>,
+) -> Result<std::borrow::Cow<'a, Value>, KernelError> {
+    if text.is_none() && restore.is_none() && journal.is_none() && restored_text.is_none() {
+        return Ok(std::borrow::Cow::Borrowed(args));
+    }
+    let mut input = args.clone();
+    if let Some(text) = text {
+        input["textMutation"] = serde_json::to_value(&text.provenance)?;
+    }
+    if let Some(restore) = restore {
+        if let Some(text) = &restore.text {
+            input.as_object_mut().expect("file restore receipt").extend(text.legacy_fields());
+        }
+        if let Some(turn) = &restore.turn {
+            input["__recoveryTurn"] = turn.clone();
+            input["__recoveryTool"] = json!("file_restore");
+        }
+    }
+    if let Some(journal) = journal {
+        input["__recoveryTurn"] = journal.turn.clone();
+        input["__recoveryTool"] = json!(journal.tool);
+        if let Some(grant) = &journal.artifact_grant {
+            input["__recoveryBeforeOwner"] = json!(journal.before_owner);
+            input["__artifactGrantId"] = json!(grant);
+        }
+    }
+    if let Some(restored_text) = restored_text {
+        input["restoredText"] = serde_json::to_value(restored_text)?;
+    }
+    Ok(std::borrow::Cow::Owned(input))
+}
+
 fn public_file_result(mut result: Value) -> Value {
     if let Some(object) = result.as_object_mut() {
+        object.remove("textMutation");
         object.remove("__recoveryTurn"); object.remove("__recoveryTool"); object.remove("__artifactGrantId");
         object.remove("__textReceipt");
     }
@@ -131,7 +184,12 @@ fn file_operation_identity(params_value: &Value) -> Result<(Value, String), Kern
     // The first writer owns artifact provenance; an already admitted operation
     // may be observed with a new grant without changing its original arguments.
     let mut arguments = identity.clone();
-    if let Some(object) = arguments.as_object_mut() { object.remove("__artifactGrantId"); object.remove("__textAdmission"); }
+    if let Some(object) = arguments.as_object_mut() {
+        object.remove("__artifactGrantId");
+        object.remove("__textAdmission");
+        object.remove("restoredText");
+    }
+    if let Some(text)=arguments.get_mut("textMutation").and_then(Value::as_object_mut) { text.remove("admission"); }
     let hash = hash_json(&arguments)?;
     Ok((identity, hash))
 }
@@ -139,27 +197,15 @@ fn file_operation_identity(params_value: &Value) -> Result<(Value, String), Kern
 pub(super) fn parse_file_params<T: DeserializeOwned>(
     params_value: &Value,
 ) -> Result<T, KernelError> {
-    let mut value = file_params_value(params_value);
-    // This field is injected only by the typed native adapter. Public wire DTO
-    // validation rejects it; it remains part of the durable intent identity.
-    if let Some(object) = value.as_object_mut() {
-        object.remove("__nativeRequestHash");
-        object.remove("textChoice");
-        object.remove("__textFormat");
-        object.remove("__textConversion");
-        object.remove("__textSourceFormat");
-        object.remove("__textBranchId");
-        object.remove("__textBranchPath");
-        object.remove("__textAdmission");
-        object.remove("__textPolicyRoot");
-        object.remove("__textSourceMode");
-        object.remove("__nativeGrantId");
-        object.remove("__nativeEpoch");
-        object.remove("__artifactGrantId");
-        object.remove("__recoveryTurn");
-        object.remove("__recoveryBeforeOwner");
-        object.remove("__recoveryTool");
+    if params_value.get("__pathScopes").is_none() {
+        return Ok(T::deserialize(params_value)?);
     }
+    Ok(T::deserialize(&file_params_value(params_value))?)
+}
+
+pub(super) fn parse_persisted_file_effect<T: DeserializeOwned>(params_value: &Value) -> Result<T, KernelError> {
+    let mut value = file_params_value(params_value);
+    super::file_operation_record::remove_provenance(&mut value);
     Ok(serde_json::from_value(value)?)
 }
 
@@ -662,7 +708,7 @@ impl Storage {
         }
         let result = result
             .ok_or_else(|| KernelError::Storage("committed file operation has no result".into()))?;
-        Ok(Some(public_file_result(serde_json::from_str(&result)?)))
+        Ok(Some(public_file_result(super::file_operation_record::decode(&result, false)?)))
     }
 
     pub(super) fn begin_file_operation(
@@ -670,8 +716,10 @@ impl Storage {
         operation_id: &str,
         kind: &str,
         params_value: &Value,
+        text: Option<&super::text_commit::TextProvenance>,
+        restored: Option<&super::text_formats::RestoredText>,
     ) -> Result<(String, Option<Value>, bool), KernelError> {
-        let (mut identity_params, params_hash) = file_operation_identity(params_value)?;
+        let (identity_params, params_hash) = file_operation_identity(params_value)?;
         if let Some((state, result)) =
             self.file_operation_record(operation_id, kind, &params_hash)?
         {
@@ -679,7 +727,7 @@ impl Storage {
                 let result = result.ok_or_else(|| {
                     KernelError::Storage("committed file operation has no result".to_string())
                 })?;
-                return Ok((params_hash, Some(public_file_result(serde_json::from_str(&result)?)), false));
+                return Ok((params_hash, Some(public_file_result(super::file_operation_record::decode(&result, false)?)), false));
             }
             if state == "started" {
                 return Ok((params_hash, None, true));
@@ -693,11 +741,12 @@ impl Storage {
                 params![operation_id],
             )?;
         }
-        self.admit_text_receipt(&mut identity_params)?;
+        let started = super::file_operation_record::FileRecord::start(identity_params, text, restored)?;
+        let admission = self.admit_text_receipt(&started)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let outcome = (|| {
             self.operation_begin(operation_id, kind, &params_hash)?;
-            self.journal_file_intent(operation_id, &identity_params)?;
+            self.journal_file_intent(operation_id, &started)?;
             self.record_operation_workspace(
                 operation_id,
                 params_value.get("workspaceId").and_then(Value::as_str),
@@ -706,7 +755,7 @@ impl Storage {
                 "UPDATE operations SET result_json = ?2, updated_at = ?3 WHERE operation_id = ?1",
                 params![
                     operation_id,
-                    serde_json::to_string(&json!({"intent": identity_params}))?,
+                    started.persist_started(admission)?.to_string(),
                     now_ms()
                 ],
             )?;
@@ -726,12 +775,14 @@ impl Storage {
 
     /// The receipt's exact original version is retained in the same transaction
     /// as file.apply. A later write never retargets this artifact to a path.
-    fn retain_file_artifact(&self, operation:&str, intent:&Value, result:&Value)
+    fn retain_file_artifact(&self, operation:&str, record:&FileRecord, result:&Value)
         -> Result<Option<varin_runtime::catalog::attachments::Attachment>,KernelError> {
         if result["status"]!="applied" {return Ok(None);}
-        let turn=&intent["__recoveryTurn"];
+        let intent = record.body();
+        let journal = record.journal();
+        let turn = journal.turn().unwrap_or(&Value::Null);
         let (Some(workspace),Some(thread),Some(path),Some(raw_state))=(turn["workspaceId"].as_str(),turn["conversation"]["threadId"].as_str(),intent["path"].as_str(),intent["targetJson"].as_str()) else {return Ok(None);};
-        if !matches!(intent["__recoveryTool"].as_str(),Some("office_write"|"office_export"|"browser_files")) {return Ok(None);}
+        if !matches!(journal.tool(),Some("office_write"|"office_export"|"browser_files")) {return Ok(None);}
         let state:FileState=serde_json::from_str(raw_state)?;
         let FileState::RegularFile{object_hash,byte_length,..}=state else {return Ok(None);};
         let reference=format!("attachment:operation_{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(operation.as_bytes()));
@@ -743,7 +794,7 @@ impl Storage {
             "xlsx"=>"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","pptx"=>"application/vnd.openxmlformats-officedocument.presentationml.presentation",
             _=>"application/octet-stream"};
         let attachment=varin_runtime::catalog::attachments::Attachment{ model_ref: None,reference:reference.clone(),filename:filename.into(),mime_type:mime.into(),byte_length};
-        let grant_id=intent.get("__artifactGrantId").or_else(||intent.get("__nativeGrantId")).and_then(Value::as_str)
+        let grant_id=journal.artifact_grant().or_else(||journal.grant())
             .ok_or_else(||KernelError::Storage("File artifact has no original writer grant".into()))?;
         let payload=json!({"attachment":attachment,"contentHash":object_hash,"operationId":operation,"sourceGrantId":grant_id,"managedSource":self.source_authority_for_grant(grant_id)?.is_some()});
         if let Some(previous)=self.domain_record_value(workspace,&reference)? {
@@ -778,37 +829,23 @@ impl Storage {
             params![operation_id],
             |row| row.get(0),
         )?;
-        let journal_intent = intent.as_ref().map(|value| serde_json::from_str::<Value>(value)).transpose()?.and_then(|value| value.get("intent").cloned());
-        if let Some(intent) = intent {
-            let envelope: Value = serde_json::from_str(&intent)?;
-            for field in ["__nativeRequestHash", "__nativeGrantId", "__nativeEpoch", "__artifactGrantId"] {
-                if let Some(identity) = envelope["intent"][field].as_str() {
-                    durable_result[field] = json!(identity);
-                }
-            }
-            for field in ["__textFormat","__textSourceFormat","__textConversion"] {
-                if let Some(format)=envelope["intent"].get(field){durable_result[field]=format.clone();}
-            }
-            // Keep the native journal identity with this operation's own receipt.
-            // A later write to the same checkpoint path can replace the current
-            // after-image, but must not erase the original external tool outcome.
-            if envelope["intent"]["__recoveryTurn"].is_object() {
-                durable_result["__recoveryTurn"] = envelope["intent"]["__recoveryTurn"].clone();
-                durable_result["__recoveryTool"] = envelope["intent"]["__recoveryTool"].clone();
-            }
-        }
-        if let Some(intent) = &journal_intent {
-            if let Some(evidence) = self.text_receipt_evidence(operation_id, intent, result)? {
-                durable_result["__textReceipt"] = evidence;
-            }
-        }
+        let journal_intent = intent.as_deref().map(|raw| FileRecord::read(raw, true)).transpose()?
+            .filter(|record| record.body().is_object());
+        let evidence = journal_intent.as_ref()
+            .map(|intent| self.text_receipt_evidence(operation_id, intent, result))
+            .transpose()?.flatten();
+        let sequence = evidence.as_ref().map(|value| value.sequence);
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let outcome = (|| {
             if let Some(intent)=&journal_intent {
                 if let Some(attachment)=self.retain_file_artifact(operation_id,intent,result)? {durable_result["attachment"]=json!(attachment);}
             }
-            self.operation_finish(operation_id, &durable_result)?;
-            self.persist_current_text_format(operation_id, &durable_result)?;
+            let durable = match &journal_intent {
+                Some(intent) => intent.committed(durable_result, evidence.as_ref())?,
+                None => durable_result,
+            };
+            self.operation_finish(operation_id, &durable)?;
+            self.persist_current_text_format(operation_id, evidence)?;
             if let Some(intent)=&journal_intent { self.journal_file_receipt(operation_id,intent,result)?; }
             if let (Some(owner_id), Some(workspace_id)) = (owner_id, workspace_id) {
                 self.conn.execute(
@@ -821,7 +858,9 @@ impl Storage {
         match outcome {
             Ok(()) => {
                 self.conn.execute_batch("COMMIT")?;
-                self.index_text_receipt(operation_id, &durable_result);
+                if let Some(sequence) = sequence {
+                    self.text_formats.sequence = sequence;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -832,16 +871,18 @@ impl Storage {
     }
 
     pub(super) fn file_operation_list(&mut self,params:&Value,grant:&Grant)->Result<Value,KernelError>{
-        let task=self.prepare_file_inspection("file.operation.list",params,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
+        let inspection = super::file_inspections::Inspection::List(parse_file_params(params)?);
+        let task=self.prepare_file_inspection(inspection,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
         task.run_local(self)
     }
     pub(super) fn file_operation_reconcile(&mut self,params:&Value,grant:&Grant)->Result<Value,KernelError>{
-        let task=self.prepare_file_inspection("file.operation.reconcile",params,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
+        let inspection = super::file_inspections::Inspection::Reconcile(parse_file_params(params)?);
+        let task=self.prepare_file_inspection(inspection,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
         task.run_local(self)
     }
 
     pub(super) fn file_root_register(&mut self,params:&Value,grant:&Grant)->Result<Value,KernelError>{
-        let task=self.prepare_file_root_registration(params,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
+        let task=self.prepare_file_root_registration(parse_file_params(params)?,grant,self.cancellation.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false))))?;
         task.run_local(self)
     }
 

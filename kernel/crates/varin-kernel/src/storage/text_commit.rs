@@ -42,34 +42,33 @@ pub(super) fn evidence(
     ))
 }
 
-/// Storage's on-disk journal names stay readable across upgrades. These fields
-/// never enter the public file.apply request or the model's argument object.
-#[derive(serde::Serialize)]
+/// The public file effect and private text provenance occupy separate fields of
+/// the durable intent. Historical intents keep their original request hash.
 pub(super) struct TextIntent {
-    #[serde(skip)]
     pub file: TextFile,
-    #[serde(rename = "__nativeRequestHash")]
+    pub provenance: TextProvenance,
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TextProvenance {
     pub request_hash: String,
-    #[serde(rename = "__nativeGrantId")]
     pub grant: String,
-    #[serde(rename = "__nativeEpoch")]
     pub epoch: String,
-    #[serde(rename = "__textFormat")]
     pub format: crate::text::Format,
-    #[serde(rename = "__textSourceFormat")]
     pub original_format: Option<crate::text::Format>,
-    #[serde(rename = "textChoice")]
     pub explicit_encoding: bool,
-    #[serde(rename = "__textSourceMode")]
     pub source_mode: varin_runtime::SourceMode,
-    #[serde(rename = "__textBranchId", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    #[serde(rename = "__textPolicyRoot", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_root: Option<String>,
-    #[serde(rename = "__textConversion", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub conversion: Option<EncodingChange>,
-    #[serde(flatten)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryIntent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<super::text_formats::TextAdmission>,
 }
 
 pub(super) struct TextFile {
@@ -80,35 +79,21 @@ pub(super) struct TextFile {
     pub owner: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EncodingChange {
     pub source_encoding: String,
     pub target_encoding: String,
     pub raw_hash: String,
+    #[serde(default)]
     pub choice_revision: u64,
 }
-#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RecoveryIntent {
-    #[serde(rename = "__recoveryTurn")]
     pub turn: Value,
-    #[serde(rename = "__recoveryBeforeOwner")]
     pub before_owner: Option<String>,
-    #[serde(rename = "__recoveryTool")]
-    pub tool: &'static str,
-}
-impl TextIntent {
-    pub fn journal(&self, public: &Value) -> Result<Value, KernelError> {
-        let mut record = public.clone();
-        let Value::Object(fields) = serde_json::to_value(self)? else {
-            unreachable!()
-        };
-        record
-            .as_object_mut()
-            .expect("file effect arguments")
-            .extend(fields);
-        Ok(record)
-    }
+    pub tool: String,
 }
 
 pub(super) struct TextCommit {
@@ -118,15 +103,15 @@ pub(super) struct TextCommit {
     pub bytes: Vec<u8>,
 }
 impl TextCommit {
-    pub fn matches(&self, path: &Path) -> bool {
+    fn matches(&self, path: &Path) -> Result<bool, KernelError> {
         match &self.before {
-            FileState::Missing => {
-                fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            }
-            _ => {
-                self.before_identity.is_some()
-                    && super::file_identity::capture_identity(path) == self.before_identity
-            }
+            FileState::Missing => match fs::symlink_metadata(path) {
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error.into()),
+            },
+            _ => Ok(self.before_identity.is_some()
+                && super::file_identity::capture_identity(path) == self.before_identity),
         }
     }
     pub fn install(
@@ -146,10 +131,10 @@ impl TextCommit {
         else {
             unreachable!()
         };
-        let conflict = || json!({"status":"conflict","reason":"read_version_changed"});
         let creating = matches!(self.before, FileState::Missing);
+        let conflict = || json!({"status":"conflict","reason":if creating {"create_target_exists"} else {"read_version_changed"}});
         let same_bytes = matches!(&self.before, FileState::RegularFile{object_hash:before,..} if before==object_hash);
-        if !self.matches(path) {
+        if !self.matches(path)? {
             return Ok(conflict());
         }
         if cancel.load(Ordering::Acquire) {
@@ -194,7 +179,7 @@ impl TextCommit {
             if cancel.load(Ordering::Acquire) {
                 return Err(KernelError::Cancelled);
             }
-            if !self.matches(path) {
+            if !self.matches(path)? {
                 return Ok(conflict());
             }
             if creating {
@@ -221,7 +206,7 @@ impl TextCommit {
                         Some(mode),
                         &crate::native_metadata::recoverable(&attributes, false)?,
                     )?;
-                    if !self.matches(path) {
+                    if !self.matches(path)? {
                         return Ok(conflict());
                     }
                     durable_rename(&temp.path, path)?;
@@ -253,6 +238,28 @@ impl TextCommit {
 #[cfg(unix)]
 fn replace(temp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temp, path)
+}
+
+#[test]
+fn create_reports_a_competing_writer_after_the_missing_observation() {
+    let (file, mut competing_writer) = Temporary::create(&std::env::temp_dir(), true).unwrap();
+    competing_writer.write_all(b"other writer").unwrap();
+    drop(competing_writer);
+    let bytes = b"new".to_vec();
+    let commit = TextCommit {
+        before: FileState::Missing,
+        before_identity: None,
+        target: FileState::RegularFile {
+            object_hash: format!("sha256-{}", hex::encode(Sha256::digest(&bytes))),
+            byte_length: bytes.len() as u64,
+            mode: None,
+            native: None,
+        },
+        bytes,
+    };
+    let receipt = commit.install(&file.path, &AtomicBool::new(false), false).unwrap();
+    assert_eq!(receipt["reason"], "create_target_exists");
+    assert_eq!(fs::read(&file.path).unwrap(), b"other writer");
 }
 
 #[cfg(windows)]

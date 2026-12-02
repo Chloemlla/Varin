@@ -10,8 +10,8 @@ import { createRemoteEmbedder } from "../semantic/remote-embedder.js";
 import { remoteEmbeddingSpaceId } from "../semantic/identity.js";
 import { spaceIdOf } from "../semantic/identity.js";
 import { createHashEmbedder } from "../semantic/embedder.js";
-import { executeRecall } from "../../harness/recall-tool.js";
-import { knowledgeStoreKeyForScope } from '../../harness/owner-scope.js';
+import { executeRecall } from "../../memory/recall-tool.js";
+import { knowledgeStoreKeyForScope } from '../owner-scope.js';
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });

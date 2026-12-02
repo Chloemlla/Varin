@@ -1,6 +1,24 @@
 //! Idempotent operation log and transaction identity.
 use super::*;
 
+pub(super) struct StoredOperation {
+    pub(super) kind: String,
+    pub(super) state: String,
+    pub(super) result: Option<String>,
+    params_hash: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl StoredOperation {
+    pub(super) fn file(&self) -> Result<Option<super::file_operation_record::FileRecord>, KernelError> {
+        if !self.kind.starts_with("file.") { return Ok(None) }
+        self.result.as_deref().map(|raw| {
+            super::file_operation_record::FileRecord::read(raw, self.state == "started")
+        }).transpose()
+    }
+}
+
 impl Storage {
     pub(super) fn operation_existing(
         &self,
@@ -104,23 +122,32 @@ impl Storage {
             .get("operationId")
             .and_then(Value::as_str)
             .ok_or_else(|| KernelError::Operation("operationId is required".to_string()))?;
-        let row: Option<(String, String, String, Option<String>, i64, i64)> = self.conn.query_row(
-            "SELECT kind, params_hash, state, result_json, created_at, updated_at FROM operations WHERE operation_id = ?1",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        ).optional()?;
-        let Some((kind, params_hash, state, result, created_at, updated_at)) = row else {
-            return Ok(Value::Null);
+        let Some(row) = self.stored_operation(id)? else { return Ok(Value::Null) };
+        let result = if let Some(file) = row.file()? {
+            Some(file.into_wire()?)
+        } else {
+            row.result.as_deref().map(serde_json::from_str::<Value>).transpose()?
         };
         Ok(json!({
             "operationId": id,
-            "kind": kind,
-            "paramsHash": params_hash,
-            "state": state,
-            "result": result.map(|text| serde_json::from_str::<Value>(&text)).transpose()?,
-            "createdAt": created_at,
-            "updatedAt": updated_at,
+            "kind": row.kind,
+            "paramsHash": row.params_hash,
+            "state": row.state,
+            "result": result,
+            "createdAt": row.created_at,
+            "updatedAt": row.updated_at,
         }))
+    }
+
+    pub(super) fn stored_operation(&self, id: &str) -> Result<Option<StoredOperation>, KernelError> {
+        Ok(self.conn.query_row(
+            "SELECT kind, params_hash, state, result_json, created_at, updated_at FROM operations WHERE operation_id = ?1",
+            params![id],
+            |row| Ok(StoredOperation {
+                kind: row.get(0)?, params_hash: row.get(1)?, state: row.get(2)?,
+                result: row.get(3)?, created_at: row.get(4)?, updated_at: row.get(5)?,
+            }),
+        ).optional()?)
     }
 
     pub(super) fn operation_release(&mut self, params_value: &Value) -> Result<Value, KernelError> {
@@ -193,7 +220,6 @@ impl Storage {
         match outcome {
             Ok(released) => {
                 self.conn.execute_batch("COMMIT")?;
-                if released { self.text_formats.release(operation_id); }
                 Ok(
                     json!({"operationId": operation_id, "released": released, "status": if released { "released" } else { "missing" }}),
                 )
@@ -216,13 +242,15 @@ pub(super) fn idempotent(
         .get("operationId")
         .and_then(Value::as_str)
         .ok_or_else(|| KernelError::Operation(format!("{kind} requires operationId")))?;
-    let mut identity_params = params_value.clone();
-    if kind == "storage.putBlob.finish" {
+    let params_hash = if kind == "storage.putBlob.finish" {
+        let mut identity_params = params_value.clone();
         if let Some(object) = identity_params.as_object_mut() {
             object.remove("streamId");
         }
-    }
-    let params_hash = hash_json(&identity_params)?;
+        hash_json(&identity_params)?
+    } else {
+        hash_json(params_value)?
+    };
     if let Some(result) = storage.operation_existing(operation_id, kind, &params_hash)? {
         return if kind == "storage.record.release" { storage.retry_ui_cleanup_receipt(operation_id, result) } else { Ok(result) };
     }
@@ -241,7 +269,6 @@ pub(super) fn idempotent(
         "DELETE FROM operations WHERE operation_id = ?1 AND state = 'failed'",
         params![operation_id],
     )?;
-    let text_format_keys = if kind=="branch.delete" {params_value["branchId"].as_str().map(|branch|storage.text_format_keys_for_branch(branch)).unwrap_or_default()} else {Vec::new()};
     storage.conn.execute_batch("BEGIN IMMEDIATE")?;
     let mut ui_mark_readers = BTreeSet::new();
     let outcome = (|| {
@@ -251,7 +278,9 @@ pub(super) fn idempotent(
             params_value.get("workspaceId").and_then(Value::as_str),
         )?;
         let mut result = action(storage)?;
-        storage.delete_text_format_facts(&text_format_keys)?;
+        if kind=="branch.delete" {
+            if let Some(branch)=params_value["branchId"].as_str() { storage.delete_branch_text_facts(branch)?; }
+        }
         if let Some((record_type, objects)) = &ui_release_objects {
             // Mark in the same transaction as the record and receipt retirement.
             // Shared/read-leased objects remain rooted by the original GC owner.
@@ -265,7 +294,6 @@ pub(super) fn idempotent(
     match outcome {
         Ok(result) => {
             storage.conn.execute_batch("COMMIT")?;
-            storage.forget_text_format_facts(&text_format_keys);
             if kind=="branch.delete"{storage.clear_fixed_text_snapshots();}
             if ui_release_objects.is_some() {
                 return storage.finish_ui_cleanup_receipt(operation_id, result, &ui_mark_readers);

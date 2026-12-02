@@ -141,7 +141,7 @@ impl Storage {
         let grant = self.require_result_scope(grant_id, workspace)?;
         let candidate_id = required(params, "candidateOperationId")?;
         let operation = self.operation_get(&json!({"operationId":candidate_id}))?;
-        let candidate = operation["result"].clone();
+        let mut candidate = operation["result"].clone();
         Self::require_native_candidate(&candidate)?;
         if operation["kind"] != "working.result.prepare"
             || operation["state"] != "committed"
@@ -166,6 +166,15 @@ impl Storage {
                 return Err(KernelError::Authorization(
                     "working result candidate belongs to another actor".into(),
                 ));
+            }
+        }
+        // A prepared operation keeps its original receipt. Resolve only its
+        // private metadata roots against the migrated pin graph for execution.
+        if let Some(filesystem) = candidate.get_mut("filesystem") {
+            for key in ["root", "baseRoot"] {
+                if let Some(root) = workspace_metadata::resolve_receipt_root(&self.conn, required(filesystem, key)?)? {
+                    filesystem[key] = json!(root);
+                }
             }
         }
         Ok(candidate)
@@ -399,7 +408,12 @@ impl ResultPublicationTask {
         let mut difference = super::tree_diff::compare(&self.database, &self.branch.base_root,
             &self.branch.head_root, &self.cancellation)?;
         let connection = Connection::open_with_flags(&self.database,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        let reader=super::workspace_metadata::Reader{connection:&connection,cancel:&self.cancellation};
+        let nodes = super::state_tree::ImmutableNodes::default();
+        let reader = super::workspace_metadata::Reader {
+            connection: &connection,
+            cancel: &self.cancellation,
+            nodes: &nodes,
+        };
         let filesystem=self.candidate.get("filesystem").map(|value|serde_json::from_value::<super::workspace_results::FilesystemRevision>(value.clone())).transpose()?;
         if let Some(fs)=&filesystem{
             let attrs=super::tree_diff::compare_metadata(&self.database,&fs.base_root,&fs.root,&self.cancellation)?;

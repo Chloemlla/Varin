@@ -1,63 +1,51 @@
-export interface NotificationSseResponse {
-  write(value: string | Record<string, unknown>): unknown;
-}
+import type { Response } from 'express';
 
 type NotificationPayload = Record<string, unknown>;
-type NotificationBroadcaster = (payload: NotificationPayload) => void;
+type DesktopDelivery = (payload: NotificationPayload) => boolean | void;
 
-export const createGlobalUiEventBroadcaster = ({
-  sseClients,
-  writeSseEvent,
-}: {
-  sseClients: Set<NotificationSseResponse>;
-  writeSseEvent(response: NotificationSseResponse, payload: NotificationPayload): void;
-}): NotificationBroadcaster => {
-  return (payload: NotificationPayload): void => {
-    for (const res of sseClients) {
-      try {
-        writeSseEvent(res, payload);
-      } catch {
-        // A disconnected response is removed by the owning SSE route.
+const eventFrame = (payload: NotificationPayload): string => `data: ${JSON.stringify(payload)}\n\n`;
+
+function createEventStream() {
+  const clients = new Set<Response>();
+  return {
+    clients: () => clients,
+    publish(payload: NotificationPayload): void {
+      if (!clients.size) return;
+      let frame: string;
+      try { frame = eventFrame(payload); } catch { return; }
+      for (const response of clients) {
+        if (response.writableEnded || response.destroyed) {
+          clients.delete(response);
+          continue;
+        }
+        try { response.write(frame); } catch { clients.delete(response); }
       }
-    }
+    },
   };
-};
+}
 
-export interface NotificationEmitterDependencies {
+interface HostUiEventDependencies {
   desktopNotifyPrefix: string;
-  getBroadcastGlobalUiEvent(): NotificationBroadcaster | null;
   getDesktopNotifyEnabled(): boolean;
-  getUiNotificationClients(): Set<NotificationSseResponse>;
-  onDesktopNotification?: NotificationBroadcaster | undefined;
+  onDesktopNotification?: DesktopDelivery | undefined;
   process: { stdout: { write(value: string): unknown } };
 }
 
-export const createNotificationEmitterRuntime = (dependencies: NotificationEmitterDependencies) => {
+export const createHostUiEvents = (dependencies: HostUiEventDependencies) => {
   const {
     process,
     getDesktopNotifyEnabled,
     desktopNotifyPrefix,
-    getUiNotificationClients,
-    getBroadcastGlobalUiEvent,
     // Optional: in-process desktop shells (Electron main) inject a callback so
     // notifications are delivered as a direct function call instead of a stdout
     // stringly-typed IPC.
-    onDesktopNotification: initialOnDesktopNotification,
+    onDesktopNotification,
   } = dependencies;
 
-  // Late-bindable: main() in server/index.js may call setOnDesktopNotification
-  // after runtime construction so the in-process shell can subscribe without
-  // restructuring the module-level wiring.
-  let onDesktopNotification = typeof initialOnDesktopNotification === 'function'
-    ? initialOnDesktopNotification
-    : null;
-
-  const setOnDesktopNotification = (cb: unknown): void => {
-    onDesktopNotification = typeof cb === 'function' ? cb as NotificationBroadcaster : null;
-  };
-
-  const writeSseEvent = (res: NotificationSseResponse, payload: NotificationPayload): void => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  const notificationStream = createEventStream();
+  const varinStream = createEventStream();
+  const writeSseEvent = (res: Response, payload: NotificationPayload): void => {
+    res.write(eventFrame(payload));
   };
 
   const emitDesktopNotification = (payload: unknown): boolean => {
@@ -72,8 +60,7 @@ export const createNotificationEmitterRuntime = (dependencies: NotificationEmitt
 
     if (onDesktopNotification) {
       try {
-        onDesktopNotification(payload as NotificationPayload);
-        return true;
+        return onDesktopNotification(payload as NotificationPayload) !== false;
       } catch {
         // ignore host-side throw
       }
@@ -105,7 +92,7 @@ export const createNotificationEmitterRuntime = (dependencies: NotificationEmitt
     const syntheticPayload = {
       type: 'varin:notification',
       properties: {
-          ...(payload as NotificationPayload),
+        ...(payload as NotificationPayload),
         // Tell local desktop UI whether a native channel already accepted this
         // notification. If so, the SSE/WS event is informational only and must
         // not create a second OS notification.
@@ -115,32 +102,14 @@ export const createNotificationEmitterRuntime = (dependencies: NotificationEmitt
       },
     };
 
-    const broadcastGlobalUiEvent = typeof getBroadcastGlobalUiEvent === 'function'
-      ? getBroadcastGlobalUiEvent()
-      : null;
-    if (broadcastGlobalUiEvent) {
-      broadcastGlobalUiEvent(syntheticPayload);
-      return;
-    }
-
-    const clients = getUiNotificationClients();
-    if (clients.size === 0) {
-      return;
-    }
-
-    for (const res of clients) {
-      try {
-        writeSseEvent(res, syntheticPayload);
-      } catch {
-        // ignore
-      }
-    }
+    notificationStream.publish(syntheticPayload);
   };
 
   return {
+    notificationStream,
+    varinStream,
     writeSseEvent,
     emitDesktopNotification,
     broadcastUiNotification,
-    setOnDesktopNotification,
   };
 };

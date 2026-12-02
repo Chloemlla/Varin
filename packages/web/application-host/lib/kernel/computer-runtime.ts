@@ -9,7 +9,7 @@ import type { ThreadComputerAPI, ThreadIdentity } from '@varin/application-clien
 import { computerWorkKey, sameComputerWork, sameComputerExecution, parseComputerWorkRef, type ComputerActParams, type ComputerObserveParams, type ComputerQueryParams, type ComputerAwaitParams, type ComputerWorkRef, type ComputerActor, type ComputerAccessRequest, type ComputerExecutionRef, type ComputerWorkScope } from '@varin/protocol';
 import { deferToolJsonSchema } from '../models/schema.js';
 import { ComputerEffectError, type ComputerService, type ComputerExecutionEvidence } from '../computer/computer-service.js';
-import { HarnessServiceError } from '../harness/service-error.js';
+import { HarnessServiceError } from '../service-error.js';
 import type { PendingComputerControlEvent, PendingComputerControlCancellation } from '../computer/computer-records.js';
 import { ComputerError, ComputerReleaseUnconfirmed, ComputerDriverStartupError } from '../computer/computer-error.js';
 import type { ComputerWorkResolution } from '../computer/computer-actor.js';
@@ -484,6 +484,13 @@ export function createComputerRuntime({ kernel, runtime, computers, enabled }: {
     removers.push(kernel.onToolReleased(wake), runtime.onReady(wake), runtime.onEvent(event => { if (event.stream === 'durable') wake(); }));
     wake();
   };
-  const stop = () => { stopped = true; for (const remove of removers.splice(0)) remove(); };
+  const stop = async () => {
+    stopped = true;
+    for (const remove of removers.splice(0)) remove();
+    // Planning may already be reading the owners of accepted assignments.
+    // Wait for it before draining any final release or decision it scheduled.
+    await planning?.catch(() => undefined);
+    await Promise.allSettled([...executionTasks.values(), ...requestTasks.values()]);
+  };
   return { capability, user, resolve, prepareConfiguration, acceptControlEvent, cancelControlEvents, reconcileExecutions, start, stop };
 }

@@ -1,24 +1,61 @@
 //! Journal inspection is observation, never replay. Physical evidence is read
 //! beside the mount; only the original Storage owner can commit its receipt.
 use super::file_effects::{Control, Local};
-use super::file_resources::{parse_file_params, FileState};
+use super::file_operation_record::FileRecord;
+use super::authority_store::FileAuthority;
+use super::file_resources::FileState;
 use super::*;
 use crate::protocol_generated::{
     KernelFileOperationListParams, KernelFileOperationReconcileParams,
 };
 
 #[derive(Clone)]
+pub(crate) enum Inspection {
+    Reconcile(KernelFileOperationReconcileParams),
+    List(KernelFileOperationListParams),
+    Register { workspace_id: String, root_id: String },
+}
+
+impl Inspection {
+    pub(crate) fn decode(method: &str, value: &Value) -> Result<Option<Self>, KernelError> {
+        use serde::Deserialize;
+        let request = match method {
+            "file.operation.reconcile" => KernelFileOperationReconcileParams::deserialize(value).map(Self::Reconcile),
+            "file.operation.list" => KernelFileOperationListParams::deserialize(value).map(Self::List),
+            _ => return Ok(None),
+        };
+        request.map(Some).map_err(|error| KernelError::Protocol(format!("invalid {method} params: {error}")))
+    }
+
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Reconcile(_) => "file.operation.reconcile",
+            Self::List(_) => "file.operation.list",
+            Self::Register { .. } => "file.root.register",
+        }
+    }
+
+    fn scope(&self) -> (&str, &str) {
+        match self {
+            Self::Reconcile(params) => (&params.workspace_id, &params.root_id),
+            Self::List(params) => (&params.workspace_id, &params.root_id),
+            Self::Register { workspace_id, root_id } => (workspace_id, root_id),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Row {
     pub id: String,
     kind: String,
     state: String,
-    envelope: Value,
+    record: FileRecord,
     created: i64,
     updated: i64,
 }
 impl Row {
     fn paths(&self) -> Result<Vec<String>, KernelError> {
-        let intent = &self.envelope["intent"];
+        let intent = self.record.body();
         let fields = if self.kind == "file.rename" {
             &["fromPath", "toPath"][..]
         } else {
@@ -48,33 +85,24 @@ impl Row {
     fn pending(&self, root: &str, reason: &str, disposition: &str) -> Result<Value, KernelError> {
         Ok(json!({"status":"pending","operation":self.descriptor(root,reason,disposition)?}))
     }
-    fn committed(&self) -> Value {
-        json!({"status":"reconciled","operationId":self.id,"kind":self.kind,"result":self.envelope})
+    fn committed(self) -> Result<Value, KernelError> {
+        Ok(json!({"status":"reconciled","operationId":self.id,"kind":self.kind,"result":self.record.into_wire()?}))
     }
 }
 #[derive(Clone)]
 pub(crate) struct Task {
-    pub params: Value,
-    pub cancellation: Arc<AtomicBool>,
-    method: &'static str,
+    inspection: Inspection,
+    cancellation: Arc<AtomicBool>,
     root: FileRoot,
-    grant: Grant,
+    authority: Arc<FileAuthority>,
 }
 impl Task {
-    fn authorize(&self, s: &Storage) -> Result<Grant, KernelError> {
+    fn authorize(&self, s: &Storage) -> Result<&Grant, KernelError> {
         if self.cancellation.load(Ordering::Acquire) {
             return Err(KernelError::Cancelled);
         }
-        let grant = s.load_grant(&self.grant.grant_id)?;
-        if grant.state != crate::model::GrantState::Active
-            || grant.kernel_epoch != self.grant.kernel_epoch
-        {
-            return Err(KernelError::Authorization(
-                "Original file inspection grant is no longer active".into(),
-            ));
-        }
-        require_capability(&grant, self.method)?;
-        let root = s.admitted_file_root(&self.root.root_id, &grant)?;
+        let grant = self.authority.grant()?;
+        let root = s.admitted_file_root(&self.root.root_id, grant)?;
         if root.canonical_root != self.root.canonical_root
             || root.owning_workspace_id != self.root.owning_workspace_id
             || root.execution_workspace_id != self.root.execution_workspace_id
@@ -103,57 +131,42 @@ impl Task {
         self.run_with(&mut Local(s))
     }
     pub(super) fn run_with(&self, owner: &mut impl Control) -> Result<Value, KernelError> {
-        if self.method == "file.operation.reconcile" {
-            let row = self.control(owner, |t, s| {
+        if let Inspection::Reconcile(params) = &self.inspection {
+            let operation_id = params.operation_id.clone();
+            let row = self.control(owner, move |t, s| {
                 t.authorize(s)?;
-                s.file_inspection_row(
-                    &t.root,
-                    &t.params["operationId"]
-                        .as_str()
-                        .expect("validated operation"),
-                )
+                s.file_inspection_row(&t.root, &operation_id)
             })?;
             let Some(row) = row else {
-                return Ok(json!({"status":"missing","operationId":self.params["operationId"]}));
+                return Ok(json!({"status":"missing","operationId":params.operation_id}));
             };
             return self.inspect(owner, row, true);
         }
-        let rows = self.control(owner, |t, s| {
+        let register = matches!(self.inspection, Inspection::Register { .. });
+        let (rows, total, next) = self.control(owner, |t, s| {
             t.authorize(s)?;
-            s.pending_file_inspections(&t.root)
+            let (cursor, size) = match &t.inspection {
+                Inspection::List(params) => (params.cursor.unwrap_or(0), params.page_size.unwrap_or(128).clamp(1, 512)),
+                Inspection::Register { .. } => (0, -1),
+                Inspection::Reconcile(_) => unreachable!("specific file inspection handled above"),
+            };
+            s.pending_file_inspections(&t.root, cursor, size)
         })?;
-        let (cursor, size) = if self.method == "file.operation.list" {
-            let p: KernelFileOperationListParams = parse_file_params(&self.params)?;
-            (
-                usize::try_from(p.cursor.unwrap_or(0)).map_err(|_| {
-                    KernelError::Operation("file operation cursor is invalid".into())
-                })?,
-                p.page_size.unwrap_or(128).clamp(1, 512) as usize,
-            )
-        } else {
-            (0, rows.len())
-        };
-        if cursor > rows.len() {
-            return Err(KernelError::Operation(
-                "file operation cursor is out of range".into(),
-            ));
-        }
-        let total = rows.len();
-        let end = cursor.saturating_add(size).min(total);
+        let grant = self.authority.grant()?;
         let mut operations = Vec::new();
         let mut reconciled = 0;
         let mut pending = 0;
-        for row in rows.into_iter().skip(cursor).take(end - cursor) {
-            if self.method == "file.root.register"
+        for row in rows {
+            if register
                 && row
                     .paths()?
                     .iter()
-                    .any(|path| !path_allowed(&self.grant, path))
+                    .any(|path| !path_allowed(grant, path))
             {
                 pending += 1;
                 continue;
             }
-            let value = self.inspect(owner, row, self.method == "file.root.register")?;
+            let value = self.inspect(owner, row, register)?;
             if value["status"] == "reconciled" {
                 reconciled += 1;
             } else if value["status"] == "pending" {
@@ -161,11 +174,11 @@ impl Task {
                 operations.push(value["operation"].clone());
             }
         }
-        if self.method == "file.root.register" {
+        if register {
             return Ok(json!({"reconciledOperations":reconciled,"pendingOperations":pending}));
         }
         Ok(
-            json!({"operations":operations,"total":total,"nextCursor":if end<total{Some(end)}else{None}}),
+            json!({"operations":operations,"total":total,"nextCursor":next}),
         )
     }
     fn inspect(
@@ -175,7 +188,7 @@ impl Task {
         settle: bool,
     ) -> Result<Value, KernelError> {
         if row.state == "committed" {
-            return Ok(row.committed());
+            return row.committed();
         }
         let id = row.id.clone();
         if self.control(owner, move |t, s| {
@@ -189,7 +202,7 @@ impl Task {
             );
         }
         for path in row.paths()? {
-            if !path_allowed(&self.grant, &path) {
+            if !path_allowed(self.authority.grant()?, &path) {
                 return Err(KernelError::Authorization(
                     "File inspection is outside grant scope".into(),
                 ));
@@ -213,9 +226,9 @@ impl Task {
             );
         }
         let original = row.clone();
-        let mut effect = self.control(owner, move |t, s| {
+        let effect = self.control(owner, move |t, s| {
             let grant = t.authorize(s)?;
-            let mut intent = original.envelope["intent"].clone();
+            let mut intent = original.record.into_body();
             intent
                 .as_object_mut()
                 .ok_or_else(|| KernelError::Storage("Pending file operation has no intent".into()))?
@@ -225,9 +238,8 @@ impl Task {
                     "Pending file intent identity changed".into(),
                 ));
             }
-            s.prepare_file_effect(&original.kind, &intent, &grant, t.cancellation.clone())
+            s.prepare_file_effect_with_access(&original.kind, &intent, grant, t.cancellation.clone(), Some(t.inspection.method()))
         })?;
-        effect.access_method = self.method;
         let effect = Arc::new(effect);
         let mut retained = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -254,21 +266,17 @@ impl Task {
                 return Ok(json!({"status":"missing","operationId":row.id}));
             };
             if current.state == "committed" {
-                return Ok(current.committed());
+                return current.committed();
             }
-            if current.kind != row.kind || current.envelope != row.envelope {
+            if current.kind != row.kind || current.record != row.record {
                 return Err(KernelError::Operation(
                     "Original file journal changed while being inspected".into(),
                 ));
             }
             let mut states = Vec::new();
-            for field in if row.kind == "file.rename" {
-                &["fromPath", "toPath"][..]
-            } else {
-                &["path"][..]
-            } {
+            for path in effect.paths() {
                 effect.check()?;
-                let resource = effect.resolve(field)?;
+                let resource = effect.resolve(path)?;
                 let state = if matches!(row.kind.as_str(), "file.mkdir" | "file.remove") {
                     match fs::symlink_metadata(&resource.absolute) {
                         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
@@ -281,7 +289,8 @@ impl Task {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => FileState::Missing,
                         Err(error) => return Err(error.into()),
                     }
-                } else if row.envelope["intent"]["textChoice"].is_boolean() && effect.root.native.is_none() {
+                } else if row.record.body()["expectedRevision"].is_string()
+                    || (row.record.journal().is_text_write() && effect.root.native.is_none()) {
                     super::capture_resources::observe_text_effect(&effect.root, &resource.path, &effect.grant, &effect.cancellation)?
                 } else {
                     super::capture_resources::observe_effect(
@@ -311,9 +320,9 @@ impl Task {
                         )
                     })?;
                 if current.state == "committed" {
-                    return Ok(current.committed());
+                    return current.committed();
                 }
-                if current.envelope != original.envelope || current.kind != original.kind {
+                if current.record != original.record || current.kind != original.kind {
                     return Err(KernelError::Operation(
                         "Original file journal changed during inspection".into(),
                     ));
@@ -323,17 +332,17 @@ impl Task {
                         s.finish_file_operation_owned(
                             &original.id,
                             &receipt,
-                            original.envelope["intent"]["ownerId"].as_str(),
+                            original.record.body()["ownerId"].as_str(),
                             Some(&t.root.owning_workspace_id),
                         )?;
-                        return Ok(s
+                        return s
                             .file_inspection_row(&t.root, &original.id)?
                             .ok_or_else(|| {
                                 KernelError::Storage(
                                     "Original inspected receipt disappeared".into(),
                                 )
                             })?
-                            .committed());
+                            .committed();
                     }
                 }
                 // grant remains the original admitted observer; it never revives
@@ -374,11 +383,11 @@ fn evidence(row: &Row, states: &[FileState]) -> Result<(Option<Value>, &'static 
     Ok(match row.kind.as_str() {
         "file.apply" => {
             let target: FileState =
-                serde_json::from_str(row.envelope["intent"]["targetJson"].as_str().ok_or_else(
+                serde_json::from_str(row.record.body()["targetJson"].as_str().ok_or_else(
                     || KernelError::Storage("Original apply target is missing".into()),
                 )?)?;
-            if row.envelope["intent"]["textChoice"].is_boolean() {
-                let before: FileState = serde_json::from_str(row.envelope["intent"]["expectedJson"].as_str().ok_or_else(||KernelError::Storage("Missing original text state".into()))?)?;
+            if row.record.journal().is_text_write() {
+                let before: FileState = serde_json::from_str(row.record.body()["expectedJson"].as_str().ok_or_else(||KernelError::Storage("Missing original text state".into()))?)?;
                 (super::text_commit::evidence(&before,&target,observed)?, "text-content-observed")
             } else if Storage::file_state_matches(observed, &target) {
                 (
@@ -387,8 +396,8 @@ fn evidence(row: &Row, states: &[FileState]) -> Result<(Option<Value>, &'static 
                     ),
                     "target-observed",
                 )
-            } else if row.envelope["intent"]["__recoveryTool"] == "file_restore"
-                && row.envelope["intent"]["expectedJson"].as_str()
+            } else if row.record.journal().tool() == Some("file_restore")
+                && row.record.body()["expectedJson"].as_str()
                     .map(serde_json::from_str::<FileState>).transpose()?
                     .is_some_and(|before| Storage::file_state_matches(observed, &before)) {
                 // The original worker has drained and the selected file is
@@ -422,22 +431,21 @@ fn evidence(row: &Row, states: &[FileState]) -> Result<(Option<Value>, &'static 
             }
         }
         "file.rename" => {
-            let before = row
-                .envelope
-                .get("renameSourceState")
-                .cloned()
-                .map(serde_json::from_value::<FileState>)
-                .transpose()?;
-            if matches!(observed, FileState::Missing)
-                && before.as_ref().is_some_and(|before| {
+            let before = row.record.rename_source_state()?;
+            if let Some(before) = before.as_ref().filter(|before| {
+                matches!(observed, FileState::Missing) &&
                     matches!(
                         before,
                         FileState::RegularFile { .. } | FileState::Symlink { .. }
                     ) && Storage::file_state_matches(&states[1], before)
-                })
-            {
+                }) {
+                let receipt = if row.record.body()["expectedRevision"].is_string() {
+                    super::file_effects::Task::document_move_receipt(before, true)?
+                } else {
+                    json!({"status":"renamed","reconciled":true})
+                };
                 (
-                    Some(json!({"status":"renamed","reconciled":true})),
+                    Some(receipt),
                     "saved-source-state-observed-at-target",
                 )
             } else if before.is_some_and(|before| matches!(before, FileState::Directory { .. })) {
@@ -459,8 +467,8 @@ fn interrupted_file_restore_settles_only_at_its_target_or_before_image() {
     let target = FileState::Directory { native: None, mode: None };
     let row = Row {
         id: "restore:file:0".into(), kind: "file.apply".into(), state: "started".into(),
-        envelope: json!({"intent":{"__recoveryTool":"file_restore","targetJson":serde_json::to_string(&target).unwrap(),
-            "expectedJson":serde_json::to_string(&before).unwrap()}}), created: 0, updated: 0,
+        record: FileRecord::read(&json!({"intent":{"__recoveryTool":"file_restore","targetJson":serde_json::to_string(&target).unwrap(),
+            "expectedJson":serde_json::to_string(&before).unwrap()}}).to_string(), true).unwrap(), created: 0, updated: 0,
     };
     assert_eq!(evidence(&row, &[before]).unwrap().0.unwrap()["status"], "conflict");
     assert_eq!(evidence(&row, &[target]).unwrap().0.unwrap()["status"], "applied");
@@ -470,42 +478,22 @@ fn interrupted_file_restore_settles_only_at_its_target_or_before_image() {
 impl Storage {
     pub(crate) fn prepare_file_inspection(
         &self,
-        method: &str,
-        params: &Value,
+        inspection: Inspection,
         grant: &Grant,
         cancellation: Arc<AtomicBool>,
     ) -> Result<Task, KernelError> {
-        let (method, workspace, root) = match method {
-            "file.operation.reconcile" => {
-                let p: KernelFileOperationReconcileParams = parse_file_params(params)?;
-                ("file.operation.reconcile", p.workspace_id, p.root_id)
-            }
-            "file.operation.list" => {
-                let p: KernelFileOperationListParams = parse_file_params(params)?;
-                ("file.operation.list", p.workspace_id, p.root_id)
-            }
-            "file.root.register" => (
-                "file.root.register",
-                params["workspaceId"].as_str().unwrap_or_default().into(),
-                params["rootId"].as_str().unwrap_or_default().into(),
-            ),
-            _ => {
-                return Err(KernelError::Protocol(
-                    "Unknown file inspection method".into(),
-                ))
-            }
-        };
-        let root = self.admitted_file_root(&root, grant)?;
+        require_capability(grant, inspection.method())?;
+        let (workspace, root) = inspection.scope();
+        let root = self.admitted_file_root(root, grant)?;
         if root.owning_workspace_id != workspace {
             return Err(KernelError::Authorization(
                 "File inspection workspace differs from its root".into(),
             ));
         }
         let task = Task {
-            params: params.clone(),
-            method,
+            inspection,
             root,
-            grant: grant.clone(),
+            authority: self.file_authorities.retain(grant)?,
             cancellation,
         };
         task.authorize(self)?;
@@ -523,11 +511,11 @@ impl Storage {
                 "operation is not a file-resource operation".into(),
             ));
         }
-        let envelope = raw
-            .map(|raw| serde_json::from_str::<Value>(&raw))
+        let record = raw
+            .map(|raw| FileRecord::read(&raw, state == "started"))
             .transpose()?
             .ok_or_else(|| KernelError::Storage("Original file operation has no body".into()))?;
-        if state == "started" && envelope["intent"]["rootId"] != root.root_id {
+        if state == "started" && record.body()["rootId"] != root.root_id {
             return Err(KernelError::Authorization(
                 "file operation belongs to another root".into(),
             ));
@@ -536,27 +524,46 @@ impl Storage {
             id: id.into(),
             kind,
             state,
-            envelope,
+            record,
             created,
             updated,
         }))
     }
-    pub(super) fn pending_file_inspections(
+    fn pending_file_inspections(
         &self,
         root: &FileRoot,
-    ) -> Result<Vec<Row>, KernelError> {
-        let mut query=self.conn.prepare("SELECT o.operation_id FROM operations o INDEXED BY operations_pending_files JOIN operation_owners w ON w.operation_id=o.operation_id WHERE o.state='started' AND w.workspace_id=?1 AND o.kind GLOB 'file.*' AND json_extract(o.result_json,'$.intent.rootId')=?2 ORDER BY o.created_at,o.operation_id")?;
-        let ids = query
-            .query_map(params![root.owning_workspace_id, root.root_id], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.iter()
-            .map(|id| {
-                self.file_inspection_row(root, id)?.ok_or_else(|| {
-                    KernelError::Storage("Original pending file journal disappeared".into())
-                })
-            })
-            .collect()
+        cursor: i64,
+        limit: i64,
+    ) -> Result<(Vec<Row>, i64, Option<i64>), KernelError> {
+        const PENDING: &str = "FROM operations o INDEXED BY operations_pending_files
+            JOIN operation_owners w ON w.operation_id=o.operation_id
+            WHERE o.state='started' AND w.workspace_id=?1 AND o.kind GLOB 'file.*'
+            AND json_extract(o.result_json,'$.intent.rootId')=?2";
+        if cursor < 0 {
+            return Err(KernelError::Operation("file operation cursor is invalid".into()));
+        }
+        let total: Option<i64> = if limit >= 0 {
+            Some(self.conn.query_row(&format!("SELECT COUNT(*) {PENDING}"),
+                params![root.owning_workspace_id, root.root_id], |row| row.get(0))?)
+        } else { None };
+        if total.is_some_and(|total| cursor > total) {
+            return Err(KernelError::Operation("file operation cursor is out of range".into()));
+        }
+        let mut query = self.conn.prepare_cached(&format!(
+            "SELECT o.operation_id,o.kind,o.result_json,o.created_at,o.updated_at {PENDING}
+            ORDER BY o.created_at,o.operation_id LIMIT ?3 OFFSET ?4"
+        ))?;
+        let mut selected = query.query(params![root.owning_workspace_id, root.root_id, limit, cursor])?;
+        let mut rows = Vec::new();
+        while let Some(row) = selected.next()? {
+            let raw: String = row.get(2)?;
+            rows.push(Row {
+                id: row.get(0)?, kind: row.get(1)?, state: "started".into(),
+                record: FileRecord::read(&raw, true)?, created: row.get(3)?, updated: row.get(4)?,
+            });
+        }
+        let total = total.unwrap_or(rows.len() as i64);
+        let end = cursor + rows.len() as i64;
+        Ok((rows, total, (end < total).then_some(end)))
     }
 }

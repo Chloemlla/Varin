@@ -1,14 +1,15 @@
 import React from 'react';
-import { create } from 'zustand';
+import { createStore, useStore } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import type {
+  GitAPI as RuntimeGitAPI,
   GitStatus,
   GitBranch,
   GitLogResponse,
   GitIdentitySummary,
 } from '@varin/application-client';
 import { getDeferredSafeStorage } from '@/stores/utils/safeStorage';
-import { getRuntimeKey } from '@varin/application-client';
+import { getHostSessionOwner, getHostSessionResource, getRuntimeEndpointGeneration, getRuntimeKey, subscribeRuntimeEndpointChanged } from '@varin/application-client';
 
 const LOG_STALE_THRESHOLD = 10000;
 const REPO_CHECK_STALE_THRESHOLD = 60_000;
@@ -78,96 +79,14 @@ interface GitStore {
   setLogMaxCount: (directory: string, maxCount: number) => void;
 
   refresh: (git: GitAPI, options?: { force?: boolean }) => Promise<void>;
-  resetForRuntimeSwitch: (runtimeKey: string) => void;
 }
 
-interface GitFileDiffResponse {
-  original: string;
-  modified: string;
-  path: string;
-  isBinary?: boolean;
-}
-
-interface GitAPI {
-  checkIsGitRepository: (directory: string) => Promise<boolean>;
-  getGitStatus: (directory: string, options?: { mode?: 'light' }) => Promise<GitStatus>;
-  getGitBranches: (directory: string) => Promise<GitBranch>;
-  getGitLog: (directory: string, options?: { maxCount?: number }) => Promise<GitLogResponse>;
-  getCurrentGitIdentity: (directory: string) => Promise<GitIdentitySummary | null>;
-  getGitFileDiff: (directory: string, options: { path: string }) => Promise<GitFileDiffResponse>;
-}
-
-const inFlightDiffFetchesByDirectory = new Map<string, Set<string>>();
-const diffFetchGenerationByDirectory = new Map<string, number>();
-const inFlightStatusFetches = new Map<string, Promise<boolean>>();
-const inFlightEnsureAllByDirectory = new Map<string, Promise<void>>();
-const requestGenerationByChannel = new Map<string, number>();
-const statusMutationRevisionByDirectory = new Map<string, number>();
-let gitRuntimeGeneration = 0;
-let activeGitRuntimeKey = getRuntimeKey();
-
-const runtimeDirectoryKey = (runtimeKey: string, directory: string) => JSON.stringify([runtimeKey, directory]);
-const getStatusFetchKey = (runtimeKey: string, directory: string, mode: GitStatusFetchMode): string =>
-  JSON.stringify([runtimeKey, directory, mode]);
-const channelKey = (runtimeKey: string, directory: string, channel: string) =>
-  JSON.stringify([runtimeKey, directory, channel]);
+type GitAPI = Pick<RuntimeGitAPI, 'checkIsGitRepository' | 'getGitStatus' | 'getGitBranches' | 'getGitLog' | 'getCurrentGitIdentity' | 'getGitFileDiff'>;
 
 type GitRequestToken = {
-  runtimeKey: string;
-  runtimeGeneration: number;
   channelKey: string;
   requestGeneration: number;
   statusMutationRevision?: number;
-};
-
-const startRequest = (directory: string, channel: string, includeStatusMutation = false): GitRequestToken => {
-  const runtimeKey = getRuntimeKey();
-  const key = channelKey(runtimeKey, directory, channel);
-  const requestGeneration = (requestGenerationByChannel.get(key) ?? 0) + 1;
-  requestGenerationByChannel.set(key, requestGeneration);
-  return {
-    runtimeKey,
-    runtimeGeneration: gitRuntimeGeneration,
-    channelKey: key,
-    requestGeneration,
-    ...(includeStatusMutation
-      ? { statusMutationRevision: statusMutationRevisionByDirectory.get(runtimeDirectoryKey(runtimeKey, directory)) ?? 0 }
-      : {}),
-  };
-};
-
-const isRequestCurrent = (token: GitRequestToken, directory: string): boolean => (
-  token.runtimeKey === getRuntimeKey()
-  && token.runtimeKey === activeGitRuntimeKey
-  && token.runtimeGeneration === gitRuntimeGeneration
-  && requestGenerationByChannel.get(token.channelKey) === token.requestGeneration
-  && (token.statusMutationRevision === undefined
-    || token.statusMutationRevision === (statusMutationRevisionByDirectory.get(runtimeDirectoryKey(token.runtimeKey, directory)) ?? 0))
-);
-
-const bumpStatusMutationRevision = (runtimeKey: string, directory: string): void => {
-  const key = runtimeDirectoryKey(runtimeKey, directory);
-  statusMutationRevisionByDirectory.set(key, (statusMutationRevisionByDirectory.get(key) ?? 0) + 1);
-};
-
-const getDiffFetchGeneration = (directory: string): number =>
-  diffFetchGenerationByDirectory.get(runtimeDirectoryKey(getRuntimeKey(), directory)) ?? 0;
-
-const bumpDiffFetchGeneration = (directory: string): number => {
-  const next = getDiffFetchGeneration(directory) + 1;
-  diffFetchGenerationByDirectory.set(runtimeDirectoryKey(getRuntimeKey(), directory), next);
-  return next;
-};
-
-const getInFlightDiffs = (directory: string): Set<string> => {
-  const key = runtimeDirectoryKey(getRuntimeKey(), directory);
-  const existing = inFlightDiffFetchesByDirectory.get(key);
-  if (existing) {
-    return existing;
-  }
-  const created = new Set<string>();
-  inFlightDiffFetchesByDirectory.set(key, created);
-  return created;
 };
 
 const createEmptyDirectoryState = (): DirectoryGitState => ({
@@ -201,7 +120,7 @@ const createEmptyDirectoryState = (): DirectoryGitState => ({
 // refresh runs in the background (see ChatInput's draft-branch effect). Only the
 // branch list is cached — never status/log/diff.
 // ---------------------------------------------------------------------------
-const GIT_BRANCH_CACHE_KEY = 'varin.gitBranchCache.v1';
+const GIT_BRANCH_CACHE_KEY = 'varin.gitBranchCache.v2';
 const MAX_BRANCH_CACHE_RUNTIMES = 8;
 const MAX_BRANCH_CACHE_DIRECTORIES = 50;
 type BranchCacheEnvelope = {
@@ -244,9 +163,16 @@ const writeCachedBranches = (runtimeKey: string, directory: string, branches: Gi
   }
 };
 
-const seedDirectoriesFromBranchCache = (runtimeKey: string): Map<string, DirectoryGitState> => {
+const branchCacheScope = (): string | null => {
+  const owner = getHostSessionOwner();
+  return owner ? JSON.stringify([owner.hostId, owner.principalId]) : null;
+};
+
+const seedDirectoriesFromBranchCache = (): Map<string, DirectoryGitState> => {
   const directories = new Map<string, DirectoryGitState>();
-  const cache = readBranchCacheEnvelope().runtimes[runtimeKey]?.directories ?? {};
+  const scope = branchCacheScope();
+  if (!scope) return directories;
+  const cache = readBranchCacheEnvelope().runtimes[scope]?.directories ?? {};
   for (const [directory, entry] of Object.entries(cache)) {
     const branches = entry.branches;
     if (!directory || !branches || !Array.isArray(branches.all)) continue;
@@ -523,28 +449,48 @@ const toUnstagedStatusFile = (file: GitStatus['files'][number]): GitStatus['file
 const isCleanStatusFile = (file: GitStatus['files'][number]): boolean =>
   isBlankStatusCode(file.index) && isBlankStatusCode(file.working_dir);
 
-const initialGitRuntimeKey = activeGitRuntimeKey;
+function createHostGitStore(signal: AbortSignal) {
+  const runtimeKey = getRuntimeKey();
+  const inFlightDiffFetchesByDirectory = new Map<string, Set<string>>();
+  const diffFetchGenerationByDirectory = new Map<string, number>();
+  const inFlightStatusFetches = new Map<string, Promise<boolean>>();
+  const inFlightEnsureAllByDirectory = new Map<string, Promise<void>>();
+  const requestGenerationByChannel = new Map<string, number>();
+  const statusMutationRevisionByDirectory = new Map<string, number>();
+  const getStatusFetchKey = (directory: string, mode: GitStatusFetchMode) => JSON.stringify([directory, mode]);
+  const statusRevision = (directory: string) => statusMutationRevisionByDirectory.get(directory) ?? 0;
+  const bumpStatusMutationRevision = (directory: string) => {
+    statusMutationRevisionByDirectory.set(directory, statusRevision(directory) + 1);
+  };
+  const startRequest = (directory: string, channel: string, includeStatusMutation = false): GitRequestToken => {
+    const channelKey = JSON.stringify([directory, channel]);
+    const requestGeneration = (requestGenerationByChannel.get(channelKey) ?? 0) + 1;
+    requestGenerationByChannel.set(channelKey, requestGeneration);
+    return { channelKey, requestGeneration, ...(includeStatusMutation ? { statusMutationRevision: statusRevision(directory) } : {}) };
+  };
+  const isRequestCurrent = (token: GitRequestToken, directory: string): boolean => !signal.aborted
+    && requestGenerationByChannel.get(token.channelKey) === token.requestGeneration
+    && (token.statusMutationRevision === undefined || token.statusMutationRevision === statusRevision(directory));
+  const getDiffFetchGeneration = (directory: string) => diffFetchGenerationByDirectory.get(directory) ?? 0;
+  const bumpDiffFetchGeneration = (directory: string) => {
+    diffFetchGenerationByDirectory.set(directory, getDiffFetchGeneration(directory) + 1);
+  };
+  const getInFlightDiffs = (directory: string) => {
+    const existing = inFlightDiffFetchesByDirectory.get(directory);
+    if (existing) return existing;
+    const created = new Set<string>();
+    inFlightDiffFetchesByDirectory.set(directory, created);
+    return created;
+  };
 
-export const useGitStore = create<GitStore>()(
-  devtools(
+  const store = createStore<GitStore>()(devtools(
     (set, get) => ({
-      runtimeKey: initialGitRuntimeKey,
-      directories: seedDirectoriesFromBranchCache(initialGitRuntimeKey),
+      runtimeKey,
+      directories: seedDirectoriesFromBranchCache(),
       activeDirectory: null,
 
-      resetForRuntimeSwitch: (runtimeKey) => {
-        gitRuntimeGeneration += 1;
-        activeGitRuntimeKey = runtimeKey;
-        requestGenerationByChannel.clear();
-        statusMutationRevisionByDirectory.clear();
-        inFlightStatusFetches.clear();
-        inFlightEnsureAllByDirectory.clear();
-        inFlightDiffFetchesByDirectory.clear();
-        diffFetchGenerationByDirectory.clear();
-        set({ runtimeKey, directories: seedDirectoriesFromBranchCache(runtimeKey), activeDirectory: null });
-      },
-
       setActiveDirectory: (directory) => {
+        if (signal.aborted) return;
         const { activeDirectory, directories } = get();
         if (activeDirectory === directory) return;
 
@@ -557,7 +503,7 @@ export const useGitStore = create<GitStore>()(
 
         if (directory && !directories.has(directory)) {
           const newDirectories = new Map(directories);
-          newDirectories.set(directory, createEmptyDirectoryState());
+          newDirectories.set(directory, seedDirectoriesFromBranchCache().get(directory) ?? createEmptyDirectoryState());
           set({ activeDirectory: directory, directories: newDirectories });
         } else {
           set({ activeDirectory: directory });
@@ -569,11 +515,11 @@ export const useGitStore = create<GitStore>()(
       },
 
       fetchStatus: async (directory, git, options = {}) => {
+        if (signal.aborted) return false;
         const statusFetchMode: GitStatusFetchMode = options.mode ?? 'full';
-        const runtimeKey = getRuntimeKey();
-        const statusFetchKey = getStatusFetchKey(runtimeKey, directory, statusFetchMode);
+        const statusFetchKey = getStatusFetchKey(directory, statusFetchMode);
         const existing = inFlightStatusFetches.get(statusFetchKey)
-          ?? (statusFetchMode === 'light' ? inFlightStatusFetches.get(getStatusFetchKey(runtimeKey, directory, 'full')) : undefined);
+          ?? (statusFetchMode === 'light' ? inFlightStatusFetches.get(getStatusFetchKey(directory, 'full')) : undefined);
         if (existing) {
           return existing;
         }
@@ -721,6 +667,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       moveStatusPathsOptimistically: (directory, paths, direction) => {
+        if (signal.aborted) return null;
         const normalizedPaths = new Set(paths.map((path) => path.trim()).filter(Boolean));
         if (normalizedPaths.size === 0) {
           return null;
@@ -761,7 +708,7 @@ export const useGitStore = create<GitStore>()(
           return previousStatus;
         }
 
-        bumpStatusMutationRevision(get().runtimeKey, directory);
+        bumpStatusMutationRevision(directory);
 
         const nextDirectories = new Map(directories);
         nextDirectories.set(directory, {
@@ -780,13 +727,14 @@ export const useGitStore = create<GitStore>()(
       },
 
       restoreStatus: (directory, status) => {
+        if (signal.aborted) return;
         const { directories } = get();
         const dirState = directories.get(directory);
         if (!dirState) {
           return;
         }
 
-        bumpStatusMutationRevision(get().runtimeKey, directory);
+        bumpStatusMutationRevision(directory);
 
         const nextDirectories = new Map(directories);
         nextDirectories.set(directory, {
@@ -799,13 +747,14 @@ export const useGitStore = create<GitStore>()(
       },
 
       bumpIndexRevision: (directory) => {
+        if (signal.aborted) return;
         const { directories } = get();
         const dirState = directories.get(directory);
         if (!dirState) {
           return;
         }
 
-        bumpStatusMutationRevision(get().runtimeKey, directory);
+        bumpStatusMutationRevision(directory);
 
         const nextDirectories = new Map(directories);
         nextDirectories.set(directory, {
@@ -816,11 +765,14 @@ export const useGitStore = create<GitStore>()(
       },
 
       fetchBranches: async (directory, git) => {
+        if (signal.aborted) return;
         const token = startRequest(directory, 'branches');
+        const scope = branchCacheScope();
         {
           const newDirectories = new Map(get().directories);
           const d = newDirectories.get(directory) ?? createEmptyDirectoryState();
-          newDirectories.set(directory, { ...d, isLoadingBranches: true });
+          const cached = d.branches ? undefined : seedDirectoriesFromBranchCache().get(directory);
+          newDirectories.set(directory, { ...d, ...(cached?.branches ? { branches: cached.branches } : {}), isLoadingBranches: true });
           set({ directories: newDirectories });
         }
 
@@ -831,7 +783,7 @@ export const useGitStore = create<GitStore>()(
           const dirState = newDirectories.get(directory) ?? createEmptyDirectoryState();
           newDirectories.set(directory, { ...dirState, branches, isLoadingBranches: false, lastBranchesFetch: Date.now() });
           set({ directories: newDirectories });
-          writeCachedBranches(token.runtimeKey, directory, branches);
+          if (scope && scope === branchCacheScope()) writeCachedBranches(scope, directory, branches);
         } catch (error) {
           console.error('Failed to fetch git branches:', error);
           if (!isRequestCurrent(token, directory)) return;
@@ -843,6 +795,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       fetchLog: async (directory, git, maxCount) => {
+        if (signal.aborted) return;
         const token = startRequest(directory, 'log');
         const { directories } = get();
         const dirState = directories.get(directory);
@@ -879,6 +832,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       fetchIdentity: async (directory, git) => {
+        if (signal.aborted) return;
         const token = startRequest(directory, 'identity');
         {
           const newDirectories = new Map(get().directories);
@@ -944,6 +898,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       setDiff: (directory, filePath, diff, expectedRuntimeKey) => {
+        if (signal.aborted) return;
         if (expectedRuntimeKey && expectedRuntimeKey !== get().runtimeKey) return;
         if (diffEntrySize(diff) > DIFF_CACHE_MAX_TOTAL_SIZE_BYTES) return;
         const newDirectories = new Map(get().directories);
@@ -957,6 +912,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       clearDiffCache: (directory) => {
+        if (signal.aborted) return;
         bumpDiffFetchGeneration(directory);
         startRequest(directory, 'diff');
         const newDirectories = new Map(get().directories);
@@ -978,6 +934,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       prefetchDiffs: async (directory, git, filePaths, options = {}) => {
+        if (signal.aborted) return;
         const token = startRequest(directory, 'diff');
         const dirState = get().directories.get(directory);
         if (!dirState?.status?.files || dirState.status.files.length === 0 || filePaths.length === 0) return;
@@ -1032,15 +989,23 @@ export const useGitStore = create<GitStore>()(
         };
 
         const fetchWithTimeout = async (filePath: string) => {
-          const fetchPromise = git.getGitFileDiff(directory, { path: filePath });
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            setTimeout(() => reject(new Error(`Timed out after ${DIFF_PREFETCH_TIMEOUT_MS}ms`)), DIFF_PREFETCH_TIMEOUT_MS);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let abort!: () => void;
+          const stop = new Promise<never>((_, reject) => {
+            abort = () => reject(signal.reason);
+            signal.addEventListener('abort', abort, { once: true });
+            timer = setTimeout(() => reject(new Error(`Timed out after ${DIFF_PREFETCH_TIMEOUT_MS}ms`)), DIFF_PREFETCH_TIMEOUT_MS);
           });
-          const response = await Promise.race([fetchPromise, timeoutPromise]);
-          return {
-            path: filePath,
-            diff: { original: response.original ?? '', modified: response.modified ?? '', isBinary: response.isBinary },
-          };
+          try {
+            const response = await Promise.race([git.getGitFileDiff(directory, { path: filePath }), stop]);
+            return {
+              path: filePath,
+              diff: { original: response.original ?? '', modified: response.modified ?? '', isBinary: response.isBinary },
+            };
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', abort);
+          }
         };
 
         const worker = async () => {
@@ -1091,6 +1056,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       setLogMaxCount: (directory, maxCount) => {
+        if (signal.aborted) return;
         const newDirectories = new Map(get().directories);
         const dirState = newDirectories.get(directory) ?? createEmptyDirectoryState();
         newDirectories.set(directory, { ...dirState, logMaxCount: maxCount });
@@ -1107,7 +1073,8 @@ export const useGitStore = create<GitStore>()(
       },
 
       ensureAll: (directory, git) => {
-        const ensureKey = runtimeDirectoryKey(getRuntimeKey(), directory);
+        if (signal.aborted) return Promise.resolve();
+        const ensureKey = directory;
         const existing = inFlightEnsureAllByDirectory.get(ensureKey);
         if (existing) return existing;
 
@@ -1139,11 +1106,12 @@ export const useGitStore = create<GitStore>()(
         })();
 
         inFlightEnsureAllByDirectory.set(ensureKey, promise);
-        promise.finally(() => {
+        const release = () => {
           if (inFlightEnsureAllByDirectory.get(ensureKey) === promise) {
             inFlightEnsureAllByDirectory.delete(ensureKey);
           }
-        });
+        };
+        void promise.then(release, release);
 
         return promise;
       },
@@ -1155,8 +1123,27 @@ export const useGitStore = create<GitStore>()(
       },
     }),
     { name: 'git-store' }
-  )
-);
+  ));
+  signal.addEventListener('abort', () => {
+    requestGenerationByChannel.clear();
+    statusMutationRevisionByDirectory.clear();
+    inFlightStatusFetches.clear();
+    inFlightEnsureAllByDirectory.clear();
+    inFlightDiffFetchesByDirectory.clear();
+    diffFetchGenerationByDirectory.clear();
+    store.setState({ directories: new Map(), activeDirectory: null });
+    store.devtools?.cleanup();
+  }, { once: true });
+  return store;
+}
+
+const gitStoreOwner = Symbol('Host Git repository state');
+export const getGitStore = () => getHostSessionResource(gitStoreOwner, createHostGitStore);
+
+export const useGitStore = Object.assign(function useGitState<T>(selector: (state: GitStore) => T): T {
+  React.useSyncExternalStore(subscribeRuntimeEndpointChanged, getRuntimeEndpointGeneration, getRuntimeEndpointGeneration);
+  return useStore(getGitStore(), selector);
+}, { getState: () => getGitStore().getState() });
 
 export const useGitStatus = (directory: string | null) => {
   return useGitStore((state) => {
@@ -1200,10 +1187,10 @@ export const useGitBranchLabel = (directory: string | null) => {
   });
 };
 
-const allBranchesCacheRef = { current: new Map<string, string | null>() };
 const EMPTY_BRANCHES = new Map<string, string | null>();
 
 export const useGitAllBranches = (enabled = true) => {
+  const allBranchesCacheRef = React.useRef(EMPTY_BRANCHES);
   return useGitStore((state) => {
     if (!enabled) return EMPTY_BRANCHES;
     const prev = allBranchesCacheRef.current;

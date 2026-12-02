@@ -1,7 +1,8 @@
 import { retainParkingObservations } from '@varin/application-client';
-import { prepareQuotedFiles } from '@/lib/agent-runtime/quoteAttachments';
+import { prepareExternalDraft } from '@/lib/agent-runtime/prepareExternalDraft';
+import { submitDraftOnce } from '@/lib/agent-runtime/draftSubmission';
 import { ChatUserReferences } from '@/components/conversation/ChatUserReferences';
-import { freezeDraftContentReferences, acknowledgeDraftMarkers, insertDraftMarker, draftAttachmentImageReferences } from '@/lib/agent-editor/contentReferences';
+import { acknowledgeDraftMarkers, insertDraftMarker } from '@/lib/agent-editor/contentReferences';
 import { DraftContentReferences } from './DraftContentReferences';
 import { externalFollowupState } from '@/lib/followupPresentation';
 import { draftImageReferences } from '@/lib/images/references';
@@ -43,14 +44,13 @@ import { ChatThinkingBlock } from '@/components/conversation/ChatThinkingBlock';
 import { CompletedWorkButton } from '@/components/conversation/CompletedWorkButton';
 import { completedWorkSteps, type WorkPartRole } from '@/components/conversation/completedWork';
 import { completedWorkDisclosure } from '@/components/conversation/completedWorkDisclosure';
-import { threadHostKey } from '@/stores/useThreadStore';
+import { externalComposerKey, threadHostKey, useThreadStore } from '@/stores/useThreadStore';
 import { ToolDisclosure, ToolDisclosureScope, ToolStatus } from '@/components/conversation/ToolDisclosure';
-import { ImageAttachmentStrip } from '@/components/chat/composer/ImageAttachmentStrip';
-import { prepareDraftMarkerImages, hasDraftInlineImages } from '@/lib/agent-runtime/draftImages';
+import { DraftAttachmentTray } from './DraftAttachmentTray';
+import { hasDraftInlineImages } from '@/lib/agent-runtime/draftImages';
 import { ConversationImageViewer } from '@/components/images/ConversationImage';
 import { ImageReplyDraftContext } from '@/components/images/useImageReply';
 import {
-  removeDraftImage, updateDraftImage,
 } from '@/components/chat/composer/imageAttachments';
 import type { ComposerEditorHandle } from '@/components/chat/composer/editor/ComposerEditor';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -70,8 +70,8 @@ import { ExternalInteractionForm } from './ExternalInteractionForm';
 import { ExternalInputQueue } from './ExternalInputQueue';
 import { ExternalConnectionStatus } from './ExternalConnectionStatus';
 import { externalSessionInput, normalizeExternalSessionChoice } from './externalSessionChoice';
-import { removeDraftFile, attachmentImageReferences, selectThreadFiles, prepareDraftFiles } from '@/lib/agent-runtime/fileAttachments';
-import { ThreadAttachments, ThreadFileDrafts } from './ThreadAttachments';
+import { selectThreadFiles } from '@/lib/agent-runtime/fileAttachments';
+import { ThreadAttachments } from './ThreadAttachments';
 import { ExternalObservedContent } from './ExternalObservedContent';
 import { externalObservedText } from './externalObservedText';
 
@@ -572,8 +572,11 @@ function ExternalConversationSession({ id, host, readOnly, turnId }: { id: strin
     viewport.current = element;
     setScrollElement(element);
   }, []);
-  const key = `external-draft:${host}:${id}`;
+  const key = useThreadStore(() => externalComposerKey(host, id));
   const draft = useThreadDraftStore((state) => state.drafts[key] ?? EMPTY_THREAD_DRAFT);
+  React.useLayoutEffect(() => {
+    if (!readOnly) useThreadDraftStore.getState().patch(key, {});
+  }, [key, readOnly]);
   const patch = (value: Parameters<ReturnType<typeof useThreadDraftStore.getState>['patch']>[1]) =>
     useThreadDraftStore.getState().patch(key, value);
   React.useEffect(() => {
@@ -936,29 +939,24 @@ function ExternalConversationSession({ id, host, readOnly, turnId }: { id: strin
                   const requestedMode = submitMode.current;
                   submitMode.current = undefined;
                   if (acting.current || pending || unresolvedInput || c.needsReview || capabilities?.images === false && hasDraftInlineImages(draft) || (!draft.text.trim() && !draft.images.length && !draft.files?.length && !draft.markerObjects?.length)) return;
-                  const originalText = draft.text, originalImages = draft.images, originalFiles = draft.files;
                   const mode = requestedMode === 'boundary' ? 'steer' : requestedMode === 'next_run' ? 'next_turn' : deliveryMode;
                   const delivery: ExternalSendOptions | undefined = mode === 'steer' ? { mode, expectedTurnId: activeTurn } : active || requestedMode ? { mode: 'next_turn' } : undefined;
-                  void act(async () => {
+                  void act(() => submitDraftOnce('external', key, async () => {
                     if (mode === 'steer' && !canSteer) throw new ExternalAgentError('steering_unavailable', t('external.steeringUnavailable'));
                     const ready = await ensureConnected(); if (!ready || !isCurrent()) return;
                     if (!ready.connected || !ready.capabilities || ready.capabilitiesSource === 'cached' || ready.conversation.needsReview) throw new Error(t(ready.conversation.needsReview ? 'external.review' : 'external.prepareHint'));
                     if (hasDraftInlineImages(draft) && !ready.capabilities.images) throw new Error(t('external.imagesUnsupported'));
                     if (mode === 'steer' && (!ready.capabilities.steering || ready.conversation.activeTurn !== delivery?.expectedTurnId)) throw new ExternalAgentError('steering_unavailable', t('external.steeringUnavailable'));
                     if (draft.files?.some(file => !externalAttachmentSupported(ready.capabilities, file))) throw new Error(t('external.filesUnsupported'));
-                    const attachments = draft.externalInput ? [] : await prepareDraftFiles(key, draft.files ?? [], `external:${id}`,
-                      (file, signal) => api.uploadAttachment(id, { key: file.uploadKey ?? file.id, filename: file.filename, mimeType: file.mimeType, data: file.data }, signal));
-                    if (!isCurrent()) return;
-                    const quotedFiles = draft.externalInput ? {} : await prepareQuotedFiles({ ...freezeDraftContentReferences(draft), attachments: attachments.map(({ ref }) => ({ ref })), attachmentImageReferences: { ...draftAttachmentImageReferences(draft), ...attachmentImageReferences(draft.files ?? [], attachments).attachmentImageReferences } }, undefined, input => api.uploadAttachment(id, input), undefined, draft.markerObjects);
-                    if (!isCurrent()) return;
-                    const request = draft.externalInput ?? { key: crypto.randomUUID(), text: draft.text, ...quotedFiles,
-                      images: (await prepareDraftMarkerImages(draft)).map(v => ({ data: v.data, mimeType: v.mimeType, reference: v.reference })),
-                      ...(mode === 'steer' ? {} : externalSessionInput(normalizeExternalSessionChoice(choice, ready.capabilities), ready.capabilities)) };
-                    if (!isCurrent()) return;
-                    const captured = draft.externalInputSnapshot ?? { editorText: originalText, markerObjectIds: draft.markerObjects?.map(object => object.id), markerOccurrenceIds: draft.references?.map(reference => reference.id), images: originalImages, fileIds: originalFiles?.map(file => file.id) };
+                    const prepared = await prepareExternalDraft({
+                      draft, draftKey: key, conversationId: id, api, isCurrent, text: draft.text,
+                      selection: mode === 'steer' ? {} : externalSessionInput(normalizeExternalSessionChoice(choice, ready.capabilities), ready.capabilities),
+                    });
+                    if (!prepared) return;
+                    const { request, captured } = prepared;
                     patch({ externalInput: request, externalInputOptions: delivery, externalInputSnapshot: captured });
                     await sendPreparedInput(request, delivery, captured);
-                  });
+                  }));
                 }}
               >
                 {failure instanceof ExternalAgentError && failure.code.startsWith('steering_') && !unresolvedInput && <div className="chat-input-column mb-2">
@@ -1038,14 +1036,8 @@ function ExternalConversationSession({ id, host, readOnly, turnId }: { id: strin
                   skills={[]}
                 >
                   <DraftContentReferences draftKey={key} locked={pending || unresolvedInput} />
-                  <ThreadFileDrafts draftKey={key} onReference={insertImageReference} files={draft.files} locked={pending || unresolvedInput} onRemove={id => removeDraftFile(key, id)} />
-                  <ImageAttachmentStrip
-                    key={key}
-                    images={draft.images}
-                    onUpdate={pending || unresolvedInput ? undefined : (index,image)=>updateDraftImage(key,index,image)}
-                    onRemove={(index) => removeDraftImage(key, index)}
-                    onReference={insertImageReference}
-                  />
+                  <DraftAttachmentTray draftKey={key} files={draft.files} images={draft.images} filesFirst
+                    locked={pending || unresolvedInput} onReference={insertImageReference} />
                 </ThreadComposer>
               </form>
             </div>

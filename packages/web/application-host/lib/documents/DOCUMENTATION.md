@@ -7,6 +7,7 @@ Text editors and workspace text helpers consume DocumentsAPI. `FilesAPI` remains
 Independent resource views reuse this entire protocol. The framework-neutral HTTP client lives in
 `application-client/src/documents-http.ts`; `/api/resource-documents` forwards to the selected managed
 Host's original Documents routes, including watch, dirty-buffer coordination and recovery journals.
+The journal owner orders physical reads and replacements of each journal file. Independent drafts keep their own save and revision checks. This ordering lets Windows close an open journal reader before replacing the file.
 Desktop/Web still use Monaco and mobile uses the document-bound CodeMirror adapter. Resource-scoped
 editors do not advertise local IDE language/debug ownership for a remote document.
 
@@ -34,9 +35,21 @@ owners use their existing Documents route. Editors search this catalog rather th
 own list. Host format checks validate shape, while Rust resolves aliases and validates actual codecs.
 The explicit `gb2312-strict` profile is separate from the web-compatible `gb2312` → GBK alias.
 
-Reads carry the actual format separately from raw revision. A save reuses the Host's inspected bytes
-for serialization rather than reading their baseline again. Native Storage still enforces its final
-compare-and-swap; embedders without native Storage recheck the physical file before replacing it.
+Reads carry the actual format separately from raw revision. A native editor save sends the Unicode draft,
+expected revision and format intent to `file.writeText`. Under the existing workspace lease, Rust reads
+and checks the baseline, encodes the new bytes, replaces the file and records the receipt. Host
+coordinates open editors and remembered project encoding. Embedders without native Storage recheck
+the physical file before replacing it.
+
+Native file operations within one lease reuse its original root registration and grant. The kernel
+validates the current root, grant and covered paths when it executes the operation.
+
+For a native editor move or delete, Host forwards the expected raw revision under the admitted
+workspace lease. Storage checks the source and records the effect under its operation ID. A move
+publishes into an absent destination and returns the original file state, so Host can relay the
+revision and byte length without reading the destination. A completed retry returns that receipt
+even if a pathname has since been reused. Conflict responses can fetch a fresh editor snapshot.
+
 Writes retain the original interpretation,
 BOM and line boundaries unless the caller explicitly changes them. Unrepresentable text remains a
 Unicode draft; only serialization to disk fails. Crash journals stay UTF-8 JSON and retain target-format
@@ -64,7 +77,7 @@ legacy-encoded shell edits merely because there is no text-operation receipt.
 
 ## Entrypoints
 
-- `authority.ts`: `createDocumentAuthority(options)` — workspace identity, revisioned read/write/move/delete, watch, recovery journals, immutable Thread source captures, and authenticated Surface operations for Integration, recovery and workspace edits. Production binds the Rust file-resource backend: write/move/delete and mixed surface/disk operations use its exact/subtree gate and conditional filesystem operations. `inspectWorkspace(workspaceId)` returns `{ workspaceId, hostId, root }` after physical-root admission. `admitWorkspaceRegistration(workspaceId, signal?)` checks the original Host registration and current deployment trust without reopening that directory; its `canonicalPath` identifies a configuration namespace, not a physical capability. Both methods are Host-only collaborators, not renderer DocumentsAPI methods.
+- `authority.ts`: `createDocumentAuthority(options)` — workspace identity, revisioned read/write/move/delete, watch, recovery journals, immutable Thread source captures, and authenticated Surface operations for Integration, recovery and workspace edits. Production binds the Rust file-resource backend. Write, move and delete return a service-unavailable error if that backend is absent. Standalone fixtures and embedders opt in to local disk writes through `fileMutationBackend: 'portable'` when they need to operate without a kernel. Mixed surface/disk operations use the kernel's exact/subtree gate and conditional filesystem operations. `inspectWorkspace(workspaceId)` returns `{ workspaceId, hostId, root }` after physical-root admission. `admitWorkspaceRegistration(workspaceId, signal?)` checks the original Host registration and current deployment trust without reopening that directory. Its `canonicalPath` identifies a configuration namespace. Both methods are Host-only collaborators.
 - `workspace-edit.ts` — ordered ordinary workspace edits. Preparation captures disk identities without
   retaining blobs or writing files, obtains affected Registry snapshots through the authenticated
   surface body channel, and simulates text versions, create/rename/delete options and annotations.
@@ -99,7 +112,7 @@ the final capture fence, not an atomic filesystem snapshot or content coherence.
 verification belong separately to the Rust capture owner below. Windows/network/unsupported roots still fully recheck
 their directory inventory; no Windows filesystem guarantee is inferred from Linux checks.
 
-`../harness/working-state/source-preparation.ts` captures the selected paths, then supplies the original
+`../workspace/working-state/source-preparation.ts` captures the selected paths, then supplies the original
 physical states to `file.captureBatch` for whole-baseline verification. The Host retains physical modes
 before the Windows Git-index projection; explicit scope files join the same verification and their
 namespace is rechecked afterward.

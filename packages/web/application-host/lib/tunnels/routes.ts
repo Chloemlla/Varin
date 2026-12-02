@@ -1,5 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
-import type { TunnelController, TunnelIntent, TunnelMode, TunnelProviderId } from './types.js';
+import {
+  TUNNEL_MODE_MANAGED_LOCAL, TUNNEL_MODE_MANAGED_REMOTE, TUNNEL_MODE_QUICK,
+  TUNNEL_PROVIDER_CLOUDFLARE, TunnelServiceError, isSupportedTunnelMode, normalizeOptionalPath,
+  normalizeTunnelMode, normalizeTunnelProvider, type TunnelIntent, type TunnelMode, type TunnelProviderId,
+} from './types.js';
 import type { TunnelProviderRegistry } from './registry.js';
 
 type TunnelService = ReturnType<typeof import('./index.js').createTunnelService>;
@@ -7,30 +12,13 @@ type TunnelAuth = ReturnType<typeof import('../platform/tunnel-auth.js').createT
 type ManagedConfigRuntime = ReturnType<typeof import('./managed-config.js').createManagedTunnelConfigRuntime>;
 
 export interface TunnelRoutesDependencies {
-  TUNNEL_MODE_MANAGED_LOCAL: TunnelMode;
-  TUNNEL_MODE_MANAGED_REMOTE: TunnelMode;
-  TUNNEL_MODE_QUICK: TunnelMode;
-  TUNNEL_PROVIDER_CLOUDFLARE: TunnelProviderId;
-  TunnelServiceError: typeof import('./types.js').TunnelServiceError;
-  URL: typeof URL;
-  crypto: { randomUUID(): string };
   getActivePort(): number | null;
-  getActiveTunnelController(): TunnelController | null;
-  getRuntimeManagedRemoteTunnelHostname(): string;
-  getRuntimeManagedRemoteTunnelToken(): string;
-  isSupportedTunnelMode: typeof import('./types.js').isSupportedTunnelMode;
   normalizeManagedRemoteTunnelHostname(value: unknown): string | undefined;
-  normalizeOptionalPath: typeof import('./types.js').normalizeOptionalPath;
   normalizeTunnelBootstrapTtlMs(value: unknown): number | null;
-  normalizeTunnelMode: typeof import('./types.js').normalizeTunnelMode;
-  normalizeTunnelProvider: typeof import('./types.js').normalizeTunnelProvider;
   normalizeTunnelSessionTtlMs(value: unknown): number;
   readManagedRemoteTunnelConfigFromDisk: ManagedConfigRuntime['readManagedRemoteTunnelConfigFromDisk'];
   readSettingsFromDisk(): Promise<Record<string, unknown>>;
   resolveManagedRemoteTunnelToken: ManagedConfigRuntime['resolveManagedRemoteTunnelToken'];
-  setActiveTunnelController(controller: TunnelController | null): void;
-  setRuntimeManagedRemoteTunnelHostname(value: string): void;
-  setRuntimeManagedRemoteTunnelToken(value: string): void;
   tunnelAuthController: TunnelAuth;
   tunnelProviderRegistry: TunnelProviderRegistry;
   tunnelService: TunnelService;
@@ -40,38 +28,41 @@ export interface TunnelRoutesDependencies {
 const asRecord = (value: unknown): Record<string, unknown> => (
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 );
+const trimmedString = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 
 export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies) => {
   const {
-    crypto,
-    URL,
     tunnelService,
     tunnelProviderRegistry,
     tunnelAuthController,
     readSettingsFromDisk,
     readManagedRemoteTunnelConfigFromDisk,
-    normalizeTunnelProvider,
-    normalizeTunnelMode,
-    normalizeOptionalPath,
     normalizeManagedRemoteTunnelHostname,
     normalizeTunnelBootstrapTtlMs,
     normalizeTunnelSessionTtlMs,
-    isSupportedTunnelMode,
     upsertManagedRemoteTunnelToken,
     resolveManagedRemoteTunnelToken,
-    TUNNEL_MODE_QUICK,
-    TUNNEL_MODE_MANAGED_LOCAL,
-    TUNNEL_MODE_MANAGED_REMOTE,
-    TUNNEL_PROVIDER_CLOUDFLARE,
-    TunnelServiceError,
     getActivePort,
-    getRuntimeManagedRemoteTunnelHostname,
-    setRuntimeManagedRemoteTunnelHostname,
-    getRuntimeManagedRemoteTunnelToken,
-    setRuntimeManagedRemoteTunnelToken,
-    getActiveTunnelController,
-    setActiveTunnelController,
   } = dependencies;
+  let runtimeManagedRemote: { hostname: string; token: string } | undefined;
+
+  const resolveLaunchInputs = async (
+    provider: TunnelProviderId,
+    endpoint: Record<string, unknown>,
+    credentials: Record<string, unknown>,
+    settings: Record<string, unknown>,
+    saved?: Awaited<ReturnType<ManagedConfigRuntime['readManagedRemoteTunnelConfigFromDisk']>>,
+  ) => {
+    const presetId = trimmedString(endpoint.managedRemoteTunnelPresetId);
+    const hostname = [endpoint.hostname, endpoint.tunnelHostname, endpoint.managedRemoteTunnelHostname, settings.managedRemoteTunnelHostname]
+      .map(normalizeManagedRemoteTunnelHostname).find(Boolean);
+    const configPath = normalizeOptionalPath(endpoint.configPath) ?? normalizeOptionalPath(settings.managedLocalTunnelConfigPath);
+    const token = [credentials.token, credentials.tunnelToken, credentials.managedRemoteTunnelToken].map(trimmedString).find(Boolean)
+      || (hostname && runtimeManagedRemote?.hostname === hostname ? runtimeManagedRemote.token : '')
+      || (provider === TUNNEL_PROVIDER_CLOUDFLARE ? await resolveManagedRemoteTunnelToken({ presetId, hostname }, saved) : '')
+      || trimmedString(settings.managedRemoteTunnelToken);
+    return { presetId, hostname, configPath, token };
+  };
 
   const resolveActiveNormalizedTunnelMode = (): TunnelMode => {
     const mode = tunnelService.resolveActiveMode();
@@ -95,11 +86,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
     }
   };
 
-  const resolvePreferredTunnelProvider = async (reqBody: unknown = null): Promise<TunnelProviderId> => {
-    const body = asRecord(reqBody);
-    if (typeof body.provider === 'string' && body.provider.trim().length > 0) {
-      return normalizeTunnelProvider(body.provider);
-    }
+  const resolvePreferredTunnelProvider = async (): Promise<TunnelProviderId> => {
     const activeProvider = tunnelService.resolveActiveProvider();
     if (activeProvider) {
       return normalizeTunnelProvider(activeProvider);
@@ -130,8 +117,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
     const normalizedHostname = hostname ?? '';
     const normalizedToken = token ?? '';
     if (provider === TUNNEL_PROVIDER_CLOUDFLARE && mode === TUNNEL_MODE_MANAGED_REMOTE) {
-      setRuntimeManagedRemoteTunnelHostname(normalizedHostname);
-      setRuntimeManagedRemoteTunnelToken(normalizedToken);
+      runtimeManagedRemote = { hostname: normalizedHostname, token: normalizedToken };
 
       if (normalizedToken && normalizedHostname) {
         await upsertManagedRemoteTunnelToken({
@@ -299,43 +285,18 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         const params = req.query || {};
         const body = req.body || {};
 
-        const providerId = typeof params.provider === 'string' && params.provider.trim().length > 0
-          ? normalizeTunnelProvider(params.provider)
-          : await resolvePreferredTunnelProvider();
+        const settings = await readSettingsFromDisk();
+        const providerId = normalizeTunnelProvider(trimmedString(params.provider) || tunnelService.resolveActiveProvider() || settings.tunnelProvider);
         const modeFilter = typeof params.mode === 'string' && params.mode.trim().length > 0
           ? params.mode.trim().toLowerCase()
           : null;
 
-        const settings = await readSettingsFromDisk();
-        const selectedPresetId = typeof params.managedRemoteTunnelPresetId === 'string'
-          ? params.managedRemoteTunnelPresetId.trim()
-          : '';
-        const requestConfigPath = normalizeOptionalPath(params.configPath)
-          ?? normalizeOptionalPath(settings?.managedLocalTunnelConfigPath);
-        const requestManagedRemoteHostname = normalizeManagedRemoteTunnelHostname(params.managedRemoteTunnelHostname);
-        const requestTunnelHostname = normalizeManagedRemoteTunnelHostname(params.tunnelHostname);
-        const requestHostname = normalizeManagedRemoteTunnelHostname(params.hostname);
-        const hostnameFromSettings = normalizeManagedRemoteTunnelHostname(settings?.managedRemoteTunnelHostname);
-        const hostname = requestHostname || requestTunnelHostname || requestManagedRemoteHostname || hostnameFromSettings;
-
-        const requestManagedRemoteToken = typeof body.managedRemoteTunnelToken === 'string'
-          ? body.managedRemoteTunnelToken.trim()
-          : '';
-        const requestTunnelToken = typeof body.tunnelToken === 'string'
-          ? body.tunnelToken.trim()
-          : '';
-        const requestToken = typeof body.token === 'string'
-          ? body.token.trim()
-          : '';
         const requestTokenProvided = body.managedRemoteTunnelTokenProvided === true
           || body.tunnelTokenProvided === true
           || body.tokenProvided === true;
         const requestHostnameProvided = body.managedRemoteTunnelHostnameProvided === true
           || body.tunnelHostnameProvided === true
           || body.hostnameProvided === true;
-        const storedManagedRemoteToken = typeof settings?.managedRemoteTunnelToken === 'string'
-          ? settings.managedRemoteTunnelToken.trim()
-          : '';
         const managedRemoteTunnelConfig = await readManagedRemoteTunnelConfigFromDisk();
         const serverHasSavedManagedRemoteProfile = managedRemoteTunnelConfig.tunnels.some((entry) => {
           const savedHostname = normalizeManagedRemoteTunnelHostname(entry?.hostname);
@@ -344,17 +305,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         });
         const cliHasSavedManagedRemoteProfile = params.hasSavedManagedRemoteProfile === '1';
         const hasSavedManagedRemoteProfile = serverHasSavedManagedRemoteProfile || cliHasSavedManagedRemoteProfile;
-        const configManagedRemoteToken = providerId === TUNNEL_PROVIDER_CLOUDFLARE
-          ? await resolveManagedRemoteTunnelToken({ presetId: selectedPresetId, hostname })
-          : '';
-        const runtimeHostname = getRuntimeManagedRemoteTunnelHostname();
-        const runtimeToken = getRuntimeManagedRemoteTunnelToken();
-        const token = requestToken
-          || requestTunnelToken
-          || requestManagedRemoteToken
-          || ((runtimeHostname && hostname && runtimeHostname === hostname) ? runtimeToken : '')
-          || configManagedRemoteToken
-          || storedManagedRemoteToken;
+        const { hostname, token, configPath } = await resolveLaunchInputs(providerId, params, body, settings, managedRemoteTunnelConfig);
 
         const doctorRequest = {
           mode: modeFilter,
@@ -362,7 +313,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
           token,
           tokenProvided: requestTokenProvided,
           hostnameProvided: requestHostnameProvided,
-          configPath: requestConfigPath,
+          configPath,
           hasSavedManagedRemoteProfile,
         };
 
@@ -400,7 +351,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
           hostname: entry.hostname,
         }));
         const hasStoredManagedRemoteToken = typeof settings?.managedRemoteTunnelToken === 'string' && settings.managedRemoteTunnelToken.trim().length > 0;
-        const hasManagedRemoteTunnelToken = getRuntimeManagedRemoteTunnelToken().length > 0 || managedRemoteTunnelConfig.tunnels.length > 0 || hasStoredManagedRemoteToken;
+        const hasManagedRemoteTunnelToken = Boolean(runtimeManagedRemote?.token) || managedRemoteTunnelConfig.tunnels.length > 0 || hasStoredManagedRemoteToken;
         const bootstrapTtlMs = settings?.tunnelBootstrapTtlMs === null
           ? null
           : normalizeTunnelBootstrapTtlMs(settings?.tunnelBootstrapTtlMs);
@@ -446,7 +397,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
           || activeTunnelMode !== activeNormalizedMode;
         if (needsActiveTunnelSync) {
           tunnelAuthController.setActiveTunnel({
-            tunnelId: activeTunnelId || crypto.randomUUID(),
+            tunnelId: activeTunnelId || randomUUID(),
             publicUrl,
             mode: activeNormalizedMode,
           });
@@ -524,30 +475,9 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         if (typeof _req?.body?.mode === 'string' && _req.body.mode.trim().length > 0 && !isSupportedTunnelMode(mode)) {
           return res.status(422).json({ ok: false, error: `Unsupported tunnel mode: ${mode}`, code: 'mode_unsupported' });
         }
-        const selectedPresetId = typeof _req?.body?.managedRemoteTunnelPresetId === 'string' ? _req.body.managedRemoteTunnelPresetId.trim() : '';
-        const selectedPresetName = typeof _req?.body?.managedRemoteTunnelPresetName === 'string' ? _req.body.managedRemoteTunnelPresetName.trim() : '';
-        const requestConfigPath = normalizeOptionalPath(_req?.body?.configPath)
-          ?? normalizeOptionalPath(settings?.managedLocalTunnelConfigPath);
-        const requestManagedRemoteHostname = normalizeManagedRemoteTunnelHostname(_req?.body?.managedRemoteTunnelHostname);
-        const requestTunnelHostname = normalizeManagedRemoteTunnelHostname(_req?.body?.tunnelHostname);
-        const requestHostname = normalizeManagedRemoteTunnelHostname(_req?.body?.hostname);
-        const hostnameFromSettings = normalizeManagedRemoteTunnelHostname(settings?.managedRemoteTunnelHostname);
-        const hostname = requestHostname || requestTunnelHostname || requestManagedRemoteHostname || hostnameFromSettings;
-        const requestManagedRemoteToken = typeof _req?.body?.managedRemoteTunnelToken === 'string' ? _req.body.managedRemoteTunnelToken.trim() : '';
-        const requestTunnelToken = typeof _req?.body?.tunnelToken === 'string' ? _req.body.tunnelToken.trim() : '';
-        const requestToken = typeof _req?.body?.token === 'string' ? _req.body.token.trim() : '';
-        const storedManagedRemoteToken = typeof settings?.managedRemoteTunnelToken === 'string' ? settings.managedRemoteTunnelToken.trim() : '';
-        const configManagedRemoteToken = provider === TUNNEL_PROVIDER_CLOUDFLARE
-          ? await resolveManagedRemoteTunnelToken({ presetId: selectedPresetId, hostname })
-          : '';
-        const runtimeHostname = getRuntimeManagedRemoteTunnelHostname();
-        const runtimeToken = getRuntimeManagedRemoteTunnelToken();
-        const token = requestToken
-          || requestTunnelToken
-          || requestManagedRemoteToken
-          || ((runtimeHostname && hostname && runtimeHostname === hostname) ? runtimeToken : '')
-          || configManagedRemoteToken
-          || storedManagedRemoteToken;
+        const body = asRecord(_req.body);
+        const { presetId: selectedPresetId, hostname, token, configPath: requestConfigPath } = await resolveLaunchInputs(provider, body, body, settings);
+        const selectedPresetName = trimmedString(body.managedRemoteTunnelPresetName);
         const requestConnectTtlMs = typeof _req?.body?.connectTtlMs === 'number' && Number.isFinite(_req.body.connectTtlMs)
           ? normalizeTunnelBootstrapTtlMs(_req.body.connectTtlMs)
           : undefined;
@@ -589,7 +519,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         }
 
         tunnelAuthController.setActiveTunnel({
-          tunnelId: replacedTunnel || !previousTunnelId ? crypto.randomUUID() : previousTunnelId,
+          tunnelId: replacedTunnel || !previousTunnelId ? randomUUID() : previousTunnelId,
           publicUrl,
           mode,
         });
@@ -630,11 +560,12 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         });
       } catch (error) {
         console.error('Failed to start tunnel:', error);
-        setActiveTunnelController(null);
-        tunnelAuthController.clearActiveTunnel();
+        if (!tunnelService.getPublicUrl()) tunnelAuthController.clearActiveTunnel();
         if (error instanceof TunnelServiceError) {
           const status = error.code === 'missing_dependency'
             ? 400
+            : error.code === 'startup_cancelled'
+              ? 409
             : (error.code === 'validation_error' || error.code === 'provider_unsupported' || error.code === 'mode_unsupported'
               ? 422
               : 500);
@@ -644,7 +575,7 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
       }
     });
 
-    app.post('/api/varin/tunnel/stop', (_req, res) => {
+    app.post('/api/varin/tunnel/stop', async (_req, res) => {
       let revokedBootstrapCount = 0;
       let invalidatedSessionCount = 0;
       const activeTunnelId = tunnelAuthController.getActiveTunnelId();
@@ -655,13 +586,14 @@ export const createTunnelRoutesRuntime = (dependencies: TunnelRoutesDependencies
         invalidatedSessionCount = revoked.invalidatedSessionCount;
       }
 
-      if (getActiveTunnelController()) {
-        console.log('Stopping active tunnel (user requested)...');
-        tunnelService.stop();
-      }
-
       tunnelAuthController.clearActiveTunnel();
-      res.json({ ok: true, revokedBootstrapCount, invalidatedSessionCount });
+      try {
+        await tunnelService.stop();
+        res.json({ ok: true, revokedBootstrapCount, invalidatedSessionCount });
+      } catch (error) {
+        console.error('Failed to stop tunnel:', error);
+        res.status(500).json({ ok: false, error: 'Failed to stop tunnel', code: 'stop_failed' });
+      }
     });
   };
 

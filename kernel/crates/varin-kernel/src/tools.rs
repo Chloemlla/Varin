@@ -2301,13 +2301,9 @@ impl KernelToolExecutor {
             .iter()
             .find(|schema| schema.name == call.name)
             .expect("selected tool");
-        if !request.tools.iter().any(|schema| schema == expected
-            // Same-version built-in wording/disclosure updates and frozen v1 requests
-            // keep their admitted call contract; ResourceOperation::parse validates arguments.
-            || (schema.name == call.name
-                && schema.version == call.schema_version
-                && (call.schema_version == expected.version || call.schema_version == "1"
-                    || call.schema_version == "2" && expected.version == "5"))) {
+        if !request.tools.iter().any(|schema| schema.name == call.name && schema.version == call.schema_version
+            && (schema.same_execution_contract(expected) || call.schema_version == "1"
+                || call.schema_version == "2" && expected.version == "5")) {
             return Err(ExecutionError::new(
                 "stale_tool_schema",
                 "tool does not match the frozen request schema",
@@ -2341,7 +2337,7 @@ impl ToolExecutor for KernelToolExecutor {
             executor: self_,
             call: call.clone(),
             request: request.clone(),
-            prepared_file: Default::default(),
+            local_contract: Default::default(),
             operation,
         }))
     }
@@ -2530,48 +2526,48 @@ impl KernelToolExecutor {
         contract: &ToolContract,
         cancel: &CancellationToken,
     ) -> Result<(), ExecutionError> {
-        if let ResourceOperation::FileRead(args)=operation {self.require_search_path(&args.path)?;}
-        if context.run_id != self.binding.run_id || context.operation_id.is_empty() {
-            return Err(ExecutionError::new(
-                "unauthorized",
-                "tool execution identity does not match bound Run",
-            ));
-        }
-        if matches!(operation,ResourceOperation::FileReadBatch(_)) {
-            if &self.planned_contract(context,call,operation,cancel)? != contract {
-                return Err(ExecutionError::new("read_scope_changed","Batch read resource scope changed; retry the original request"));
-            }
-            return Ok(());
-        }
-        if self.binding.remote_authority.is_some()
-            && !operation.coordinator_owned()
-        {
-            return if &self.planned_contract(context, call, operation, cancel)? == contract {
-                Ok(())
+        self.validate_execution_identity(context, operation)?;
+        let managed = self.binding.remote_authority.is_some() && !operation.coordinator_owned();
+        if &self.planned_contract(context, call, operation, cancel)? != contract {
+            let (code, message) = if matches!(operation, ResourceOperation::FileReadBatch(_)) {
+                ("read_scope_changed", "Batch read resource scope changed; retry the original request")
+            } else if managed {
+                ("source_contract", "Managed resource contract changed")
             } else {
-                Err(ExecutionError::new(
-                    "source_contract",
-                    "Managed resource contract changed",
-                ))
+                ("stale_tool_contract", "tool contract changed")
             };
+            return Err(ExecutionError::new(code, message));
         }
-        if let ResourceOperation::RetrievalQuery(args) = &operation {
-            if &self.contract(call, &operation) != contract {
-                return Err(ExecutionError::new(
-                    "stale_tool_contract",
-                    "retrieval contract changed",
-                ));
-            }
-            return self.authorize_retrieval(context, call, args, cancel);
+        if managed { return Ok(()); }
+        self.authorize_planned_local_operation(context, call, operation, cancel)
+    }
+
+    fn validate_execution_identity(
+        &self,
+        context: &ToolExecutionContext,
+        operation: &ResourceOperation,
+    ) -> Result<(), ExecutionError> {
+        if context.run_id != self.binding.run_id || context.operation_id.is_empty() {
+            return Err(ExecutionError::new("unauthorized", "tool execution identity does not match bound Run"));
         }
-        if &self.planned_contract(context, call, &operation, cancel)? != contract {
-            return Err(ExecutionError::new(
-                "stale_tool_contract",
-                "tool contract changed",
-            ));
-        }
-        if self.physical_file(&operation) {
+        if let ResourceOperation::FileRead(args) = operation { self.require_search_path(&args.path)?; }
+        Ok(())
+    }
+
+    fn authorize_planned_local_operation(
+        &self,
+        context: &ToolExecutionContext,
+        call: &ToolCall,
+        operation: &ResourceOperation,
+        cancel: &CancellationToken,
+    ) -> Result<(), ExecutionError> {
+        if self.physical_file(operation) {
+            // The physical owner checks the live grant and admitted resource
+            // key under its lease, immediately before access.
             return Ok(());
+        }
+        if let ResourceOperation::RetrievalQuery(args) = operation {
+            return self.authorize_retrieval(context, call, args, cancel);
         }
         self.resources
             .call(&self.binding, context, operation.clone(), true, cancel)
@@ -2722,7 +2718,7 @@ impl KernelToolExecutor {
             Ok(result) if mutation && result["status"] == "conflict" => {
                 let (code, message) = match result["reason"].as_str() {
                     Some("create_target_exists") => ("file_exists", "The create target already exists. Choose another path, or read it and explicitly replace/edit it if that is intended."),
-                    Some("replace_target_missing") => ("file_missing", "The replace target does not exist. Use mode: create if a new file is intended."),
+                    Some("replace_target_missing") => ("file_missing", "The target is missing. Create it with file_write({path, content})."),
                     _ if call.schema_version == "1" => ("file_version_conflict", "Read the current path and use the returned readVersion."),
                     _ => ("file_version_conflict", "Read the current path with file_read, review its contents, then use the returned ref to write or edit."),
                 };
@@ -2796,7 +2792,7 @@ struct KernelCall {
     executor: Arc<KernelToolExecutor>,
     call: ToolCall,
     request: FrozenToolContext,
-    prepared_file: std::sync::OnceLock<ToolContract>,
+    local_contract: std::sync::OnceLock<ToolContract>,
     operation: ResourceOperation,
 }
 fn execution_context(run_id: &str, call: &ToolCall, origin: &ToolOrigin) -> ToolExecutionContext {
@@ -2853,8 +2849,8 @@ impl PreparedToolCall for KernelCall {
             &execution_context(&self.request.run_id, &self.call, &self.request.origin),
             &self.call, &self.operation, cancel,
         )?;
-        if self.executor.binding.remote_authority.is_none() && self.executor.physical_file(&self.operation) {
-            let _ = self.prepared_file.set(contract.clone());
+        if self.executor.binding.remote_authority.is_none() || self.operation.coordinator_owned() {
+            let _ = self.local_contract.set(contract.clone());
         }
         Ok(contract)
     }
@@ -2888,12 +2884,11 @@ impl PreparedToolCall for KernelCall {
             && self.request.source.as_ref()!=Some(&self.executor.binding.source_selection().map_err(|error|ExecutionError::new("source_changed",error.to_string()))?) {
             return Err(ExecutionError::new("source_changed","Retrieval source differs from the original frozen request"));
         }
-        if self.prepared_file.get() == Some(contract)
+        if self.local_contract.get() == Some(contract)
             && context.run_id == self.request.run_id
             && context.operation_id == self.request.origin.operation_id(&self.call.call_id) {
-            if let ResourceOperation::FileRead(args) = &self.operation { self.executor.require_search_path(&args.path)?; }
-            // Actual I/O validates the live grant and the approved resource key when acquiring its lease.
-            return Ok(());
+            self.executor.validate_execution_identity(context, &self.operation)?;
+            return self.executor.authorize_planned_local_operation(context, &self.call, &self.operation, cancel);
         }
         self.executor.authorize_operation(context, &self.call, &self.operation, contract, cancel)
     }
@@ -2994,29 +2989,16 @@ fn tool_schema(kind: ToolKind) -> Value {
 /// Reconstruct the inner native declaration of an already selected legacy route.
 pub(crate) fn frozen_file_schema(schema: &mut ToolSchema, selected: &[ToolSchema]) {
     let Some(original) = selected.iter().find(|tool| tool.name == schema.name) else { return };
-    if schema.name == "file_read" {
-        // A wrapper compares the complete frozen declaration, including descriptions.
-        const OLD: &str = "Text encoding override; pass returned content.format as sourceFormat on writes.";
-        let field = "/oneOf/0/properties/encoding/description";
-        if original.schema.pointer(field).and_then(Value::as_str) == Some(OLD) {
-            if let Some(description) = schema.schema.pointer_mut(field) { *description = json!(OLD); }
-        }
-        return;
+    if schema.version == "5" && matches!(original.version.as_str(), "1" | "2" | "3" | "4") {
+        legacy_file_schema(schema);
     }
-    if schema.version != "5" { return; }
-    if !matches!(original.version.as_str(), "1" | "2" | "3" | "4") { return; }
-    legacy_file_schema(schema);
+    if schema.same_execution_contract(original) { schema.clone_from(original); }
 }
 
 pub(crate) fn legacy_file_schema(schema: &mut ToolSchema) {
     let kind = ToolKind::from_name(&schema.name).expect("native file mutation");
     schema.version = "2".into();
     schema.schema = v2_tool_schema(kind);
-    schema.description = match kind {
-        ToolKind::FileWrite => "Create a new file or replace an existing file using its read version.",
-        ToolKind::FileEdit => "Apply exact text edits against a file read version in the admitted writable workspace.",
-        _ => unreachable!(),
-    }.into();
 }
 
 fn v2_tool_schema(kind: ToolKind) -> Value {
@@ -3381,13 +3363,13 @@ pub(crate) fn finish_resource_blob_read(
     result: Result<crate::storage::blob_reads::PreparedBlobRead, KernelError>,
 ) -> Result<Value, ResourceFailure> {
     (|| {
-        let (grant, _) = storage.authorize(
+        let (grant, _) = storage.authorize_subject(
             Some(&request.binding.grant_id),
             epoch,
             host_id,
             host_generation,
             task.method(),
-            task.params(),
+            &task.authorization_subject(),
         )?;
         validate_binding(&grant, &request.binding, &request.context)?;
         let effective = storage.deferred_source_binding(&request.binding, &grant)?
@@ -3804,8 +3786,8 @@ pub(crate) fn execute_source_tool(
                 .ok_or_else(|| KernelError::Storage("Process owner unavailable".into()))?
                 .access(binding.clone(), id)?;
         } else {
-            executor
-                .authorize_operation(&context, &call, &operation, &contract, &cancel)
+            executor.validate_execution_identity(&context, &operation)
+                .and_then(|()| executor.authorize_planned_local_operation(&context, &call, &operation, &cancel))
                 .map_err(|e| KernelError::Authorization(e.to_string()))?;
         }
         return Ok(serde_json::to_value(contract)?);

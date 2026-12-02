@@ -1,4 +1,4 @@
-import { createScheduledTasksHttpAPI } from '@varin/application-client';
+import { createScheduledTasksHttpAPI, createWorkspaceHttpAPI, getRuntimeDocumentsHttpClient, getRuntimeGitHttpClient } from '@varin/application-client';
 import { createConversationOrganizationHttpAPI, createAgentProfilesHttpAPI, createThreadsHttpAPI, createBotsHttpAPI } from '@varin/application-client';
 import type { RuntimeAPIs } from '@varin/application-client';
 import {
@@ -9,20 +9,17 @@ import {
 } from '@varin/application-client';
 import { useDirectoryStore } from '@varin/ui/stores/useDirectoryStore';
 import { createWebTerminalAPI } from './terminal';
-import { createWebGitAPI } from './git';
 import { createWebFilesAPI } from './files';
-import { createWebSettingsAPI } from './settings';
+import { createSettingsHttpClient } from '@varin/application-client';
 import { createWebPermissionsAPI } from './permissions';
 import { createWebNotificationsAPI } from './notifications';
 import { createWebToolsAPI } from './tools';
 import { createWebPushAPI } from './push';
 import { createWebGitHubAPI } from './github';
-import { createWebWorkspaceAPI } from './workspace';
 import { createWebMobileAPI } from './mobile';
 import { createWebSmartSearchAPI } from './smart-search';
 import { createWebClientAuthAPI } from './clientAuth';
 import { createWebExtensionsAPI } from './extensions';
-import { createWebDocumentsAPI } from './documents';
 import { createWebWorkspaceSearchAPI } from './workspace-search';
 import { createWebLanguageServicesAPI } from './language';
 import { createWebLanguageSupportAPI } from './language-support';
@@ -57,17 +54,17 @@ export const createWebAPIs = (options: WebAPIsOptions = {}): RuntimeAPIs => {
     agentProfiles: createAgentProfilesHttpAPI(),
     schedules: createScheduledTasksHttpAPI(),
     terminal: createWebTerminalAPI(),
-    git: createWebGitAPI(),
-    workspace: createWebWorkspaceAPI(),
+    git: getRuntimeGitHttpClient(),
+    workspace: createWorkspaceHttpAPI(),
     files: createWebFilesAPI({ urls: activeUrls, getDirectory: () => useDirectoryStore.getState().currentDirectory }),
-    documents: createWebDocumentsAPI(),
+    get documents() { return getRuntimeDocumentsHttpClient(); },
     workspaceSearch: createWebWorkspaceSearchAPI(),
     language: createWebLanguageServicesAPI(),
     languageSupport: createWebLanguageSupportAPI(),
     tasks: createWebWorkspaceTasksAPI(),
     debug: createWebWorkspaceDebugAPI(),
     tests: createWebWorkspaceTestAPI(),
-    settings: createWebSettingsAPI(),
+    settings: createSettingsHttpClient(),
     permissions: createWebPermissionsAPI(),
     notifications: createWebNotificationsAPI(),
     github: createWebGitHubAPI({ urls: activeUrls }),

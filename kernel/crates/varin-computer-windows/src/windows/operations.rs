@@ -66,7 +66,7 @@ impl Runtime {
         let result = self.execute_inner(request);
         if result.is_err() {
             if let Some(automation) = &self.automation {
-                automation.rollback_retained(&retained);
+                automation.rollback_retained(retained);
             }
         }
         result
@@ -79,7 +79,7 @@ impl Runtime {
             if request.tool == "capabilities" {
                 let available = window::desktop_available();
                 response["capabilities"] = json!({"platform":"windows","driver":"windows-uia","driverVersion":env!("VARIN_COMPUTER_VERSION"),
-                    "applicationTools":{"browser":false,"office":false},"observeTree":available&&!self.capture_only,"screenshot":available,
+                    "applicationTools":{"browser":false,"office":available&&!self.capture_only&&super::office::live_available()},"observeTree":available&&!self.capture_only,"screenshot":available,
                     "elementAction":available&&!self.capture_only,
                     "semanticQuery":available&&!self.capture_only,"scopedObservation":available&&!self.capture_only,
                     "semanticActions":if available&&!self.capture_only {json!(["set_checked","set_expanded","select","scroll_into_view"])} else {json!([])},"semanticEvents":"polling","coordinateInput":available&&!self.capture_only,"textInput":available&&!self.capture_only,
@@ -127,6 +127,20 @@ impl Runtime {
                 Ok(json!({"ok":true}))
             }
             "open" => open(&self.owner, request),
+            "office" => {
+                self.owner.mechanism("office_automation");
+                let mut result = super::office::live(request, || self.owner.semantic().map_err(|error| error.to_string().into()))
+                    .map_err(|error| {
+                        let code = if error.is::<super::office::OfficeDialog>() {
+                            "office-dialog-open"
+                        } else {
+                            "driver-error"
+                        };
+                        Failure::new(code, error.to_string())
+                    })?;
+                result["receipt"] = self.owner.receipt(None);
+                Ok(result)
+            }
             "click"
             | "perform_secondary_action"
             | "scroll"
@@ -1639,6 +1653,18 @@ mod semantic_tests {
         assert_eq!(found.records.len(), 1);
         let observed = found.records[0].clone();
         assert_eq!(observed.checked, Some(json!(false)));
+        let bounded = automation
+            .query(
+                &root,
+                &root,
+                &bounds,
+                &request(json!({"id":"bounded","tool":"query_elements","max_tree_nodes":100,
+                    "match":{"role":"checkbox","name":"Auto save"}})),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(bounded.records.len(), 1);
+        assert_eq!(bounded.records[0].native_element_id, observed.native_element_id);
         let selected = automation
             .relocate(&root, &observed, || Ok(()))
             .unwrap()
@@ -1709,6 +1735,11 @@ mod semantic_tests {
                 .code,
             "target_lost"
         );
+        let found_again = automation
+            .query(&root, &root, &bounds, &find_checkbox, || Ok(()))
+            .unwrap();
+        assert_eq!(found_again.records.len(), 1);
+        assert_ne!(found_again.records[0].native_element_id, observed.native_element_id);
         let hwnd = fixture.hwnd();
         drop(fixture);
         // Destroy notifications invalidate tokens independently of title/PID,

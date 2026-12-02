@@ -1,5 +1,6 @@
-import { create } from 'zustand';
-import { getRuntimeKey } from '@varin/application-client';
+import { useSyncExternalStore } from 'react';
+import { createStore, useStore } from 'zustand';
+import { getHostSessionResource, getRuntimeEndpointGeneration, subscribeRuntimeEndpointChanged } from '@varin/application-client';
 import type {
   GitHubAPI,
   GitHubPullRequestContextResult,
@@ -9,27 +10,13 @@ import type {
 const PR_CONTEXT_TTL_MS = 30_000;
 const PR_CONTEXT_MAX_ENTRIES = 20;
 
-// JSON tuple key: runtime-scoped (a runtime switch must never serve another
-// backend's data) and parseable, so invalidation can compare the directory
-// exactly instead of by string prefix.
-export const getPrContextKey = (directory: string, number: number): string =>
-  JSON.stringify([getRuntimeKey(), directory, number]);
-
-const parsePrContextKey = (key: string): { runtimeKey: string; directory: string; number: number } | null => {
-  try {
-    const parsed: unknown = JSON.parse(key);
-    if (!Array.isArray(parsed) || parsed.length !== 3) {
-      return null;
-    }
-    const [runtimeKey, directory, number] = parsed;
-    if (typeof runtimeKey !== 'string' || typeof directory !== 'string' || typeof number !== 'number') {
-      return null;
-    }
-    return { runtimeKey, directory, number };
-  } catch {
-    return null;
-  }
-};
+export const getPrContextKey = (directory: string, number: number, sourceRepo?: GitHubRepoSelector | null): string =>
+  JSON.stringify([
+    directory,
+    number,
+    sourceRepo?.owner.toLowerCase(),
+    sourceRepo?.repo.toLowerCase(),
+  ]);
 
 type PrContextEntry = {
   result: GitHubPullRequestContextResult | null;
@@ -59,7 +46,7 @@ interface PrContextStoreState {
     number: number,
     options?: EnsureOptions,
   ) => Promise<GitHubPullRequestContextResult | null>;
-  invalidate: (directory: string, number?: number) => void;
+  invalidate: (directory: string, number?: number, sourceRepo?: GitHubRepoSelector | null) => void;
 }
 
 const createEntry = (): PrContextEntry => ({
@@ -70,7 +57,10 @@ const createEntry = (): PrContextEntry => ({
   error: null,
 });
 
-const inFlight = new Map<string, Promise<GitHubPullRequestContextResult | null>>();
+type PrContextRequest = {
+  includeCheckDetails: boolean;
+  promise: Promise<GitHubPullRequestContextResult | null>;
+};
 
 const boundEntries = (entries: Record<string, PrContextEntry>): Record<string, PrContextEntry> => {
   const all = Object.entries(entries);
@@ -80,90 +70,107 @@ const boundEntries = (entries: Record<string, PrContextEntry>): Record<string, P
     .slice(0, PR_CONTEXT_MAX_ENTRIES));
 };
 
-export const usePrContextStore = create<PrContextStoreState>()((set, get) => ({
-  entries: {},
+const createPrContextStore = (signal: AbortSignal) => {
+  const inFlight = new Map<string, PrContextRequest>();
+  const store = createStore<PrContextStoreState>()((set, get) => ({
+    entries: {},
 
-  ensure: async (github, directory, number, options) => {
-    const key = getPrContextKey(directory, number);
-    const includeCheckDetails = options?.includeCheckDetails ?? false;
+    ensure: async (github, directory, number, options) => {
+      if (signal.aborted) return null;
+      const sourceRepo = options?.sourceRepo ?? null;
+      const key = getPrContextKey(directory, number, sourceRepo);
+      const includeCheckDetails = options?.includeCheckDetails ?? false;
 
-    const existing = get().entries[key];
-    const isFresh = existing
-      && existing.result
-      && Date.now() - existing.fetchedAt < PR_CONTEXT_TTL_MS
-      && (existing.hasCheckDetails || !includeCheckDetails);
-    if (!options?.force && isFresh) {
-      return existing.result;
-    }
+      const existing = get().entries[key];
+      const isFresh = existing
+        && existing.result
+        && Date.now() - existing.fetchedAt < PR_CONTEXT_TTL_MS
+        && (existing.hasCheckDetails || !includeCheckDetails);
+      if (!options?.force && isFresh) {
+        return existing.result;
+      }
 
-    // A detail-inclusive request in flight satisfies everyone; a detail-free
-    // one only satisfies detail-free callers.
-    const inFlightKey = `${key}::${includeCheckDetails ? 'details' : 'plain'}`;
-    const detailedInFlight = inFlight.get(`${key}::details`);
-    const pending = detailedInFlight ?? (includeCheckDetails ? null : inFlight.get(inFlightKey));
-    if (pending && !options?.force) {
-      return pending;
-    }
+      const pending = inFlight.get(key);
+      if (pending) {
+        if (pending.includeCheckDetails || !includeCheckDetails) return pending.promise;
+        await pending.promise;
+        if (signal.aborted) return null;
+        return get().ensure(github, directory, number, options);
+      }
 
-    const request = (async (): Promise<GitHubPullRequestContextResult | null> => {
-      set((state) => ({
-        entries: {
-          ...state.entries,
-          [key]: { ...(state.entries[key] ?? createEntry()), isLoading: true, error: null },
-        },
-      }));
-      try {
-        const result = await github.prContext(directory, number, {
-          includeDiff: false,
-          includeCheckDetails,
-          sourceRepo: options?.sourceRepo ?? null,
-        });
-        set((state) => ({
-          entries: boundEntries({
-            ...state.entries,
-            [key]: {
-              result,
-              hasCheckDetails: includeCheckDetails,
-              fetchedAt: Date.now(),
-              isLoading: false,
-              error: null,
+      const isCurrent = (): boolean =>
+        !signal.aborted && inFlight.get(key) === request;
+      const load = async (): Promise<GitHubPullRequestContextResult | null> => {
+        try {
+          if (!isCurrent()) return null;
+          set((state) => ({
+            entries: {
+              ...state.entries,
+              [key]: { ...(state.entries[key] ?? createEntry()), isLoading: true, error: null },
             },
-          }),
-        }));
-        return result;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Failed to load pull request context';
-        set((state) => ({
-          entries: {
-            ...state.entries,
-            [key]: { ...(state.entries[key] ?? createEntry()), isLoading: false, error: message },
-          },
-        }));
-        return null;
-      } finally {
-        inFlight.delete(inFlightKey);
-      }
-    })();
-
-    inFlight.set(inFlightKey, request);
-    return request;
-  },
-
-  invalidate: (directory, number) => {
-    set((state) => {
-      const next: Record<string, PrContextEntry> = {};
-      for (const [key, entry] of Object.entries(state.entries)) {
-        const parsed = parsePrContextKey(key);
-        const matches = Boolean(
-          parsed
-          && parsed.directory === directory
-          && (number == null || parsed.number === number),
-        );
-        if (!matches) {
-          next[key] = entry;
+          }));
+          const result = await github.prContext(directory, number, {
+            includeDiff: false,
+            includeCheckDetails,
+            sourceRepo,
+          });
+          if (!isCurrent()) return null;
+          set((state) => ({
+            entries: boundEntries({
+              ...state.entries,
+              [key]: {
+                result,
+                hasCheckDetails: includeCheckDetails,
+                fetchedAt: Date.now(),
+                isLoading: false,
+                error: null,
+              },
+            }),
+          }));
+          return result;
+        } catch (error) {
+          if (!isCurrent()) return null;
+          const message = error instanceof Error ? error.message : 'Failed to load pull request context';
+          set((state) => ({
+            entries: {
+              ...state.entries,
+              [key]: { ...(state.entries[key] ?? createEntry()), isLoading: false, error: message },
+            },
+          }));
+          return null;
+        } finally {
+          if (inFlight.get(key) === request) inFlight.delete(key);
         }
-      }
-      return { entries: next };
-    });
-  },
-}));
+      };
+
+      const request: PrContextRequest = { includeCheckDetails, promise: Promise.resolve().then(load) };
+      inFlight.set(key, request);
+      return request.promise;
+    },
+
+    invalidate: (directory, number, sourceRepo) => {
+      if (signal.aborted) return;
+      const owner = sourceRepo?.owner.toLowerCase() ?? null;
+      const repo = sourceRepo?.repo.toLowerCase() ?? null;
+      const matches = (key: string): boolean => {
+        const [cachedDirectory, cachedNumber, cachedOwner, cachedRepo] = JSON.parse(key);
+        return cachedDirectory === directory && (number == null || cachedNumber === number)
+          && (sourceRepo === undefined || (owner === cachedOwner && repo === cachedRepo));
+      };
+      for (const key of inFlight.keys()) if (matches(key)) inFlight.delete(key);
+      set((state) => ({ entries: Object.fromEntries(Object.entries(state.entries).filter(([key]) => !matches(key))) }));
+    },
+  }));
+  signal.addEventListener('abort', () => {
+    inFlight.clear();
+    store.setState({ entries: {} });
+  }, { once: true });
+  return store;
+};
+
+const contextOwner = Symbol('Host pull request context');
+const getPrContextStore = () => getHostSessionResource(contextOwner, createPrContextStore);
+export const usePrContextStore = Object.assign(function usePrContext<T>(selector: (state: PrContextStoreState) => T): T {
+  useSyncExternalStore(subscribeRuntimeEndpointChanged, getRuntimeEndpointGeneration, getRuntimeEndpointGeneration);
+  return useStore(getPrContextStore(), selector);
+}, { getState: () => getPrContextStore().getState() });

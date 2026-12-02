@@ -1,6 +1,8 @@
 import { outlineObservation, semanticBaseline, semanticCondition, waitForSemanticSample, semanticDeadline } from './semantic-wait.js';
 import { BINARY_EVENT_CONTENT_TYPE, decodeBinaryEvents } from '@varin/application-client';
 import { ComputerError } from './computer-error.js';
+import { createDesktopObservations, observationElement, observationPage } from './observations.js';
+import { createDesktopInputRelease, type DesktopInputStop } from './input-release.js';
 import { parseComputerWorkRef, sameComputerWork, sameComputerExecution, type ComputerWorkRef, type ComputerExecutionRef, type ComputerWorkScope } from '@varin/protocol';
 import { decodeComputerRuntime, type ComputerPhysicalControl, type PendingComputerControlEvent, type PendingComputerControlCancellation, type ComputerInterrupted } from './computer-records.js';
 /**
@@ -14,7 +16,6 @@ import { decodeComputerRuntime, type ComputerPhysicalControl, type PendingComput
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -66,12 +67,11 @@ import type {
   ComputerVmCreateParams,
   ComputerVmDescriptor,
   ComputerVmProviderConfig,
-  ComputerVmState,
   ComputerVmStep,
 } from "@varin/protocol";
 import { KernelClientError, type KernelClient, type KernelScopedClient } from "../kernel/kernel-client.js";
 import type { KernelRecordResult } from "../kernel/protocol.generated.js";
-import { HarnessServiceError } from "../harness/service-error.js";
+import { HarnessServiceError } from "../service-error.js";
 import { retainProviderResponse, type ProviderStatus } from '../deployment/resource-provider.js';
 import {
   computerDriverDir,
@@ -81,15 +81,12 @@ import {
   type DriverResponse,
   type DriverSpawnSpec,
 } from "./driver-host.js";
-import { createLibvirtProvider } from "./libvirt-provider.js";
 import { createDesktopDriverPool } from "./desktop-drivers.js";
 import { createComputerEvidence } from "./computer-evidence.js";
 import { createComputerAutomation } from './computer-automation.js';
 import { createLinuxDesktop, LinuxDesktopChangeError, LinuxSoftwareError, type LinuxDesktopState, type LinuxSoftwareResult } from "./linux-desktop.js";
 import { inspectDesktopFile, openDesktopFile, writeDesktopFile, DesktopFileWriteError, type DesktopArtifactVersion } from "./desktop-artifact-files.js";
-import { prepareVmGuestSeed } from "./vm-guest-seed.js";
-import { resolveDebianCloudImage, downloadDebianCloudImage } from "./vm-guest-image.js";
-import { forgetVmGuestPassword, probeVmGuest, vmGuestBootstrapStatus, vmGuestIpv4, vmGuestPassword } from "./vm-guest-connection.js";
+import { createVmLifecycle } from "./vm-lifecycle.js";
 import type { VmExec, VmProvider } from "./vm-provider.js";
 
 /** Kernel workspace under which computer catalog records live. */
@@ -421,7 +418,7 @@ interface DesktopLane {
   physicalControl?: ComputerPhysicalControl;
   runtimeError?: Error;
   releasedInputOwnerId?: string;
-  inputStop?: { generation: number; writerStopped: boolean; done: Promise<boolean> };
+  inputStop?: DesktopInputStop;
   activity?: ComputerActivity;
   queue: QueuedOp[];
   running: boolean;
@@ -752,10 +749,10 @@ export function createComputerService(options: ComputerServiceOptions): Computer
   let localReady: Promise<{ machine: ComputerMachine; desktop: ComputerDesktop }> | null = null;
   const capabilityProbes = new Map<string, Promise<ComputerDesktop>>();
   /** Retained semantic references; screenshot freshness is tracked independently below. */
-  const observations = new Map<string, Map<string, ComputerObservation>>();
-  const coordinateObservations = new Map<string, string>();
-  const coordinateKey = (observation: ComputerObservation) => JSON.stringify([observation.desktopId, observation.app.pid, observation.windowHandle]);
-  const observationOwners = new Map<string, { key: string; actor: ComputerActor }>();
+  const observations = createDesktopObservations((desktopId, elements) => {
+    const driver = drivers.get(desktopId);
+    if (driver?.alive()) void driver.request({ tool: 'release_elements', elements }).catch(() => undefined);
+  });
   const remoteClaims = new Map<string, RemoteDesktopClaim>();
   const assignmentStreams = new Map<string, () => void>();
   const claimKey = (lease: ComputerLease) => lease.id;
@@ -1002,11 +999,12 @@ export function createComputerService(options: ComputerServiceOptions): Computer
   const boundLocalDesktop = (desktopId?: string): string | undefined =>
     desktopId && lanes.get(desktopId)?.local === true ? desktopId : undefined;
 
-  const machineFor = async (desktop: ComputerDesktop): Promise<ComputerMachine | null> => {
+  const readMachine = async (id: string): Promise<ComputerMachine | null> => {
     const client = await scoped();
-    const record = await client.getRecord(COMPUTER_CATALOG_WORKSPACE_ID, `computer.machine:${desktop.machineId}`).catch(() => null);
+    const record = await client.getRecord(COMPUTER_CATALOG_WORKSPACE_ID, `computer.machine:${id}`).catch(() => null);
     return record ? parseMachine(record) : null;
   };
+  const machineFor = (desktop: ComputerDesktop) => readMachine(desktop.machineId);
 
   const laneFor = (desktopId: string): DesktopLane => {
     const existing = lanes.get(desktopId);
@@ -1176,8 +1174,8 @@ export function createComputerService(options: ComputerServiceOptions): Computer
 
   const beginActivity = (desktopId: string, app: string, operation: ComputerActivity["operation"]) => {
     const lane = laneFor(desktopId);
-    const knownApp = [...(observations.get(desktopId)?.values() ?? [])]
-      .find(observation => String(observation.app.pid) === app || observation.app.name.toLowerCase() === app.toLowerCase());
+    const knownApp = observations.latest(desktopId,
+      observation => String(observation.app.pid) === app || observation.app.name.toLowerCase() === app.toLowerCase());
     const execution = automation.context.getStore()?.actor.execution;
     const activity: ComputerActivity = { ...(execution ? { execution } : {}), app: knownApp?.app.name ?? app, operation, status: "running", updatedAt: new Date().toISOString() };
     const publish = () => {
@@ -1394,13 +1392,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     remoteClaims.delete(claimKey(lease));
     return { released: true };
   };
-  const clearObservations = (id: string) => {
-    for (const key of observations.get(id)?.keys() ?? []) observationOwners.delete(key);
-    const removed = [...(observations.get(id)?.values() ?? [])];
-    observations.delete(id);
-    for (const observation of removed) coordinateObservations.delete(coordinateKey(observation));
-    releaseObservationElements(id, removed);
-  };
+  const clearObservations = observations.clearDesktop;
 
   /**
    * Mirror remote Host catalogs into local machine/desktop records (BC6).
@@ -1958,64 +1950,11 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       : [];
   };
 
-  const nativeElementKey = (element: ComputerElement): string | undefined => element.nativeElementId ?? element.targetId ?? element.automationId;
-  const releaseObservationElements = (desktopId: string, removed: ComputerObservation[], protectedObservations: ComputerObservation[] = []) => {
-    const driver = drivers.get(desktopId);
-    if (!driver?.alive()) return;
-    // Enqueue directly on the original helper. New reads cannot overtake this
-    // release; references retained by another execution are never disposed.
-    const retained = new Set([...(observations.get(desktopId)?.values() ?? []), ...protectedObservations].flatMap(observation => observation.elements.flatMap(element => nativeElementKey(element) ?? [])));
-    const elements = [...new Map(removed.flatMap(observation => observation.elements).flatMap(element => {
-      const key = nativeElementKey(element); return key && !retained.has(key) ? [[key, element] as const] : [];
-    })).values()];
-    if (elements.length) void driver.request({ tool: 'release_elements', elements }).catch(() => undefined);
-  };
-  const desktopForObservation = (observationId: string) => {
-    for (const [desktopId, map] of observations) if (map.has(observationId)) return desktopId;
-    return undefined;
-  };
+  const desktopForObservation = (observationId: string) => observations.find(observationId)?.desktopId;
   const rememberObservation = (observation: ComputerObservation) => {
-    const admission = automation.context.getStore();
-    const map = observations.get(observation.desktopId) ?? new Map<string, ComputerObservation>();
-    // Reading another region does not revoke existing native identities. The
-    // original driver validates its window/process instance at every use.
-    map.set(observation.id, observation);
-    if (admission) observationOwners.set(observation.id, { key: admission.key, actor: admission.actor });
-    observations.set(observation.desktopId, map);
-    if (observation.screenshot) coordinateObservations.set(coordinateKey(observation), observation.id);
+    observations.remember(observation, automation.context.getStore());
   };
 
-  const elementRecordFor = (observation: ComputerObservation, index: number): Record<string, unknown> => {
-    const element = observation.elements.find((entry) => entry.index === index);
-    if (!element) {
-      throw new HarnessServiceError(
-        "invalid-params",
-        `Element index ${index} is not in observation ${observation.id}; observe the app again`,
-      );
-    }
-    return element as unknown as Record<string, unknown>;
-  };
-
-  const observationPage = (observation: ComputerObservation, params: Pick<Parameters<ComputerService['observe']>[0], 'offset' | 'textLimit' | 'includeScreenshot' | 'includeWindows'>): ComputerObservation => {
-    const offset = params.offset ?? 0;
-    const limit = params.textLimit ?? 100;
-    if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== 'max' && (!Number.isSafeInteger(limit) || limit < 1))) {
-      throw new HarnessServiceError('invalid-params', 'Observation offset must be non-negative; textLimit must be positive or max');
-    }
-    const total = observation.treeLines.length;
-    if (offset > total) throw new HarnessServiceError('invalid-params', `Observation has ${total} tree lines; offset ${offset} is outside it`);
-    const end = limit === 'max' ? total : Math.min(total, offset + limit);
-    const treeLines = observation.treeLines.slice(offset, end);
-    const indexes = new Set(treeLines.flatMap(line => { const match = /^\s*(\d+)\s/.exec(line); return match ? [Number(match[1])] : []; }));
-    const { screenshot, windows, app, ...rest } = observation;
-    const { windows: appWindows, ...target } = app;
-    const inventory = windows ?? appWindows;
-    return { ...rest, app: target, treeLines, elements: observation.elements.filter(element => indexes.has(element.index)),
-      ...(inventory ? { windowCount: inventory.length } : {}),
-      ...(params.includeWindows === true && inventory ? { windows: inventory } : {}),
-      treePage: { offset, total, ...(end < total ? { nextOffset: end } : {}) },
-      ...(params.includeScreenshot === true && screenshot ? { screenshot } : {}) };
-  };
 
   const observeImpl: ComputerService["observe"] = async (params) => {
     params.signal?.throwIfAborted();
@@ -2025,8 +1964,8 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     if (!params.app && !params.within && !params.observationId) throw new HarnessServiceError('invalid-params', 'Observe requires an app or original region');
     if (params.within && params.observationId) throw new HarnessServiceError('invalid-params', 'Choose a fresh region read or a retained observation page, not both');
     if (params.observationId) {
-      const observation = observations.get(id)?.get(params.observationId);
-      if (observation && observationOwners.get(observation.id)?.key !== automation.context.getStore()?.key) {
+      const observation = observations.get(id, params.observationId);
+      if (observation && observations.ownerKey(observation.id) !== automation.context.getStore()?.key) {
         throw new HarnessServiceError('forbidden', 'This observation belongs to another execution');
       }
       if (observation && (!observation.treePage || observation.treePage.total === observation.treeLines.length)
@@ -2080,7 +2019,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       params.signal?.throwIfAborted();
       const finish = beginActivity(id, params.app ?? 'Observed region', "observe");
       const within = referenceOp(params.within);
-      if (params.within && !observations.get(id)?.has(params.within.observationId)) throw new HarnessServiceError('not-found', 'Original native session ended; observe again');
+      if (params.within && !observations.get(id, params.within.observationId)) throw new HarnessServiceError('not-found', 'Original native session ended; observe again');
       const response = await requestWithAbort(driver, {
         tool: "get_app_state",
         ...(within.element ? { within: within.element } : {}),
@@ -2111,11 +2050,11 @@ export function createComputerService(options: ComputerServiceOptions): Computer
   const referencedParams = <P extends { desktopId?: string; app?: string; window?: number | string }>(params: P, ref?: ComputerElementRef, observationId?: string): P => {
     const id = ref?.observationId ?? observationId;
     if (!id) return params;
-    const desktopId = desktopForObservation(id);
-    if (!desktopId) throw new HarnessServiceError('not-found', 'Observation is no longer retained; observe the original desktop again');
+    const observation = observations.find(id);
+    if (!observation) throw new HarnessServiceError('not-found', 'Observation is no longer retained; observe the original desktop again');
+    const { desktopId } = observation;
     if (params.desktopId !== undefined && params.desktopId !== desktopId) throw new HarnessServiceError('invalid-params', 'Desktop conflicts with the original observation');
-    const observation = observations.get(desktopId)!.get(id)!;
-    if (observationOwners.get(id)?.key !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution');
+    if (observations.ownerKey(id) !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution');
     if (params.app !== undefined && ![observation.app.name, String(observation.app.pid), observation.app.windowTitle, observation.windowTitle].some(value => value?.toLowerCase() === params.app?.toLowerCase())) {
       throw new HarnessServiceError('invalid-params', 'App conflicts with the original observation');
     }
@@ -2123,16 +2062,15 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       : params.window.toLowerCase() !== (observation.windowTitle ?? observation.app.windowTitle)?.toLowerCase())) {
       throw new HarnessServiceError('invalid-params', 'Window conflicts with the original observation');
     }
-    if (ref) elementRecordFor(observation, ref.elementIndex);
+    if (ref) observationElement(observation, ref.elementIndex);
     return { ...params, desktopId, app: String(observation.app.pid), ...(observation.windowHandle !== undefined ? { window: observation.windowHandle } : {}) };
   };
   const referenceOp = (ref?: ComputerElementRef): { observation?: ComputerObservation; element?: Record<string, unknown> } => {
     if (!ref) return {};
-    const desktopId = desktopForObservation(ref.observationId);
-    const observation = desktopId ? observations.get(desktopId)?.get(ref.observationId) : undefined;
+    const observation = observations.find(ref.observationId);
     if (!observation) throw new HarnessServiceError('not-found', 'Original observation is no longer retained');
-    if (observationOwners.get(observation.id)?.key !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution');
-    return { observation, element: elementRecordFor(observation, ref.elementIndex) };
+    if (observations.ownerKey(observation.id) !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution');
+    return { observation, element: observationElement(observation, ref.elementIndex) };
   };
 
   const validateSemanticQuery = (params: ComputerQueryParams) => {
@@ -2157,7 +2095,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       if (inputOwnerId && inputOwnerId !== driverPool.inputOwnerId(driver)) return { result: { status: 'target_lost', complete: false, reason: 'The original native session ended' }, code: 'target_lost' };
       // Helper restart invalidates all native objects, even if a former target
       // was copied into this closure before the old helper died.
-      if ((params.target || params.within) && !observations.get(id)?.has((params.target ?? params.within)!.observationId)) {
+      if ((params.target || params.within) && !observations.get(id, (params.target ?? params.within)!.observationId)) {
         return { result: { status: 'target_lost', complete: false, reason: 'The original native session ended; observe again' }, code: 'target_lost' };
       }
       const response = await driver.request({
@@ -2258,7 +2196,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
         inputOwnerId ??= sample.inputOwnerId;
         const previous = last?.observation;
         last = sample.result;
-        if (previous) releaseObservationElements(id, [previous], last.observation ? [last.observation] : []);
+        if (previous) observations.release(id, [previous], last.observation ? [last.observation] : []);
         if (sample.code === 'window_lost') return done(params.condition === 'window_closed' ? 'satisfied' : 'target_lost', last.reason);
         if (sample.code === 'window_not_found' && params.condition === 'window_opened' && !pinned) { /* still waiting for its first instance */ }
         else if (last.status === 'target_lost') return done('target_lost', last.reason);
@@ -2282,7 +2220,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     } finally {
       deadline?.();
       finish(false);
-      if (last?.observation && !observations.get(id)?.has(last.observation.id)) releaseObservationElements(id, [last.observation]);
+      if (last?.observation && !observations.get(id, last.observation.id)) observations.release(id, [last.observation]);
     }
   };
 
@@ -2294,24 +2232,23 @@ export function createComputerService(options: ComputerServiceOptions): Computer
   const assertObservationFresh = (desktopId: string, action: ComputerAction) => {
     const requiresObservation = action.elementIndex !== undefined || action.x !== undefined || action.kind === "drag";
     if (!requiresObservation && !action.observationId) return undefined;
-    const observation = action.observationId ? observations.get(desktopId)?.get(action.observationId) : undefined;
+    const observation = action.observationId ? observations.get(desktopId, action.observationId) : undefined;
     if (!observation) {
       throw new HarnessServiceError(
         "invalid-params",
         "Pass a current observationId from this desktop before using element indexes or screenshot coordinates",
       );
     }
-    if (observationOwners.get(observation.id)?.key !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution; observe the assigned desktop from this thread');
+    if (observations.ownerKey(observation.id) !== automation.context.getStore()?.key) throw new HarnessServiceError('forbidden', 'This observation belongs to another execution; observe the assigned desktop from this thread');
     if (action.elementIndex !== undefined) {
       const element = observation.elements.find(element => element.index === action.elementIndex);
       if (!element?.nativeElementId && !element?.targetId && !element?.automationId && !element?.runtimeId?.length) {
-        const newest = [...(observations.get(desktopId)?.values() ?? [])].filter(item => item.app.pid === observation.app.pid
-          && item.windowHandle === observation.windowHandle && observationOwners.get(item.id)?.key === observationOwners.get(observation.id)?.key).at(-1);
+        const newest = observations.latestFromWindow(observation);
         if (newest?.id !== observation.id) throw new HarnessServiceError('invalid-params', 'This driver cannot retain the older element identity; use the latest observed elements');
       }
     }
     const coordinates = action.kind === 'drag' || action.elementIndex === undefined && (action.x !== undefined || action.y !== undefined);
-    if (coordinates && coordinateObservations.get(coordinateKey(observation)) !== observation.id) {
+    if (coordinates && !observations.hasCurrentScreenshot(observation)) {
       throw new HarnessServiceError('invalid-params', 'Coordinates require the latest screenshot of this window; observe with includeScreenshot:true');
     }
     if (action.app && ![observation.app.name.toLowerCase(), String(observation.app.pid), observation.app.windowTitle?.toLowerCase(), observation.windowTitle?.toLowerCase()]
@@ -2333,7 +2270,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     const latest = assertObservationFresh(desktopId, action);
     const windowBounds = latest?.windowBounds;
     const element = action.elementIndex !== undefined && latest
-      ? elementRecordFor(latest, action.elementIndex)
+      ? observationElement(latest, action.elementIndex)
       : undefined;
     const rasterCoordinates = action.kind === "drag" || !element && (action.x !== undefined || action.y !== undefined);
     const screenshot = latest?.screenshot;
@@ -2485,7 +2422,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     if (remote) {
       // The remote Host owns its lane and control state — forward the action
       // verbatim; element indexes resolve against its own observation record.
-      const observed = action.observationId ? observations.get(id)?.get(action.observationId) : undefined;
+      const observed = action.observationId ? observations.get(id, action.observationId) : undefined;
       const finish = beginActivity(id, observed?.app.name ?? action.app ?? 'Observed target', action.kind);
       try {
         await recordUsage(id).catch(() => undefined);
@@ -2538,7 +2475,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
         params.signal?.throwIfAborted();
         assertAdmission();
         submitted = true;
-        const observed = action.observationId ? observations.get(id)?.get(action.observationId) : undefined;
+        const observed = action.observationId ? observations.get(id, action.observationId) : undefined;
         const finish = beginActivity(id, observed?.app.name ?? action.app ?? 'Observed target', action.kind);
         const admission = automation.context.getStore();
         const gestureId = randomUUID();
@@ -2608,41 +2545,10 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     }
   };
 
-  /** Starts the existing physical stop channel before any catalog or script-revocation work.
-   * The lane barrier still proves the old callback drained, including non-driver operations. */
-  const stopLocalInput = (id: string, restoreFocus = true): Promise<boolean> => {
-    const lane = laneFor(id), driver = drivers.get(id);
-    const stop = { generation: lane.generation, writerStopped: false, done: Promise.resolve(false) };
-    lane.inputStop = stop;
-    const confirm = async (inputOwnerId?: string) => {
-      const marker = lane.physicalControl;
-      stop.writerStopped = !marker ? !lane.runtimeError : marker.owner.hostId === options.hostId && marker.owner.controlEpoch === controlEpoch
-        && (marker.owner.inputOwnerId === inputOwnerId || marker.owner.inputOwnerId === lane.releasedInputOwnerId);
-      return stop.writerStopped && await confirmPhysicalRelease(id, inputOwnerId);
-    };
-    driver?.cancel();
-    stop.done = (async () => {
-      if (driver?.interrupt) {
-        const released = (await driver.interrupt({ restoreFocus })).released;
-        if (released && drivers.get(id) === driver) drivers.delete(id);
-        await enqueue(id, 'observe', async () => undefined);
-        return released && await confirm(driverPool.inputOwnerId(driver));
-      }
-      return enqueue(id, 'observe', async () => {
-        const current = drivers.get(id);
-        if (!current) {
-          if (lane.physicalControl) return confirm(lane.releasedInputOwnerId);
-          stop.writerStopped = driver === undefined && !lane.runtimeError && (!lane.inputReleaseUnconfirmed || Boolean(lane.releasedInputOwnerId));
-          return driver === undefined && !lane.runtimeError;
-        }
-        if (!current.alive()) return false;
-        const response = await current.request({ tool: 'release_input' });
-        if (!response.ok) throw new ComputerError('computer-input-release-unconfirmed', response.error ?? 'The input helper did not confirm release');
-        return confirm(driverPool.inputOwnerId(current));
-      });
-    })();
-    return stop.done;
-  };
+  const stopLocalInput = createDesktopInputRelease({
+    hostId: options.hostId, controlEpoch, laneFor, drivers, inputOwnerId: driverPool.inputOwnerId,
+    barrier: (id, run) => enqueue(id, 'observe', run), confirmPhysicalRelease,
+  });
 
   const cancelImpl: ComputerService["cancel"] = async (desktopId) => {
     const bound = boundLocalDesktop(desktopId);
@@ -3704,430 +3610,18 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     return { artifact, ...await openDesktopArtifact(artifact.desktopId, artifact.relativePath, artifact.sha256) };
   };
 
-  // --- BC7: virtual machine lifecycle ----------------------------------------
-
-  const vmExec: VmExec = options.vmExec ?? ((command, args, execOptions) => new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: [execOptions?.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, LC_ALL: "C" } });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk) => { stdout += chunk; });
-    child.stderr?.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      resolve({ code: code ?? 1, stdout, stderr });
-    });
-    if (execOptions?.stdin !== undefined) {
-      child.stdin?.end(execOptions.stdin);
-    }
-  }));
-
-  const vmProviderCache = new Map<string, VmProvider>();
-  const vmMutations = new Map<string, Promise<unknown>>();
-  const serializeVm = <T>(machineId: string, operation: () => Promise<T>): Promise<T> => {
-    const task = (vmMutations.get(machineId) ?? Promise.resolve()).catch(() => undefined).then(operation);
-    vmMutations.set(machineId, task);
-    return task.finally(() => { if (vmMutations.get(machineId) === task) vmMutations.delete(machineId); });
-  };
-  const vmProviderFactory = options.vmProviderFactory ?? ((config: ComputerVmProviderConfig, exec: VmExec) =>
-    createLibvirtProvider(config, exec));
-
-  const vmProviderFor = async (providerId: string): Promise<{ config: ComputerVmProviderConfig; provider: VmProvider }> => {
-    const configs = options.vmProviders ? await options.vmProviders() : [];
-    const config = configs.find((entry) => entry.id === providerId);
-    if (!config) {
-      throw new HarnessServiceError("not-found", `Unknown VM provider "${providerId}"`);
-    }
-    let provider = vmProviderCache.get(providerId);
-    if (!provider || JSON.stringify(provider.config) !== JSON.stringify(config)) {
-      provider = vmProviderFactory(config, vmExec);
-      vmProviderCache.set(providerId, provider);
-    }
-    return { config, provider };
-  };
-
-  const boundVmProvider = async (binding: ComputerVmBinding): Promise<VmProvider> => {
-    const { provider } = await vmProviderFor(binding.providerId);
-    if (provider.config.uri !== binding.uri || (provider.config.storagePool || "default") !== (binding.storagePool || "default")) {
-      throw new HarnessServiceError("unavailable", "VM provider target or storage pool changed; restore its recorded connection before operating this machine");
-    }
-    return provider;
-  };
-
-  const vmMachineFor = async (machineId: string): Promise<{ record: KernelRecordResult; machine: ComputerMachine }> => {
-    const record = await (await scoped()).getRecord(COMPUTER_CATALOG_WORKSPACE_ID, `computer.machine:${machineId}`)
-      .catch(() => null);
-    const machine = record ? parseMachine(record) : null;
-    if (!record || !machine || machine.provider !== "virtual" || !machine.vm) {
-      throw new HarnessServiceError("not-found", `Unknown virtual machine "${machineId}"`);
-    }
-    if (!machine.vm.domainUuid) {
-      throw new HarnessServiceError(
-        "invalid-params",
-        `Virtual machine "${machineId}" was never defined — retry createVm`,
-      );
-    }
-    return { record, machine };
-  };
-
-  const statusForVmState = (state: ComputerVmState): { status: ComputerMachine["status"]; detail?: string } => {
-    switch (state) {
-      case "running": return { status: "active" };
-      case "paused": return { status: "unavailable", detail: "domain paused" };
-      case "shutoff": return { status: "unavailable", detail: "domain shut off" };
-      case "crashed": return { status: "unavailable", detail: "domain crashed" };
-      default: return { status: "unavailable", detail: "provider state unknown" };
-    }
-  };
-
-  const describeVm = async (machine: ComputerMachine): Promise<ComputerVmDescriptor> => {
-    const binding = machine.vm!;
-    let state: ComputerVmState = "unknown";
-    let statusDetail: string | undefined;
-    try {
-      const provider = await boundVmProvider(binding);
-      state = await provider.domainState(binding.domainUuid);
-    } catch (error) {
-      statusDetail = error instanceof Error ? error.message : String(error);
-    }
-    const mapped = statusForVmState(state);
-    const detail = statusDetail ?? mapped.detail;
-    return {
-      machineId: machine.id,
-      name: machine.name,
-      binding,
-      state,
-      ...(detail ? { statusDetail: detail } : {}),
-      createdAt: machine.createdAt,
-      updatedAt: machine.updatedAt,
-    };
-  };
-
-  const vmGuestReconciling = new Map<string, Promise<void>>();
-  const reconcileVmGuests = async (): Promise<void> => {
-    if (!options.registerVmGuest || disposed) return;
-    const machines = (await listRecords("computer.machine")).map(parseMachine)
-      .filter((machine): machine is ComputerMachine => machine !== null && machine.status !== "archived"
-        && !!machine.vm?.guest);
-    await Promise.allSettled(machines.map((machine) => {
-      const pending = vmGuestReconciling.get(machine.id);
-      if (pending) return pending;
-      const task = serializeVm(`vm:${machine.vm!.providerId}:${machine.name}`, async () => {
-        const fresh = (await vmMachineFor(machine.id)).machine;
-        const binding = fresh.vm!;
-        const guest = binding.guest;
-        if (!guest) return;
-        const provider = await boundVmProvider(binding);
-        const state = await provider.domainState(binding.domainUuid).catch((): ComputerVmState => "unknown");
-        if (state === "shutoff" || state === "crashed") {
-          await markRemoteDesktopsUnavailable(`vm:${binding.domainUuid}`, `Guest domain is ${state}`);
-          if (guest.state === "stopped") return;
-          guest.state = "stopped";
-          guest.detail = `Guest domain is ${state}`;
-        } else if (state === "running") {
-          if (guest.state === "ready" && guest.apiUrl && guest.hostId) {
-            const liveHostId = await probeVmGuest(guest.apiUrl, options.appVersion!, options.vmGuestFetch).catch(() => null);
-            const connection = (await options.remoteHosts?.())?.find((entry) => entry.id === `vm:${binding.domainUuid}`);
-            if (liveHostId === guest.hostId && connection?.apiUrl === guest.apiUrl && connection.clientToken) return;
-            if (liveHostId === guest.hostId) {
-              guest.state = "preparing";
-              guest.detail = "Restoring the guest Host connection";
-            } else {
-            // A running domain does not imply its Host is still usable. In
-            // particular a Host upgrade can leave an older guest runtime here.
-              guest.state = "preparing";
-              guest.detail = "Guest Host is unavailable or its version differs from this Host";
-            }
-            await putRecord(`computer.machine:${fresh.id}`, "computer.machine", "unavailable", {
-              id: fresh.id, name: fresh.name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-              vm: binding, createdAt: fresh.createdAt, statusDetail: guest.detail,
-            });
-            if (liveHostId !== guest.hostId) {
-              await options.removeVmGuest?.(`vm:${binding.domainUuid}`);
-              await syncRemote(true);
-            }
-          }
-          const noteBootstrapFailure = async () => {
-            const status = await vmGuestBootstrapStatus(vmExec, binding.uri, binding.domainUuid);
-            if (!status?.startsWith("failed:") || guest.detail === `Guest bootstrap ${status}`) return;
-            guest.state = "failed";
-            guest.detail = `Guest bootstrap ${status}`;
-            await putRecord(`computer.machine:${fresh.id}`, "computer.machine", "unavailable", {
-              id: fresh.id, name: fresh.name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-              vm: binding, createdAt: fresh.createdAt, statusDetail: guest.detail,
-            });
-          };
-          const ip = await vmGuestIpv4(vmExec, binding.uri, binding.domainUuid);
-          if (!ip) { await noteBootstrapFailure(); return; }
-          const apiUrl = `http://${ip}:8765`;
-          const hostId = await probeVmGuest(apiUrl, options.appVersion!, options.vmGuestFetch).catch(() => null);
-          if (!hostId) { await noteBootstrapFailure(); return; }
-          if (guest.hostId && guest.hostId !== hostId) {
-            if (guest.state === "failed" && guest.detail === "Guest Host identity changed; the recorded desktop cannot be rebound to another Host") return;
-            guest.state = "failed";
-            guest.detail = "Guest Host identity changed; the recorded desktop cannot be rebound to another Host";
-            await putRecord(`computer.machine:${fresh.id}`, "computer.machine", "unavailable", {
-              id: fresh.id, name: fresh.name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-              vm: binding, createdAt: fresh.createdAt, statusDetail: guest.detail,
-            });
-            return;
-          }
-          const connectionId = `vm:${binding.domainUuid}`;
-          const password = await vmGuestPassword(options.dataDir!, binding.domainUuid);
-          await options.registerVmGuest!({ connectionId, label: fresh.name, apiUrl, password,
-            hostId });
-          await syncRemote(true);
-          const mirror = (await listRecords("computer.desktop")).map(parseDesktop)
-            .find((desktop) => desktop?.remote?.connectionId === connectionId
-              && desktop.remote.hostId === hostId && desktop.remote.desktopId === "managed-linux");
-          if (!mirror) return;
-          try {
-            const ready = await probe(mirror.id);
-            if (ready.status !== "available" || ready.capabilities?.status !== "ready") return;
-          } catch { return; }
-          guest.connectionId = connectionId;
-          guest.hostId = hostId;
-          guest.apiUrl = apiUrl;
-          guest.state = "ready";
-          delete guest.detail;
-        } else return;
-        await putRecord(`computer.machine:${fresh.id}`, "computer.machine", guest.state === "ready" ? "active" : "unavailable", {
-          id: fresh.id, name: fresh.name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-          vm: binding, createdAt: fresh.createdAt,
-          statusDetail: guest.state === "ready" ? "Guest Host and desktop are ready" : guest.detail,
-        });
-      }).catch(async (error) => {
-        const fresh = (await vmMachineFor(machine.id)).machine;
-        if (fresh.status === "archived" || !fresh.vm?.guest || fresh.vm.guest.state === "ready") return;
-        fresh.vm.guest.detail = error instanceof Error ? error.message : String(error);
-        await putRecord(`computer.machine:${fresh.id}`, "computer.machine", "unavailable", {
-          id: fresh.id, name: fresh.name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-          vm: fresh.vm, createdAt: fresh.createdAt, statusDetail: fresh.vm.guest.detail,
-        });
-      });
-      vmGuestReconciling.set(machine.id, task);
-      void task.finally(() => { if (vmGuestReconciling.get(machine.id) === task) vmGuestReconciling.delete(machine.id); }).catch(() => {});
-      return task;
-    }));
-  };
-
-  const listVms = async (): Promise<ComputerVmDescriptor[]> => {
-    void reconcileVmGuests().catch(() => undefined);
-    const machines = (await listRecords("computer.machine"))
-      .map(parseMachine)
-      .filter((m): m is ComputerMachine => m !== null && m.provider === "virtual" && !!m.vm && m.status !== "archived");
-    const descriptors: ComputerVmDescriptor[] = [];
-    for (const machine of machines) {
-      const descriptor = await describeVm(machine);
-      // Listing is a projection. A stale read must not resurrect a machine
-      // archived by a concurrent delete.
-      descriptors.push(descriptor);
-    }
-    return descriptors;
-  };
-
-  const createVm = async (params: ComputerVmCreateParams): Promise<{ machine: ComputerMachine; created: boolean }> => serializeVm(`vm:${params.providerId}:${params.name}`, async () => {
-    if (disposed) throw new HarnessServiceError("unavailable", "Computer service is closed");
-    const providerId = asString(params.providerId);
-    const name = asString(params.name);
-    if (!providerId || !name) {
-      throw new HarnessServiceError("invalid-params", "providerId and name are required");
-    }
-    const { provider } = await vmProviderFor(providerId);
-    const existing = (await listRecords("computer.machine")).map(parseMachine)
-      .find((machine) => machine?.provider === "virtual" && machine.vm?.providerId === providerId && machine.name === name && machine.status !== "archived") ?? null;
-    const machineId = existing?.id ?? `vm:${providerId}:${randomUUID()}`;
-    if (existing?.vm) await boundVmProvider(existing.vm);
-    const now = new Date().toISOString();
-    const binding: ComputerVmBinding = existing?.vm ?? {
-      providerId, kind: "libvirt", uri: provider.config.uri,
-      storagePool: provider.config.storagePool || "default",
-      domainUuid: randomUUID(), volumePaths: [], steps: [],
-    };
-    const managed = params.managed === true || Boolean(binding.guest);
-    if (managed && existing && !binding.guest) throw new HarnessServiceError("invalid-params", "This existing VM was created without a managed guest recipe");
-    if (managed && (platform !== "linux" || process.arch !== "x64" || provider.config.uri !== "qemu:///system")) {
-      throw new HarnessServiceError("unavailable", "Managed VM preparation requires a Linux x64 Host on the configured local libvirt server");
-    }
-    if (managed && (!options.appVersion || !options.registerVmGuest || !options.dataDir)) {
-      throw new HarnessServiceError("unavailable", "Managed VM guest registration is not configured on this Host");
-    }
-    if (managed && params.baseImage) throw new HarnessServiceError("invalid-params", "The managed Debian recipe selects its own verified cloud image");
-    if (managed && !binding.guest) binding.guest = { recipe: "debian13-xvnc", state: "preparing" };
-    if (managed && existing?.vm?.guest?.state === "ready") {
-      const state = await provider.domainState(binding.domainUuid).catch((): ComputerVmState => "unknown");
-      if (state !== "unknown") return { machine: existing, created: false };
-    }
-    const persist = async (status: ComputerMachine["status"], detail?: string) => putRecord(`computer.machine:${machineId}`, "computer.machine", status, {
-      id: machineId, name, provider: "virtual", platform: "linux", coordinatorHostId: options.hostId,
-      vm: binding, createdAt: existing?.createdAt ?? now, ...(detail ? { statusDetail: detail } : {}),
-    });
-    // The UUID is durable before any provider side effect. A matching name
-    // alone never grants authority over an existing domain or its disks.
-    await persist("unavailable", "Creation is being reconciled with the provider");
-    let seed: Awaited<ReturnType<typeof prepareVmGuestSeed>> | undefined;
-    let imageDownload: Awaited<ReturnType<typeof downloadDebianCloudImage>> | undefined;
-    try {
-      let baseImage = asString(params.baseImage);
-      if (managed) {
-        const guest = binding.guest!;
-        guest.state = "preparing";
-        const tool = await vmExec("sh", [join(options.driverDir ?? computerDriverDir(), "linux", "prepare-vm.sh")]);
-        if (tool.code !== 0) throw new HarnessServiceError("unavailable", tool.stderr.trim() || "NoCloud seed tooling is unavailable");
-        const password = await vmGuestPassword(options.dataDir!, binding.domainUuid);
-        seed = await prepareVmGuestSeed({ driverDir: options.driverDir ?? computerDriverDir(), domainUuid: binding.domainUuid,
-          password, expectedVersion: options.appVersion!, exec: vmExec });
-        guest.runtimeSha256 = seed.runtimeSha256;
-        await persist("unavailable", "Guest runtime and NoCloud seed verified");
-        const image = guest.image ?? await resolveDebianCloudImage(options.vmGuestFetch);
-        guest.image = image;
-        await persist("unavailable", `Debian image ${image.version} selected`);
-        imageDownload = await downloadDebianCloudImage(image, options.vmGuestFetch);
-        if (!provider.stageBaseImage) throw new HarnessServiceError("unavailable", "This provider cannot stage a managed cloud image");
-        baseImage = await provider.stageBaseImage({ domainUuid: binding.domainUuid, file: imageDownload.file,
-          volumePaths: binding.volumePaths, uploaded: guest.imageUploaded === true,
-          checkpoint: async (paths) => { binding.volumePaths = paths; await persist("unavailable", "Cloud image allocation receipt committed"); } });
-        guest.imageUploaded = true;
-        binding.steps.push({ step: "guest-image", status: "done", detail: `${image.ref} sha512:${image.sha512}`, at: new Date().toISOString() });
-        await persist("unavailable", "Verified Debian cloud image uploaded");
-      }
-      const priorSteps = [...binding.steps];
-      const outcome = await provider.create({
-        name,
-        memoryMiB: params.memoryMiB ?? 4096,
-        vcpus: params.vcpus ?? 4,
-        diskGiB: params.diskGiB ?? 40,
-        ...(baseImage ? { baseImage } : {}),
-        ...(seed ? { seedIsoFile: seed.isoFile } : {}),
-        domainUuid: binding.domainUuid,
-        volumePaths: binding.volumePaths,
-        checkpoint: async (progress) => {
-          binding.volumePaths = progress.volumePaths;
-          binding.steps = [...priorSteps, ...progress.steps.map((entry) => ({ ...entry, at: new Date().toISOString() }))];
-          await persist("unavailable", "Creation in progress; allocation receipt committed");
-        },
-      });
-      if (outcome.domainUuid && outcome.domainUuid !== binding.domainUuid) throw new HarnessServiceError("failed", "Provider returned another domain's identity");
-      binding.volumePaths = outcome.volumePaths;
-      binding.steps = [...priorSteps, ...outcome.steps.map((entry) => ({ ...entry, at: new Date().toISOString() }))];
-      if (!outcome.ok) throw new HarnessServiceError("failed", outcome.error ?? "VM create failed");
-      let state = await provider.domainState(binding.domainUuid).catch((): ComputerVmState => "unknown");
-      if (managed && state === "shutoff") {
-        await provider.start(binding.domainUuid);
-        state = await provider.domainState(binding.domainUuid).catch((): ComputerVmState => "unknown");
-      }
-      const mapped = statusForVmState(state);
-      if (managed && state !== "running") throw new HarnessServiceError("unavailable", `Guest domain did not start: ${state}`);
-      await persist(mapped.status, managed ? "Guest Host is bootstrapping" : mapped.detail);
-      if (managed) void reconcileVmGuests().catch(() => undefined);
-      const record = await (await scoped()).getRecord(COMPUTER_CATALOG_WORKSPACE_ID, `computer.machine:${machineId}`);
-      return { machine: parseMachine(record!)!, created: outcome.adopted !== true };
-    } catch (error) {
-      if (binding.guest) { binding.guest.state = "failed"; binding.guest.detail = error instanceof Error ? error.message : String(error); }
-      await persist("unavailable", error instanceof Error ? error.message : String(error));
-      throw error;
-    } finally {
-      await Promise.allSettled([seed?.cleanup(), imageDownload?.cleanup()]);
-    }
+  const vms = createVmLifecycle(options, platform, {
+    getMachine: readMachine,
+    listMachines: async () => (await listRecords("computer.machine")).map(parseMachine)
+      .filter((machine): machine is ComputerMachine => machine !== null),
+    saveMachine: (id, state, payload) => putRecord(`computer.machine:${id}`, "computer.machine", state, payload),
+    findGuestDesktop: async (connectionId, hostId) => (await listRecords("computer.desktop")).map(parseDesktop)
+      .find(desktop => desktop?.remote?.connectionId === connectionId
+        && desktop.remote.hostId === hostId && desktop.remote.desktopId === "managed-linux"),
+    markRemoteDesktopsUnavailable,
+    refreshRemoteDesktops: () => syncRemote(true),
+    probeDesktop: probe,
   });
-
-  const withVmMachine = async <T>(machineId: string, operation: (machine: ComputerMachine) => Promise<T>): Promise<T> => {
-    const initial = (await vmMachineFor(machineId)).machine;
-    return serializeVm(`vm:${initial.vm!.providerId}:${initial.name}`, async () => operation((await vmMachineFor(machineId)).machine));
-  };
-
-  const vmAction = async (params: { machineId: string; action: "start" | "shutdown" | "reboot" | "upgrade" }): Promise<ComputerVmDescriptor> => withVmMachine(params.machineId, async (machine) => {
-    if (machine.status === "archived") throw new HarnessServiceError("invalid-params", "This virtual machine was deleted");
-    const provider = await boundVmProvider(machine.vm!);
-    const uuid = machine.vm!.domainUuid;
-    if (params.action === "upgrade") {
-      if (!machine.vm?.guest || !options.dataDir || !options.appVersion || !provider.upgradeSeed) {
-        throw new HarnessServiceError("unavailable", "This VM has no supported managed guest upgrade path");
-      }
-      if (await provider.domainState(uuid) !== "shutoff") {
-        throw new HarnessServiceError("invalid-params", "Shut down the VM before upgrading its guest runtime");
-      }
-      const tool = await vmExec("sh", [join(options.driverDir ?? computerDriverDir(), "linux", "prepare-vm.sh")]);
-      if (tool.code !== 0) throw new HarnessServiceError("unavailable", tool.stderr.trim() || "NoCloud seed tooling is unavailable");
-      const password = await vmGuestPassword(options.dataDir, uuid);
-      const seed = await prepareVmGuestSeed({ driverDir: options.driverDir ?? computerDriverDir(), domainUuid: uuid,
-        password, expectedVersion: options.appVersion, exec: vmExec });
-      try { await provider.upgradeSeed({ domainUuid: uuid, isoFile: seed.isoFile, volumePaths: machine.vm.volumePaths }); }
-      finally { await seed.cleanup(); }
-      machine.vm.guest.runtimeSha256 = seed.runtimeSha256;
-      machine.vm.guest.state = "stopped";
-      machine.vm.guest.detail = "Guest runtime staged; start the VM to install it";
-      machine.vm.steps.push({ step: "guest-upgrade", status: "done", detail: `sha256:${seed.runtimeSha256}`, at: new Date().toISOString() });
-      await putRecord(`computer.machine:${machine.id}`, "computer.machine", "unavailable", {
-        id: machine.id, name: machine.name, provider: "virtual", platform: machine.platform,
-        coordinatorHostId: machine.coordinatorHostId, statusDetail: machine.vm.guest.detail,
-        vm: machine.vm, createdAt: machine.createdAt,
-      });
-      await markRemoteDesktopsUnavailable(`vm:${uuid}`, "Guest runtime staged; VM is shut off");
-      return describeVm(machine);
-    }
-    if (params.action === "start") await provider.start(uuid);
-    else if (params.action === "shutdown") await provider.shutdown(uuid);
-    else await provider.reboot(uuid);
-    const state = await provider.domainState(uuid).catch((): ComputerVmState => "unknown");
-    const mapped = statusForVmState(state);
-    if (machine.vm?.guest) {
-      if (state === "shutoff" || state === "crashed") {
-        machine.vm.guest.state = "stopped";
-        machine.vm.guest.detail = `Guest domain is ${state}`;
-      } else if (params.action !== "shutdown") {
-        machine.vm.guest.state = "preparing";
-        machine.vm.guest.detail = "Guest Host is restarting";
-      }
-    }
-    await putRecord(`computer.machine:${machine.id}`, "computer.machine", mapped.status, {
-      id: machine.id,
-      name: machine.name,
-      provider: "virtual",
-      platform: machine.platform,
-      coordinatorHostId: machine.coordinatorHostId,
-      statusDetail: mapped.detail,
-      vm: machine.vm,
-      createdAt: machine.createdAt,
-    });
-    if (machine.vm?.guest?.state === "stopped") {
-      await markRemoteDesktopsUnavailable(`vm:${uuid}`, `Guest domain is ${state}`);
-    }
-    if (machine.vm?.guest?.state === "preparing") void reconcileVmGuests().catch(() => undefined);
-    return describeVm(machine);
-  });
-
-  const deleteVm = async (machineId: string, deleteDisks = false): Promise<void> => withVmMachine(machineId, async (machine) => {
-    const provider = await boundVmProvider(machine.vm!);
-    await provider.delete(machine.vm!.domainUuid, machine.vm!.volumePaths, deleteDisks);
-    if (machine.vm?.guest) {
-      await options.removeVmGuest?.(`vm:${machine.vm.domainUuid}`);
-      await syncRemote(true);
-    }
-    // The record is archived, not erased — the create journal stays evidence
-    // of what this Host once owned; archived machines leave `listVms`.
-    await putRecord(`computer.machine:${machine.id}`, "computer.machine", "archived", {
-      id: machine.id,
-      name: machine.name,
-      provider: "virtual",
-      platform: machine.platform,
-      coordinatorHostId: machine.coordinatorHostId,
-      statusDetail: deleteDisks ? "domain and volumes removed" : "domain removed; volumes retained",
-      vm: machine.vm,
-      createdAt: machine.createdAt,
-    });
-    // Retained disks still contain the guest Host and its password. Keep the
-    // coordinator's recovery credential with them; erase it only when those
-    // UUID-owned disks were actually removed.
-    if (deleteDisks && machine.vm?.guest && options.dataDir) {
-      await forgetVmGuestPassword(options.dataDir, machine.vm.domainUuid);
-    }
-  });
-
-  const guestReconcileTimer = options.registerVmGuest ? setInterval(() => {
-    void reconcileVmGuests().catch(() => undefined);
-  }, 10_000) : null;
-  guestReconcileTimer?.unref();
-  if (guestReconcileTimer) void reconcileVmGuests().catch(() => undefined);
 
   // EE6 (§10): best-effort durable steps beside execution, identifiers only.
   // Remote desktops are journaled by their owning Host; queries forward there.
@@ -4263,19 +3757,12 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       ]);
       const failure = stopped.find(result => result.status === 'rejected');
       if (failure?.status === 'rejected') throw failure.reason;
-      const matches = (actor: ComputerActor | undefined) => actor && sameComputerExecution(actor.execution, execution);
+      const matches = (actor: ComputerActor | undefined) => actor !== undefined && sameComputerExecution(actor.execution, execution);
       for (const [id, lane] of lanes) {
         if (matches(lane.lastController)) delete lane.lastController;
         broadcastControl(id);
       }
-      for (const [desktopId, map] of observations) {
-        const removed: ComputerObservation[] = [];
-        for (const [id, observation] of map) if (matches(observationOwners.get(id)?.actor)) {
-          removed.push(observation); map.delete(id); observationOwners.delete(id);
-          if (coordinateObservations.get(coordinateKey(observation)) === id) coordinateObservations.delete(coordinateKey(observation));
-        }
-        releaseObservationElements(desktopId, removed);
-      }
+      observations.releaseMatching(matches);
     },
     async claimDesktop(origin, assignmentId, actor, desktopId, access) {
       await desktopRecord(desktopId);
@@ -4285,14 +3772,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     async dropDesktopClaim(origin, assignmentId, actor, desktopId, access) {
       await desktopRecord(desktopId);
       const revokedActor = await automation.dropClaim(origin, assignmentId, actor, desktopId, access);
-      if (revokedActor) {
-        const removed: ComputerObservation[] = [];
-        for (const [id, observation] of observations.get(desktopId) ?? []) if (observationOwners.get(id)?.actor === revokedActor) {
-          observations.get(desktopId)!.delete(id); observationOwners.delete(id); removed.push(observation);
-          if (coordinateObservations.get(coordinateKey(observation)) === id) coordinateObservations.delete(coordinateKey(observation));
-        }
-        releaseObservationElements(desktopId, removed);
-      }
+      if (revokedActor) observations.releaseActor(desktopId, revokedActor);
       const held = laneFor(desktopId).physicalControl?.holder;
       if (access === 'control' && held?.kind === 'assignment' && held.origin === origin && held.assignmentId === assignmentId) {
         if (!sameComputerExecution(held.actor.execution, actor.execution)) throw new HarnessServiceError('forbidden', 'Original desktop claim identity changed');
@@ -4304,7 +3784,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     async canRetire() {
       await restoreRuntimeRecords();
       return !automation.hasActiveWork() && !controlDeliveries.size &&
-        ![...lanes.values()].some(lane => lane.running || lane.queue.length || lane.transitioning || lane.inputStop ||
+        ![...lanes.values()].some(lane => lane.running || lane.queue.length || lane.transitioning || lane.inputStop?.pending ||
           lane.physicalControl || lane.inputReleaseUnconfirmed || lane.runtimeError);
     },
     preparationTarget, prepareDesktop, desktopLifecycle, mediaTarget,
@@ -4331,18 +3811,18 @@ export function createComputerService(options: ComputerServiceOptions): Computer
     defaultDesktop,
     setDefaultDesktop,
     prewarm,
-    listVms,
-    reconcileVmGuests,
-    createVm,
-    vmAction,
-    deleteVm,
+    listVms: vms.listVms,
+    reconcileVmGuests: vms.reconcileVmGuests,
+    createVm: vms.createVm,
+    vmAction: vms.vmAction,
+    deleteVm: vms.deleteVm,
     dispose: async () => {
       if (disposed) return;
       disposed = true;
+      const vmDrain = vms.dispose();
       serviceLifetime.abort(new Error('Computer service closed'));
       for (const close of assignmentStreams.values()) close();
       assignmentStreams.clear();
-      if (guestReconcileTimer) clearInterval(guestReconcileTimer);
       for (const entry of viewers.values()) {
         if (entry.timer) clearInterval(entry.timer);
         entry.timer = null;
@@ -4363,7 +3843,7 @@ export function createComputerService(options: ComputerServiceOptions): Computer
       await linuxDesktop.dispose();
       await evidenceJournal.drain();
       await Promise.allSettled([...controlDeliveries.values()]);
-      await Promise.allSettled([...vmGuestReconciling.values()]);
+      await vmDrain;
       lanes.clear();
       observations.clear();
       const failed = (await providerStops).find(result => result.status === 'rejected');

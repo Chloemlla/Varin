@@ -1,12 +1,12 @@
 import { expect, it, vi } from 'vitest';
 import type { AgentRuntimeClient } from './agent-runtime-client.js';
 import { KERNEL_PROTOCOL_VERSION, type AgentRuntimeStreamEvent, type DelegatedExecution, type LaunchSource, type RuntimeEvent } from './protocol.generated.js';
-import type { ManagedSourceClient } from '../harness/managed-remote-client.js';
+import type { ManagedSourceClient } from '../resource-nodes/managed-remote-client.js';
 import { KernelClientError } from './kernel-error.js';
 import { ThreadCollaboration } from './thread-collaboration.js';
 import { preparationFailure } from './preparation-failure.js';
 import { SourceAdmissionError } from './source-admission-error.js';
-import { SourceCaptureError } from '../harness/working-state/source-preparation.js';
+import { SourceCaptureError } from '../workspace/working-state/source-preparation.js';
 
 // Exercise the real discovery/cleanup coordinator and managed handoff wrapper.
 // Preparation, context readers and native process transport are outside this test.

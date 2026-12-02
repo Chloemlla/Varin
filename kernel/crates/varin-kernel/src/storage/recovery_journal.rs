@@ -1,48 +1,43 @@
 //! Native writes enter the original affected-file checkpoint and file.apply transaction.
 use super::*;
+use super::file_resources::FileState;
+use crate::protocol_generated::{KernelExternalFileJournalBinding, KernelFileJournalBinding};
 use varin_runtime::catalog::journal::JournalAnchor;
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FileJournalBinding {
-    anchor: JournalAnchor,
-    source_mode: varin_runtime::SourceMode,
-    tool: String,
-    before_owner_id: Option<String>,
+pub(super) enum JournalBinding {
+    Thread(KernelFileJournalBinding),
+    External(KernelExternalFileJournalBinding),
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExternalFileJournalBinding {
-    conversation_id: String,
-    turn_id: String,
-    before_owner_id: Option<String>,
+impl JournalBinding {
+    pub(super) fn from_wire(
+        thread: Option<KernelFileJournalBinding>, external: Option<KernelExternalFileJournalBinding>, reservation: Option<&str>,
+    ) -> Result<Option<Self>, KernelError> {
+        match (thread, external, reservation) {
+            (None, None, _) => Ok(None),
+            (Some(thread), None, None) => Ok(Some(Self::Thread(thread))),
+            (None, Some(external), None) => Ok(Some(Self::External(external))),
+            _ => Err(KernelError::Operation("File apply has two journal owners".into())),
+        }
+    }
 }
 
-enum JournalBinding {
-    Thread(FileJournalBinding),
-    External(ExternalFileJournalBinding),
+pub(super) struct FileJournalIntent {
+    pub turn: Value,
+    pub tool: String,
+    pub before_owner: Option<String>,
+    pub artifact_grant: Option<String>,
 }
 
 impl Storage {
     /// Integration already owns durable before/after objects. Attach its original
     /// Catalog input to the same file.apply transaction, including compensation.
-    pub(super) fn journal_for_file_reservation(&mut self, input: &Value, grant: &Grant) -> Result<Option<Value>,KernelError> {
-        let binding = match (input.get("journalBinding"), input.get("externalJournalBinding")) {
-            (Some(binding), None) => Some(JournalBinding::Thread(serde_json::from_value(binding.clone())?)),
-            (None, Some(binding)) => Some(JournalBinding::External(serde_json::from_value(binding.clone())?)),
-            (None, None) => None,
-            _ => return Err(KernelError::Operation("File apply has two journal owners".into())),
-        };
+    pub(super) fn bind_file_journal(
+        &mut self, workspace: &str, root: &str, operation: &str, grant: &Grant,
+        binding: Option<&JournalBinding>, reservation: Option<&str>, expected: Option<&FileState>,
+    ) -> Result<Option<FileJournalIntent>, KernelError> {
         if let Some(binding) = binding {
-            if input.get("reservationOperationId").is_some() {
-                return Err(KernelError::Operation("File apply has two journal owners".into()));
-            }
-            let field = |name: &str| input[name].as_str().ok_or_else(|| KernelError::Operation(format!("File {name} is missing")));
-            let workspace = field("workspaceId")?;
-            let root = field("rootId")?;
-            let operation = field("operationId")?;
-            let (tool, before_owner) = match &binding {
+            let (tool, before_owner) = match binding {
                 JournalBinding::Thread(binding) => {
                     if binding.tool.trim().is_empty() || binding.source_mode == varin_runtime::SourceMode::FixedBranch {
                         return Err(KernelError::Operation("Journalled file writes require a tool and a physical source".into()));
@@ -51,32 +46,31 @@ impl Storage {
                 }
                 JournalBinding::External(binding) => ("acp_write", &binding.before_owner_id),
             };
-            let expected: Value = serde_json::from_str(field("expectedJson")?)?;
-            Self::validate_recovery_state(&expected, "before")?;
+            let expected = expected.ok_or_else(|| KernelError::Operation("File expectedJson is missing".into()))?;
+            let object_hash = match expected {
+                FileState::RegularFile { object_hash, .. } => Some(object_hash),
+                _ => None,
+            };
             // A committed intent owns its before-image. Replay checks its unchanged
             // argument hash in file.apply, after the original temporary owner was consumed.
             if self.operation_get(&json!({"operationId":operation}))?.is_null() {
-                match (expected["objectHash"].as_str(), before_owner.as_ref()) {
+                match (object_hash, before_owner.as_ref()) {
                     (Some(hash), Some(owner)) => self.validate_object_owners(workspace, &grant.grant_id,
-                        &BTreeMap::from([(owner.clone(), hash.to_owned())]))?,
+                        &BTreeMap::from([(owner.clone(), hash.clone())]))?,
                     (None, None) => {},
                     _ => return Err(KernelError::Authorization("File before-image must belong to the original captured object owner".into())),
                 }
             }
-            let turn = match &binding {
-                JournalBinding::Thread(binding) => self.prepare_journal_turn(workspace, root, &binding.anchor, binding.source_mode, grant)?,
+            let turn = match binding {
+                JournalBinding::Thread(binding) => self.prepare_journal_turn(workspace, root,
+                    &super::recovery_file_tasks::journal_anchor(binding.anchor.clone())?, binding.source_mode, grant)?,
                 JournalBinding::External(binding) => self.prepare_external_journal_turn(workspace, root, binding, grant)?,
             };
-            let mut journalled = input.clone();
-            journalled["__recoveryTurn"] = turn;
-            journalled["__recoveryBeforeOwner"] = json!(before_owner);
-            journalled["__recoveryTool"] = json!(tool);
-            journalled["__artifactGrantId"] = json!(grant.grant_id);
-            return Ok(Some(journalled));
+            return Ok(Some(FileJournalIntent { turn, tool: tool.into(), before_owner: before_owner.clone(),
+                artifact_grant: Some(grant.grant_id.clone()) }));
         }
-        let Some(operation)=input["reservationOperationId"].as_str() else {return Ok(None);};
-        let workspace=input["workspaceId"].as_str().ok_or_else(||KernelError::Operation("File workspace is missing".into()))?;
-        let row=self.read_recovery_operation(workspace,operation,Some(&grant.grant_id))?;
+        let Some(reservation) = reservation else { return Ok(None); };
+        let row=self.read_recovery_operation(workspace,reservation,Some(&grant.grant_id))?;
         if row["kind"]!="integration" {return Ok(None);}
         let binding=&row["data"]["operationBinding"];
         let Some(journal)=binding.get("journal") else {return Ok(None);};
@@ -84,17 +78,13 @@ impl Storage {
         if binding["parentRunId"]!=anchor.run_id || binding["parentThreadId"]!=anchor.thread_id || binding["parentBranchId"]!=anchor.branch_id {
             return Err(KernelError::Authorization("Integration recovery input differs from its original parent".into()));
         }
-        let root=input["rootId"].as_str().ok_or_else(||KernelError::Operation("File root is missing".into()))?;
         let mode=serde_json::from_value(binding["target"]["mode"].clone())?;
         let turn=self.prepare_journal_turn(workspace,root,&anchor,mode,grant)?;
-        let mut journalled=input.clone();
-        journalled["__recoveryTurn"]=turn;
-        journalled["__recoveryTool"]=json!("integrate_child");
-        Ok(Some(journalled))
+        Ok(Some(FileJournalIntent { turn, tool: "integrate_child".into(), before_owner: None, artifact_grant: None }))
     }
 
     fn prepare_external_journal_turn(
-        &mut self, workspace: &str, root_id: &str, binding: &ExternalFileJournalBinding, grant: &Grant,
+        &mut self, workspace: &str, root_id: &str, binding: &KernelExternalFileJournalBinding, grant: &Grant,
     ) -> Result<Value, KernelError> {
         if !binding.turn_id.starts_with("external-turn:") || grant.external_transport_id.is_none()
             || grant.thread_id.as_deref() != Some(&binding.conversation_id)
@@ -102,19 +92,23 @@ impl Storage {
             return Err(KernelError::Authorization("External file journal requires its original conversation and execution".into()));
         }
         let root = self.admitted_file_root(root_id, grant)?;
-        let conversation = json!({"kind":"external","conversationId":binding.conversation_id});
+        let conversation = varin_runtime::RecoveryConversation::External {
+            conversation_id: binding.conversation_id.clone(),
+        };
         let file_target = json!({"kind":"physical","workspaceId":workspace,"conversationId":binding.conversation_id,"rootId":root_id,
             "canonicalRoot":root.canonical_root,"executionWorkspaceId":root.execution_workspace_id});
         let execution = &binding.turn_id;
         let checkpoint = format!("recovery.checkpoint:{workspace}:{execution}");
         if let Some(turn) = self.recovery_turn_value(workspace, execution)? {
-            if turn["conversation"] != conversation || turn["userEntryId"] != *execution || turn["fileTarget"] != file_target {
+            if turn["conversation"] != serde_json::to_value(&conversation)? || turn["userEntryId"] != *execution || turn["fileTarget"] != file_target {
                 return Err(KernelError::Operation("External file journal scope changed".into()));
             }
         } else {
-            self.recovery_turn_start(&json!({"operationId":format!("recovery-turn-start:{workspace}:{execution}"),
-                "workspaceId":workspace,"executionId":execution,"conversation":conversation,"userEntryId":execution,
-                "workerId":"external-acp","activeWriterScopes":[],"provenance":"caused-by","fileTarget":file_target}), &grant.grant_id)?;
+            self.start_local_recovery_turn(super::recovery::LocalRecoveryTurn {
+                operation: format!("recovery-turn-start:{workspace}:{execution}"),
+                workspace, execution, conversation: &conversation, file_target: &file_target,
+                run: None, entry: execution, worker: "external-acp", generation: None,
+            }, grant)?;
         }
         Ok(json!({"workspaceId":workspace,"executionId":execution,"checkpointId":checkpoint,
             "conversation":conversation,"fileTarget":file_target}))
@@ -137,16 +131,24 @@ impl Storage {
         }
         let root = self.admitted_file_root(root_id, grant)?;
         let file_target = json!({"kind":"physical","workspaceId":workspace,"threadId":anchor.thread_id,"runId":anchor.run_id,"rootId":root_id,"canonicalRoot":root.canonical_root,"executionWorkspaceId":root.execution_workspace_id,"sourceMode":mode});
-        let conversation =
-            json!({"kind":"thread","threadId":anchor.thread_id,"branchId":anchor.branch_id});
+        let conversation = varin_runtime::RecoveryConversation::Thread {
+            thread_id: anchor.thread_id.clone(),
+            branch_id: anchor.branch_id.clone(),
+        };
         if let Some(turn) = self.recovery_turn_value(workspace, &anchor.execution_id)? {
-            if turn["conversation"] != conversation || turn["userEntryId"] != anchor.entry_id {
+            if turn["conversation"] != serde_json::to_value(&conversation)? || turn["userEntryId"] != anchor.entry_id {
                 return Err(KernelError::Operation(
                     "journal input anchor changed".into(),
                 ));
             }
         } else {
-            self.recovery_turn_start(&json!({"operationId":format!("recovery-turn-start:{workspace}:{}",anchor.execution_id),"workspaceId":workspace,"executionId":anchor.execution_id,"conversation":conversation,"runId":anchor.run_id,"userEntryId":anchor.entry_id,"workerId":"kernel","runtimeGeneration":anchor.epoch,"activeWriterScopes":[],"provenance":"caused-by","fileTarget":file_target}),&grant.grant_id)?;
+            let generation = i64::try_from(anchor.epoch)
+                .map_err(|_| KernelError::Operation("recovery runtime generation is out of range".into()))?;
+            self.start_local_recovery_turn(super::recovery::LocalRecoveryTurn {
+                operation: format!("recovery-turn-start:{workspace}:{}", anchor.execution_id),
+                workspace, execution: &anchor.execution_id, conversation: &conversation, file_target: &file_target,
+                run: Some(&anchor.run_id), entry: &anchor.entry_id, worker: "kernel", generation: Some(generation),
+            }, grant)?;
         }
         Ok(
             json!({"workspaceId":workspace,"executionId":anchor.execution_id,"checkpointId":format!("recovery.checkpoint:{workspace}:{}",anchor.execution_id),"conversation":conversation,"fileTarget":file_target,"runId":anchor.run_id}),
@@ -156,11 +158,11 @@ impl Storage {
     pub(super) fn journal_file_intent(
         &mut self,
         operation: &str,
-        intent: &Value,
+        record: &super::file_operation_record::FileRecord,
     ) -> Result<(), KernelError> {
-        let Some(turn) = intent.get("__recoveryTurn") else {
-            return Ok(());
-        };
+        let intent = record.body();
+        let journal = record.journal();
+        let Some(turn) = journal.turn() else { return Ok(()) };
         let workspace = turn["workspaceId"]
             .as_str()
             .ok_or_else(|| KernelError::Storage("journal workspace missing".into()))?;
@@ -186,7 +188,7 @@ impl Storage {
         let existing:Option<(String,Option<String>)>=self.conn.query_row("SELECT before_json,after_json FROM recovery_changes WHERE workspace_id=?1 AND checkpoint_id=?2 AND path=?3",params![workspace,checkpoint,path],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((_, after)) = &existing {
             let continuous = match after {
-                Some(after) if intent["textChoice"].is_boolean() =>
+                Some(after) if journal.is_text_write() =>
                     super::text_commit::same_content(&serde_json::from_str(after)?, &serde_json::from_value(before.clone())?),
                 Some(after) => serde_json::from_str::<Value>(after)? == before,
                 None => false,
@@ -196,7 +198,7 @@ impl Storage {
             }
         } else {
             let now = chrono_like_now();
-            self.conn.execute("INSERT INTO recovery_changes(workspace_id,checkpoint_id,path,execution_id,tool_name,mutation_id,before_json,state,created_at,updated_at,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,'before',?8,?8,1)",params![workspace,checkpoint,path,execution,intent["__recoveryTool"].as_str().unwrap_or("file_write"),operation,serde_json::to_string(&before)?,now])?;
+            self.conn.execute("INSERT INTO recovery_changes(workspace_id,checkpoint_id,path,execution_id,tool_name,mutation_id,before_json,state,created_at,updated_at,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,'before',?8,?8,1)",params![workspace,checkpoint,path,execution,journal.tool().unwrap_or("file_write"),operation,serde_json::to_string(&before)?,now])?;
             if let Some(hash) = before["objectHash"].as_str() {
                 let readable: bool = self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash=?1)",
@@ -211,7 +213,7 @@ impl Storage {
                 self.conn.execute("INSERT INTO recovery_refs(workspace_id,owner_kind,owner_id,slot,object_hash) VALUES(?1,'change',?2,'before',?3)",params![workspace,format!("change:{checkpoint}:{path}"),hash])?;
             }
         }
-        if let Some(owner) = intent["__recoveryBeforeOwner"].as_str() {
+        if let Some(owner) = journal.before_owner() {
             self.conn.execute(
                 "DELETE FROM object_owners WHERE owner_id=?1 AND workspace_id=?2",
                 params![owner, workspace],
@@ -223,12 +225,11 @@ impl Storage {
     pub(super) fn journal_file_receipt(
         &mut self,
         operation: &str,
-        intent: &Value,
+        record: &super::file_operation_record::FileRecord,
         receipt: &Value,
     ) -> Result<(), KernelError> {
-        let Some(turn) = intent.get("__recoveryTurn") else {
-            return Ok(());
-        };
+        let intent = record.body();
+        let Some(turn) = record.journal().turn() else { return Ok(()) };
         let workspace = turn["workspaceId"]
             .as_str()
             .ok_or_else(|| KernelError::Storage("journal workspace missing".into()))?;
@@ -375,6 +376,20 @@ mod tests {
             ..anchor.clone()
         };
         write(&mut storage, "write-3", "E", &second);
+        let pending_runs = || super::super::recovery::RecoveryQuery::decode("recovery.turn.pending", &json!({"workspaceId":"workspace"}))
+            .unwrap().unwrap();
+        assert!(matches!(pending_runs().execute(&storage, &grant), Err(KernelError::Authorization(_))));
+        storage.issue_grant(&json!({"grantId":"maintenance","hostGeneration":"generation","owningWorkspace":"workspace",
+            "executionWorkspace":"workspace","pathScopes":[],"capabilities":["storage.read","recovery","recovery.maintenance"]}),
+            "host","generation",&storage_identity,"epoch").unwrap();
+        let maintenance = storage.load_grant("maintenance").unwrap();
+        assert_eq!(pending_runs().execute(&storage, &maintenance).unwrap()["runIds"], json!(["run"]));
+
+        let selected = storage.recovery_change_list(&json!({"workspaceId":"workspace","conversation":{"kind":"thread","threadId":"thread","branchId":"main"},
+            "entryIds":[second.entry_id]}), "actor").unwrap();
+        assert_eq!(selected["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(selected["turns"][0]["executionId"], second.execution_id);
+        assert_eq!(selected["changes"].as_array().unwrap().len(), 1);
         let changes=storage.recovery_change_list(&json!({"workspaceId":"workspace","conversation":{"kind":"thread","threadId":"thread","branchId":"main"}}),"actor").unwrap();
         assert_eq!(changes["turns"].as_array().unwrap().len(), 2);
         assert_eq!(changes["turns"][0]["status"], "incomplete");

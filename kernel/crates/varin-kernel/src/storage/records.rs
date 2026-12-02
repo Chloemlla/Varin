@@ -1,6 +1,109 @@
 //! Durable product records and their object references.
 use super::*;
+use crate::protocol_generated::{KernelRecordGetParams, KernelRecordListParams, KernelRecordPutParams,
+    KernelRecordReleaseParams, KernelRecordWorkspacesParams};
 use sha2::{Digest, Sha256};
+
+pub(crate) enum RecordQuery {
+    Get(KernelRecordGetParams),
+    List(KernelRecordListParams),
+    Workspaces(KernelRecordWorkspacesParams),
+}
+
+impl RecordQuery {
+    pub(crate) fn decode(method: &str, input: &Value) -> Result<Option<Self>, KernelError> {
+        use serde::Deserialize;
+        let decoded = match method {
+            "storage.record.get" => KernelRecordGetParams::deserialize(input).map(Self::Get),
+            "storage.record.list" => KernelRecordListParams::deserialize(input).map(Self::List),
+            "storage.record.workspaces" => KernelRecordWorkspacesParams::deserialize(input).map(Self::Workspaces),
+            _ => return Ok(None),
+        };
+        decoded.map(Some).map_err(|error| KernelError::Protocol(format!("invalid {method} params: {error}")))
+    }
+
+    pub(crate) fn execute(self, storage: &Storage, grant: &Grant) -> Result<Value, KernelError> {
+        match self {
+            Self::Get(query) => storage.read_domain_record(&query.workspace_id, &query.record_id, grant),
+            Self::List(query) => storage.list_domain_records(&query, grant),
+            Self::Workspaces(query) => storage.record_type_workspaces(&query.record_type, grant),
+        }
+    }
+}
+
+pub(crate) enum RecordMutation {
+    Put(KernelRecordPutParams),
+    Release(KernelRecordReleaseParams),
+}
+
+impl RecordMutation {
+    pub(crate) fn decode(method: &str, input: &Value) -> Result<Option<Self>, KernelError> {
+        use serde::Deserialize;
+        let decoded = match method {
+            "storage.record.put" => KernelRecordPutParams::deserialize(input).map(Self::Put),
+            "storage.record.release" => KernelRecordReleaseParams::deserialize(input).map(Self::Release),
+            _ => return Ok(None),
+        };
+        decoded.map(Some).map_err(|error| KernelError::Protocol(format!("invalid {method} params: {error}")))
+    }
+
+    pub(crate) fn execute(self, storage: &mut Storage, grant: &Grant, mut receipt_input: Value) -> Result<Value, KernelError> {
+        let (method, workspace, id) = match &self {
+            Self::Put(p) => {
+                admit_record_identity(grant, &p.workspace_id, p.session_id.is_some(), p.thread_id.as_deref(), p.run_id.as_deref())?;
+                ("storage.record.put", p.workspace_id.as_str(), p.record_id.as_str())
+            }
+            Self::Release(p) => {
+                admit_record_identity(grant, &p.workspace_id, false, None, None)?;
+                ("storage.record.release", p.workspace_id.as_str(), p.record_id.as_str())
+            }
+        };
+        let existing_type = storage.admit_record_owner(workspace, id, grant)?;
+        // Existing operation receipts bind the admitted scopes. The legacy
+        // digest input belongs to replay and is never passed to the writer.
+        receipt_input["__pathScopes"] = json!(grant.path_scopes);
+        super::operations::idempotent(storage, method, &receipt_input, |storage| match &self {
+            Self::Put(p) => storage.write_domain_record(p, grant),
+            Self::Release(_) => storage.release_domain_record(workspace, id, existing_type.as_deref(), false),
+        })
+    }
+}
+
+fn admit_record_identity(
+    grant: &Grant, workspace: &str, legacy_session: bool, thread: Option<&str>, run: Option<&str>,
+) -> Result<(), KernelError> {
+    if workspace.is_empty() {
+        return Err(KernelError::Operation("record workspaceId is required".into()));
+    }
+    require_record_workspace(grant, workspace)?;
+    if legacy_session {
+        return Err(KernelError::Authorization("legacy session record owner is not supported".into()));
+    }
+    for (key, owner, expected) in [("threadId", thread, grant.thread_id.as_deref()), ("runId", run, grant.run_id.as_deref())] {
+        let Some(owner) = owner else { continue };
+        match expected {
+            Some(expected) if expected != owner => return Err(KernelError::Authorization(format!("record {key} does not match actor grant"))),
+            None if !record_maintenance(grant) => return Err(KernelError::Authorization(format!("record {key} requires an actor-bound grant"))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn record_maintenance(grant: &Grant) -> bool {
+    grant.capabilities.contains("recovery.maintenance")
+        || grant.capabilities.contains("storage.maintenance")
+        || grant.capabilities.contains("storage.admin")
+}
+
+fn require_record_workspace(grant: &Grant, workspace: &str) -> Result<(), KernelError> {
+    if grant.owning_workspace.as_deref() != Some(workspace)
+        && !grant.capabilities.contains("storage.admin")
+    {
+        return Err(KernelError::Authorization("record workspace does not match actor grant".into()));
+    }
+    Ok(())
+}
 
 impl Storage {
     fn working_reference_map(params: &Value) -> Result<BTreeMap<String, String>, KernelError> {
@@ -72,39 +175,9 @@ impl Storage {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| KernelError::Operation("record workspaceId is required".to_string()))?;
-        let grant = self.load_grant(grant_id)?;
-        if grant.owning_workspace.as_deref() != Some(workspace_id)
-            && !grant.capabilities.contains("storage.admin")
-        {
-            return Err(KernelError::Authorization(
-                "record workspace does not match actor grant".to_string(),
-            ));
-        }
-        if params_value.get("sessionId").is_some_and(|value| !value.is_null()) {
-            return Err(KernelError::Authorization("legacy session record owner is not supported".into()));
-        }
-        for key in ["threadId", "runId"] {
-            if let Some(value) = params_value.get(key).and_then(Value::as_str) {
-                let expected = match key {
-                    "threadId" => grant.thread_id.as_deref(),
-                    _ => grant.run_id.as_deref(),
-                };
-                if let Some(expected) = expected {
-                    if expected != value {
-                        return Err(KernelError::Authorization(format!(
-                            "record {key} does not match actor grant"
-                        )));
-                    }
-                } else if !grant.capabilities.contains("recovery.maintenance")
-                    && !grant.capabilities.contains("storage.maintenance")
-                    && !grant.capabilities.contains("storage.admin")
-                {
-                    return Err(KernelError::Authorization(format!(
-                        "record {key} requires an actor-bound grant"
-                    )));
-                }
-            }
-        }
+        admit_record_identity(&self.load_grant(grant_id)?, workspace_id,
+            params_value.get("sessionId").is_some_and(|value| !value.is_null()),
+            params_value["threadId"].as_str(), params_value["runId"].as_str())?;
         Ok(workspace_id.to_string())
     }
 
@@ -736,33 +809,36 @@ impl Storage {
         value: &Value,
         grant_id: &str,
     ) -> Result<bool, KernelError> {
+        Self::record_visible_to(value, &self.load_grant(grant_id)?)
+    }
+
+    fn record_visible_to(value: &Value, grant: &Grant) -> Result<bool, KernelError> {
         if value.get("sessionId").is_some_and(|value| !value.is_null()) {
             return Err(KernelError::Authorization("legacy session record owner is not supported".into()));
         }
-        let grant = self.load_grant(grant_id)?;
-        if grant.capabilities.contains("recovery.maintenance")
-            || grant.capabilities.contains("storage.maintenance")
-            || grant.capabilities.contains("storage.admin")
-        {
-            return Ok(true);
+        Ok(Self::record_scope_visible(value["threadId"].as_str(), value["runId"].as_str(), grant))
+    }
+
+    fn record_scope_visible(thread: Option<&str>, run: Option<&str>, grant: &Grant) -> bool {
+        record_maintenance(grant) || ((thread.is_none() || thread == grant.thread_id.as_deref())
+            && (run.is_none() || run == grant.run_id.as_deref()))
+    }
+
+    fn admit_record_owner(&self, workspace: &str, record: &str, grant: &Grant) -> Result<Option<String>, KernelError> {
+        let owner = self.conn.prepare_cached(
+            "SELECT record_type, session_id, thread_id, run_id FROM domain_records WHERE workspace_id=?1 AND record_id=?2",
+        )?.query_row(params![workspace, record], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?,
+        ))).optional()?;
+        let Some((kind, legacy, thread, run)) = owner else { return Ok(None); };
+        if legacy.is_some() {
+            return Err(KernelError::Authorization("legacy session record owner is not supported; stored assets were not changed".into()));
         }
-        for key in ["threadId", "runId"] {
-            let record_value = value.get(key).and_then(Value::as_str);
-            let grant_value = match key {
-                "threadId" => grant.thread_id.as_deref(),
-                _ => grant.run_id.as_deref(),
-            };
-            if record_value.is_some() && grant_value.is_some() && record_value != grant_value {
-                return Ok(false);
-            }
-            if record_value.is_some()
-                && grant_value.is_none()
-                && !grant.capabilities.contains("storage.admin")
-            {
-                return Ok(false);
-            }
+        if !Self::record_scope_visible(thread.as_deref(), run.as_deref(), grant) {
+            return Err(KernelError::Authorization("record belongs to another actor".into()));
         }
-        Ok(true)
+        Ok(Some(kind))
     }
 
     pub(super) fn domain_record_value(
@@ -869,31 +945,37 @@ impl Storage {
         Ok(Some(record))
     }
 
-    pub(super) fn domain_record_put(
-        &mut self,
-        params_value: &Value,
-        grant_id: &str,
-    ) -> Result<Value, KernelError> {
-        self.domain_record_put_inner(params_value, grant_id, false)
+    #[cfg(test)]
+    pub(super) fn domain_record_put(&mut self, input: &Value, grant_id: &str) -> Result<Value, KernelError> {
+        use serde::Deserialize;
+        let mut input = input.clone();
+        input.as_object_mut().expect("record writer fixture").remove("__pathScopes");
+        let params = KernelRecordPutParams::deserialize(&input)?;
+        let grant = self.load_grant(grant_id)?;
+        admit_record_identity(&grant, &params.workspace_id, params.session_id.is_some(),
+            params.thread_id.as_deref(), params.run_id.as_deref())?;
+        self.write_domain_record(&params, &grant)
     }
 
-    fn domain_record_put_inner(
-        &mut self,
-        params_value: &Value,
-        grant_id: &str,
-        allow_working_record: bool,
+    fn write_domain_record(&mut self, params: &KernelRecordPutParams, grant: &Grant) -> Result<Value, KernelError> {
+        let payload = serde_json::from_str::<Value>(&params.payload_json)
+            .map_err(|error| KernelError::Operation(format!("payloadJson is malformed: {error}")))?;
+        self.persist_domain_record(params, &payload, &serde_json::to_string(&payload)?, grant, false)
+    }
+
+    fn persist_domain_record(
+        &mut self, params: &KernelRecordPutParams, payload: &Value, payload_json: &str, grant: &Grant, allow_working_record: bool,
     ) -> Result<Value, KernelError> {
-        let workspace_id = self.validate_domain_record_identity(params_value, grant_id)?;
-        let record_id = params_value
-            .get("recordId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| KernelError::Operation("recordId is required".to_string()))?;
-        let record_type = params_value
-            .get("recordType")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| KernelError::Operation("recordType is required".to_string()))?;
+        let workspace_id = params.workspace_id.as_str();
+        let record_id = params.record_id.as_str();
+        let record_type = params.record_type.as_str();
+        let grant_id = grant.grant_id.as_str();
+        if record_id.is_empty() {
+            return Err(KernelError::Operation("recordId is required".into()));
+        }
+        if record_type.is_empty() {
+            return Err(KernelError::Operation("recordType is required".into()));
+        }
         if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM domain_records WHERE workspace_id=?1 AND record_id=?2 AND record_type IN ('workspace.filesystem','workspace.result-filesystem','workspace.filesystem-pin','workspace.revision-filesystem'))",params![workspace_id,record_id],|row|row.get::<_,bool>(0))?
         {
             return Err(KernelError::Authorization("filesystem metadata is owned by its native branch".into()));
@@ -980,18 +1062,10 @@ impl Storage {
                 "{record_type} must use its typed working record method"
             )));
         }
-        let state = params_value
-            .get("state")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| KernelError::Operation("record state is required".to_string()))?;
-        let payload_json = params_value
-            .get("payloadJson")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KernelError::Operation("payloadJson is required".to_string()))?;
-        let payload: Value = serde_json::from_str(payload_json).map_err(|error| {
-            KernelError::Operation(format!("payloadJson is malformed: {error}"))
-        })?;
+        let state = params.state.as_str();
+        if state.is_empty() {
+            return Err(KernelError::Operation("record state is required".into()));
+        }
         if !payload.is_object() {
             return Err(KernelError::Operation(
                 "payloadJson must contain an object".to_string(),
@@ -1000,10 +1074,9 @@ impl Storage {
         if record_type == "settings.operation" {
             let thread_id = payload.get("threadId").and_then(Value::as_str);
             let branch_id = payload.get("branchId").and_then(Value::as_str);
-            let grant = self.load_grant(grant_id)?;
             if thread_id.is_none() || branch_id.is_none()
-                || params_value.get("threadId").and_then(Value::as_str) != thread_id
-                || params_value.get("branchId").and_then(Value::as_str) != branch_id
+                || params.thread_id.as_deref() != thread_id
+                || params.branch_id.as_deref() != branch_id
                 || grant.thread_id.as_deref() != thread_id || grant.session_id.is_some()
             {
                 return Err(KernelError::Authorization("settings operation does not match its original Thread/branch actor".into()));
@@ -1012,49 +1085,40 @@ impl Storage {
         Self::validate_domain_record_payload(
             record_type,
             record_id,
-            &workspace_id,
+            workspace_id,
             state,
-            params_value.get("sessionId").and_then(Value::as_str),
-            &payload,
+            params.session_id.as_deref(),
+            payload,
         )?;
-        let references = params_value
-            .get("references")
-            .and_then(Value::as_array)
-            .ok_or_else(|| KernelError::Operation("record references are required".to_string()))?;
+        let references = &params.references;
         if record_type=="attachment.managed-capture-intent" {
-            if ["threadId","runId"].iter().any(|field|params_value[*field].as_str().is_none_or(|value|value.trim().is_empty()))
+            if [params.thread_id.as_deref(), params.run_id.as_deref()].into_iter().any(|owner| owner.is_none_or(|value| value.trim().is_empty()))
                 || !references.is_empty() {
                 return Err(KernelError::Authorization("Managed capture intent requires its original Thread and Run".into()));
             }
         }
         if record_type=="attachment.import" {
-            let grant = self.load_grant(grant_id)?;
             if let Some(transport) = payload["externalTransportId"].as_str() {
                 if grant.external_transport_id.as_deref() != Some(transport)
                     || grant.operation_id.as_deref() != Some(transport)
                     || grant.thread_id.as_deref() != payload["threadId"].as_str()
-                    || grant.run_id.is_some() || !params_value["runId"].is_null() {
+                    || grant.run_id.is_some() || params.run_id.is_some() {
                     return Err(KernelError::Authorization("External attachment import requires its actual conversation and transport".into()));
                 }
             } else if grant.external_transport_id.is_some() {
                 return Err(KernelError::Authorization("External grant cannot own a native attachment import".into()));
             }
-            if ["threadId","runId"].iter().any(|field| params_value[*field]!=payload[*field])
-                || (state=="ready" && (references.len()!=1 || references[0]["slot"]!="source" || references[0]["objectHash"]!=payload["objectHash"]))
+            if params.thread_id.as_deref() != payload["threadId"].as_str() || params.run_id.as_deref() != payload["runId"].as_str()
+                || (state=="ready" && (references.len()!=1 || references[0].slot != "source" || Some(references[0].object_hash.as_str()) != payload["objectHash"].as_str()))
                 || (state=="preparing" && !references.is_empty()) {
                 return Err(KernelError::Authorization("Attachment import must retain its exact object and original consumer".into()));
             }
         }
-        let owner_ids = params_value
-            .get("ownerIds")
-            .and_then(Value::as_array)
-            .ok_or_else(|| KernelError::Operation("record ownerIds are required".to_string()))?;
         let mut owner_hashes = BTreeMap::new();
-        for owner in owner_ids {
-            let owner_id = owner
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| KernelError::Operation("record ownerId is malformed".to_string()))?;
+        for owner_id in &params.owner_ids {
+            if owner_id.is_empty() {
+                return Err(KernelError::Operation("record ownerId is malformed".into()));
+            }
             let hash: String = self
                 .conn
                 .query_row(
@@ -1069,25 +1133,19 @@ impl Storage {
         let mut normalized_refs = Vec::new();
         let mut slots = BTreeSet::new();
         for reference in references {
-            let slot = reference
-                .get("slot")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    KernelError::Operation("record reference slot is malformed".to_string())
-                })?;
+            let slot = reference.slot.as_str();
+            if slot.is_empty() {
+                return Err(KernelError::Operation("record reference slot is malformed".into()));
+            }
             if !slots.insert(slot.to_string()) {
                 return Err(KernelError::Operation(
                     "record reference slots must be unique".to_string(),
                 ));
             }
-            let hash = reference
-                .get("objectHash")
-                .and_then(Value::as_str)
-                .filter(|value| super::file_content::valid_reference(value))
-                .ok_or_else(|| {
-                    KernelError::Operation("record reference objectHash is malformed".to_string())
-                })?;
+            let hash = reference.object_hash.as_str();
+            if !super::file_content::valid_reference(hash) {
+                return Err(KernelError::Operation("record reference objectHash is malformed".into()));
+            }
             let owner_matches = owner_hashes.values().any(|owner_hash| owner_hash == hash);
             let durable = self
                 .conn
@@ -1114,9 +1172,7 @@ impl Storage {
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?, row.get::<_, Option<i64>>(8)?)),
             )
             .optional()?;
-        let expected_record_revision = params_value
-            .get("expectedRecordRevision")
-            .and_then(Value::as_i64);
+        let expected_record_revision = params.expected_record_revision;
         let record_revision = existing.as_ref().map_or(1, |row| row.2 + 1);
         if let Some((
             existing_workspace,
@@ -1139,22 +1195,22 @@ impl Storage {
                 (
                     "sessionId",
                     existing_session.as_deref(),
-                    params_value.get("sessionId").and_then(Value::as_str),
+                    params.session_id.as_deref(),
                 ),
                 (
                     "threadId",
                     existing_thread.as_deref(),
-                    params_value.get("threadId").and_then(Value::as_str),
+                    params.thread_id.as_deref(),
                 ),
                 (
                     "runId",
                     existing_run.as_deref(),
-                    params_value.get("runId").and_then(Value::as_str),
+                    params.run_id.as_deref(),
                 ),
                 (
                     "branchId",
                     existing_branch.as_deref(),
-                    params_value.get("branchId").and_then(Value::as_str),
+                    params.branch_id.as_deref(),
                 ),
             ] {
                 if old != new {
@@ -1164,13 +1220,13 @@ impl Storage {
                 }
             }
             if existing_result_revision
-                != params_value.get("resultRevision").and_then(Value::as_i64)
+                != params.result_revision
             {
                 return Err(KernelError::Authorization(
                     "record resultRevision identity cannot be changed".to_string(),
                 ));
             }
-            if existing_revision != params_value.get("revision").and_then(Value::as_i64) {
+            if existing_revision != params.revision {
                 return Err(KernelError::Authorization(
                     "record revision identity cannot be changed".to_string(),
                 ));
@@ -1187,7 +1243,7 @@ impl Storage {
         let now = now_ms();
         self.conn.execute(
             "INSERT INTO domain_records(record_id, workspace_id, record_type, state, session_id, thread_id, run_id, branch_id, revision, result_revision, record_revision, payload_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE((SELECT created_at FROM domain_records WHERE record_id = ?1 AND workspace_id = ?2), ?13), ?13) ON CONFLICT(workspace_id, record_id) DO UPDATE SET state = excluded.state, record_revision = excluded.record_revision, payload_json = excluded.payload_json, updated_at = excluded.updated_at",
-            params![record_id, workspace_id, record_type, state, Option::<String>::None, params_value.get("threadId").and_then(Value::as_str), params_value.get("runId").and_then(Value::as_str), params_value.get("branchId").and_then(Value::as_str), params_value.get("revision").and_then(Value::as_i64), params_value.get("resultRevision").and_then(Value::as_i64), record_revision, serde_json::to_string(&payload)?, now],
+            params![record_id, workspace_id, record_type, state, Option::<String>::None, params.thread_id.as_deref(), params.run_id.as_deref(), params.branch_id.as_deref(), params.revision, params.result_revision, record_revision, payload_json, now],
         )?;
         self.conn.execute(
             "DELETE FROM domain_record_refs WHERE workspace_id = ?1 AND record_id = ?2",
@@ -1208,8 +1264,8 @@ impl Storage {
             }
             consumed.insert(owner_id, hash);
         }
-        self.consume_object_owners(&workspace_id, grant_id, &consumed)?;
-        self.domain_record_value(&workspace_id, record_id)?
+        self.consume_object_owners(workspace_id, grant_id, &consumed)?;
+        self.domain_record_value(workspace_id, record_id)?
             .ok_or_else(|| KernelError::Storage("record disappeared after commit".to_string()))
     }
 
@@ -1226,18 +1282,17 @@ impl Storage {
             .get("recordId")
             .and_then(Value::as_str)
             .ok_or_else(|| KernelError::Operation("recordId is required".to_string()))?;
-        let grant = self.load_grant(grant_id)?;
-        if grant.owning_workspace.as_deref() != Some(workspace_id)
-            && !grant.capabilities.contains("storage.admin")
-        {
-            return Err(KernelError::Authorization(
-                "record workspace does not match actor grant".to_string(),
-            ));
-        }
+        self.read_domain_record(workspace_id, record_id, &self.load_grant(grant_id)?)
+    }
+
+    pub(super) fn read_domain_record(
+        &self, workspace_id: &str, record_id: &str, grant: &Grant,
+    ) -> Result<Value, KernelError> {
+        require_record_workspace(grant, workspace_id)?;
         match self.domain_record_value(workspace_id, record_id)? {
             Some(value)
                 if value.get("workspaceId").and_then(Value::as_str) == Some(workspace_id)
-                    && self.grant_can_access_domain_record(&value, grant_id)? =>
+                    && Self::record_visible_to(&value, grant)? =>
             {
                 Ok(value)
             }
@@ -1424,128 +1479,77 @@ impl Storage {
     }
 
     pub(super) fn domain_record_list(
-        &self,
-        params_value: &Value,
-        grant_id: &str,
+        &self, input: &Value, grant_id: &str, record_type: Option<&str>,
     ) -> Result<Value, KernelError> {
-        let workspace_id = params_value
-            .get("workspaceId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KernelError::Operation("record workspaceId is required".to_string()))?;
-        let grant = self.load_grant(grant_id)?;
-        if grant.owning_workspace.as_deref() != Some(workspace_id)
-            && !grant.capabilities.contains("storage.admin")
-        {
-            return Err(KernelError::Authorization(
-                "record workspace does not match actor grant".to_string(),
-            ));
-        }
-        let cursor = params_value
-            .get("cursor")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let page_size = params_value
-            .get("pageSize")
-            .and_then(Value::as_u64)
-            .unwrap_or(128) as usize;
-        if page_size == 0 {
-            return Err(KernelError::Operation(
-                "pageSize must be positive when supplied".to_string(),
-            ));
-        }
-        let record_type = params_value.get("recordType").and_then(Value::as_str);
-        let mut sql = "SELECT record_id FROM domain_records WHERE workspace_id = ?1".to_string();
-        if record_type.is_some() {
-            sql.push_str(" AND record_type = ?2");
-        }
-        sql.push_str(" ORDER BY updated_at, record_id");
-        let mut ids = Vec::new();
-        if let Some(record_type) = record_type {
-            for row in self
-                .conn
-                .prepare(&sql)?
-                .query_map(params![workspace_id, record_type], |row| {
-                    row.get::<_, String>(0)
-                })?
-            {
-                ids.push(row?);
-            }
-        } else {
-            for row in self
-                .conn
-                .prepare(&sql)?
-                .query_map(params![workspace_id], |row| row.get::<_, String>(0))?
-            {
-                ids.push(row?);
-            }
-        }
-        let session_filter = params_value.get("sessionId").and_then(Value::as_str);
-        let thread_filter = params_value.get("threadId").and_then(Value::as_str);
-        let run_filter = params_value.get("runId").and_then(Value::as_str);
-        let branch_filter = params_value.get("branchId").and_then(Value::as_str);
-        let mut filtered = Vec::new();
-        for id in ids {
-            let Some(value) = self.domain_record_value(workspace_id, &id)? else {
-                continue;
-            };
-            if !self.grant_can_access_domain_record(&value, grant_id)? {
-                continue;
-            }
-            if session_filter.is_some_and(|filter| {
-                value.get("sessionId").and_then(Value::as_str) != Some(filter)
-            }) || thread_filter
-                .is_some_and(|filter| value.get("threadId").and_then(Value::as_str) != Some(filter))
-                || run_filter.is_some_and(|filter| {
-                    value.get("runId").and_then(Value::as_str) != Some(filter)
-                })
-                || branch_filter.is_some_and(|filter| {
-                    value.get("branchId").and_then(Value::as_str) != Some(filter)
-                })
-            {
-                continue;
-            }
-            filtered.push(value);
-        }
-        let start = cursor.min(filtered.len());
-        let end = start.saturating_add(page_size).min(filtered.len());
-        Ok(
-            json!({"records": filtered[start..end].to_vec(), "nextCursor": if end < filtered.len() { Value::from(end as u64) } else { Value::Null }}),
-        )
+        let field = |key| input.get(key).and_then(Value::as_str).map(str::to_owned);
+        let query = KernelRecordListParams {
+            workspace_id: field("workspaceId").ok_or_else(|| KernelError::Operation("record workspaceId is required".into()))?,
+            record_type: record_type.map(str::to_owned).or_else(|| field("recordType")),
+            session_id: field("sessionId"), thread_id: field("threadId"),
+            run_id: field("runId"), branch_id: field("branchId"),
+            cursor: input["cursor"].as_i64(), page_size: input["pageSize"].as_i64(),
+        };
+        self.list_domain_records(&query, &self.load_grant(grant_id)?)
     }
 
-    /// Enumerate the owning workspaces for a record type. Cross-workspace by
-    /// design so a restarted Host can rediscover every durable wait/execution
-    /// intent without relying on a Thread catalog or saved project list; the
-    /// maintenance capability gate keeps actor-scoped grants out.
-    pub(super) fn domain_record_workspaces(
-        &self,
-        params_value: &Value,
-        grant_id: &str,
+    fn list_domain_records(
+        &self, query: &KernelRecordListParams, grant: &Grant,
     ) -> Result<Value, KernelError> {
-        let record_type = params_value
-            .get("recordType")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| KernelError::Operation("recordType is required".to_string()))?;
-        let grant = self.load_grant(grant_id)?;
-        if !grant.capabilities.contains("storage.maintenance")
-            && !grant.capabilities.contains("storage.admin")
-            && !grant.capabilities.contains("recovery.maintenance")
-        {
-            return Err(KernelError::Authorization(
-                "record workspace enumeration requires a maintenance grant".to_string(),
-            ));
+        let workspace = &query.workspace_id;
+        require_record_workspace(grant, workspace)?;
+        let size = query.page_size.filter(|value| *value >= 0).unwrap_or(128);
+        let cursor = query.cursor.filter(|value| *value >= 0).unwrap_or(0);
+        if size == 0 {
+            return Err(KernelError::Operation("pageSize must be positive when supplied".into()));
         }
-        let mut workspace_ids = Vec::new();
-        for row in self
-            .conn
-            .prepare(
-                "SELECT DISTINCT workspace_id FROM domain_records WHERE record_type = ?1 ORDER BY workspace_id",
-            )?
-            .query_map(params![record_type], |row| row.get::<_, String>(0))?
-        {
-            workspace_ids.push(row?);
+        let legacy = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM domain_records WHERE workspace_id=?1
+              AND session_id IS NOT NULL AND (?2 IS NULL OR record_type=?2))",
+            params![workspace, query.record_type], |row| row.get::<_, bool>(0),
+        )?;
+        if legacy {
+            return Err(KernelError::Authorization("legacy session record owner is not supported; stored assets were not changed".into()));
         }
+        if query.session_id.is_some() {
+            return Ok(json!({"records": [], "nextCursor": null}));
+        }
+        // Page the rows the grant can see before reading their payloads or references.
+        // NULL is an unbound owner and remains visible to more specific actor grants.
+        let mut statement = self.conn.prepare_cached(
+            "SELECT record_id FROM domain_records
+             WHERE workspace_id=?1 AND (?2 IS NULL OR record_type=?2)
+               AND (?3 IS NULL OR thread_id=?3) AND (?4 IS NULL OR run_id=?4) AND (?5 IS NULL OR branch_id=?5)
+               AND (?6 OR ((thread_id IS NULL OR thread_id=?7) AND (run_id IS NULL OR run_id=?8)))
+             ORDER BY updated_at, record_id LIMIT ?9 OFFSET ?10",
+        )?;
+        let ids = statement.query_map(params![workspace, query.record_type, query.thread_id, query.run_id,
+                query.branch_id, record_maintenance(grant), grant.thread_id, grant.run_id, size.saturating_add(1), cursor],
+            |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        let has_more = ids.len() > size;
+        let records = ids.iter().take(size).map(|id| {
+            self.domain_record_value(workspace, id)?.ok_or_else(|| KernelError::Storage("record disappeared during its own page read".into()))
+        }).collect::<Result<Vec<_>, KernelError>>()?;
+        let next = has_more.then(|| cursor.saturating_add(records.len() as i64));
+        Ok(json!({"records":records,"nextCursor":next}))
+    }
+
+    #[cfg(test)]
+    pub(super) fn domain_record_workspaces(&self, input: &Value, grant_id: &str) -> Result<Value, KernelError> {
+        self.record_type_workspaces(input["recordType"].as_str().unwrap_or_default(), &self.load_grant(grant_id)?)
+    }
+
+    /// Cross-workspace discovery of durable work after a restart.
+    fn record_type_workspaces(&self, record_type: &str, grant: &Grant) -> Result<Value, KernelError> {
+        if record_type.is_empty() {
+            return Err(KernelError::Operation("recordType is required".into()));
+        }
+        if !record_maintenance(grant) {
+            return Err(KernelError::Authorization("record workspace enumeration requires a maintenance grant".into()));
+        }
+        let mut workspace_ids = self.conn.prepare_cached(
+            "SELECT DISTINCT workspace_id FROM domain_records WHERE record_type=?1 ORDER BY workspace_id",
+        )?.query_map([record_type], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         if matches!(record_type, "ui.work" | "ui.view" | "ui.snapshot" | "ui.selection") {
             for row in self.conn.prepare("SELECT DISTINCT w.workspace_id FROM operations o JOIN operation_owners w ON w.operation_id=o.operation_id
                 WHERE o.kind='storage.record.release' AND o.state='committed' AND json_extract(o.result_json,'$.uiCleanup.pending')=1
@@ -1556,7 +1560,6 @@ impl Storage {
         Ok(json!({ "workspaceIds": workspace_ids }))
     }
 
-    /// Capture only the UI record being retired, never a workspace-wide GC set.
     pub(super) fn ui_record_release_objects(&self, params_value: &Value) -> Result<Option<(String, BTreeSet<String>)>, KernelError> {
         let workspace = params_value.get("workspaceId").and_then(Value::as_str).unwrap_or("");
         let record = params_value.get("recordId").and_then(Value::as_str).unwrap_or("");
@@ -1570,54 +1573,33 @@ impl Storage {
         Ok(Some((record_type, references)))
     }
 
+    #[cfg(test)]
     pub(super) fn domain_record_release(
         &mut self,
         params_value: &Value,
         grant_id: &str,
-    ) -> Result<Value, KernelError> {
-        self.domain_record_release_inner(params_value, grant_id, false)
-    }
-
-    fn domain_record_release_inner(
-        &mut self,
-        params_value: &Value,
-        grant_id: &str,
-        allow_working_record: bool,
     ) -> Result<Value, KernelError> {
         let workspace_id = self.validate_domain_record_identity(params_value, grant_id)?;
         let record_id = params_value
             .get("recordId")
             .and_then(Value::as_str)
             .ok_or_else(|| KernelError::Operation("recordId is required".to_string()))?;
-        let mut release_ui_receipts = false;
-        if let Some(value) = self.domain_record_value(&workspace_id, record_id)? {
-            if value["recordType"] == "workspace.filesystem" || value["recordType"] == "workspace.result-filesystem" || value["recordType"]=="workspace.filesystem-pin" || value["recordType"]=="workspace.revision-filesystem" {
+        let existing = self.admit_record_owner(&workspace_id, record_id, &self.load_grant(grant_id)?)?;
+        self.release_domain_record(&workspace_id, record_id, existing.as_deref(), false)
+    }
+
+    fn release_domain_record(
+        &mut self, workspace_id: &str, record_id: &str, record_type: Option<&str>, allow_working_record: bool,
+    ) -> Result<Value, KernelError> {
+        let Some(record_type) = record_type else { return Ok(json!({"recordId":record_id,"released":false})); };
+        if matches!(record_type, "workspace.filesystem" | "workspace.result-filesystem" | "workspace.filesystem-pin" | "workspace.revision-filesystem") {
                 return Err(KernelError::Authorization("filesystem metadata is released with its native branch".into()));
-            }
-            if !self.grant_can_access_domain_record(&value, grant_id)? {
-                return Err(KernelError::Authorization(
-                    "record belongs to another actor".to_string(),
-                ));
-            }
-            let record_type = value
-                .get("recordType")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            release_ui_receipts = matches!(record_type, "ui.work" | "ui.view" | "ui.snapshot" | "ui.selection");
-            if !allow_working_record
-                && matches!(
-                    record_type,
-                    "working.draft"
-                        | "working.result"
-                        | "working.verification.child"
-                        | "working.verification.parent"
-                        | "working.review"
-                )
-            {
-                return Err(KernelError::Operation(format!(
-                    "{record_type} must use its typed working release method"
-                )));
-            }
+        }
+        let release_ui_receipts = matches!(record_type, "ui.work" | "ui.view" | "ui.snapshot" | "ui.selection");
+        if !allow_working_record && matches!(record_type, "working.draft" | "working.result"
+            | "working.verification.child" | "working.verification.parent" | "working.review")
+        {
+            return Err(KernelError::Operation(format!("{record_type} must use its typed working release method")));
         }
         let deleted = self.conn.execute(
             "DELETE FROM domain_records WHERE record_id = ?1 AND workspace_id = ?2",
@@ -1757,7 +1739,7 @@ impl Storage {
             )?;
             return Ok(json!({"recordId": record_id, "released": true, "branchId": branch_id}));
         }
-        self.domain_record_release_inner(params_value, grant_id, true)
+        self.release_domain_record(&workspace_id, record_id, Some(actual_type), true)
     }
 
     fn published_revision_root(
@@ -2250,35 +2232,32 @@ impl Storage {
                 )));
             }
         }
-        let mut translated = params_value.clone();
-        let translated_object = translated.as_object_mut().ok_or_else(|| {
-            KernelError::Protocol("working record params must be an object".to_string())
-        })?;
-        translated_object.insert(
-            "recordType".to_string(),
-            Value::String(record_type.to_string()),
-        );
-        translated_object.insert("state".to_string(), Value::String(state.to_string()));
+        use serde::Deserialize;
         let mut document = document.clone();
         if record_type == "working.result" {
             // A caller-authored legacy put has no original candidate watermark.
             // Do not manufacture historical interpretation from today's receipt.
             document.as_object_mut().expect("validated working document").remove("textFormats");
         }
-        translated_object.insert(
-            "payloadJson".to_string(),
-            Value::String(serde_json::to_string(&document)?),
-        );
-        let value = self.domain_record_put_inner(&translated, grant_id, true)?;
-        let payload = value
-            .get("payloadJson")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                KernelError::Storage("working record payload disappeared".to_string())
-            })?;
-        let document = serde_json::from_str::<Value>(payload).map_err(|error| {
-            KernelError::Storage(format!("working record payload is corrupt: {error}"))
-        })?;
+        let field = |key| params_value.get(key).and_then(Value::as_str).map(str::to_owned);
+        let translated = KernelRecordPutParams {
+            operation_id: field("operationId").ok_or_else(|| KernelError::Operation(format!("{method} requires operationId")))?,
+            record_id: record_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            record_type: record_type.to_owned(),
+            state: state.to_owned(),
+            session_id: field("sessionId"), thread_id: field("threadId"), run_id: field("runId"), branch_id: field("branchId"),
+            revision: params_value["revision"].as_i64(),
+            result_revision: params_value["resultRevision"].as_i64(),
+            expected_record_revision: params_value["expectedRecordRevision"].as_i64(),
+            payload_json: serde_json::to_string(&document)?,
+            owner_ids: Vec::deserialize(&params_value["ownerIds"])?,
+            references: Vec::deserialize(&params_value["references"])?,
+        };
+        let grant = self.load_grant(grant_id)?;
+        admit_record_identity(&grant, workspace_id, translated.session_id.is_some(),
+            translated.thread_id.as_deref(), translated.run_id.as_deref())?;
+        let value = self.persist_domain_record(&translated, &document, &translated.payload_json, &grant, true)?;
         Ok(
             json!({"record": document, "recordId": record_id, "workspaceId": workspace_id, "recordRevision": value.get("recordRevision"), "references": value.get("references")}),
         )
@@ -2319,15 +2298,7 @@ impl Storage {
         grant_id: &str,
         expected_type: &str,
     ) -> Result<Value, KernelError> {
-        let mut query = params_value.clone();
-        query
-            .as_object_mut()
-            .expect("working list params object")
-            .insert(
-                "recordType".to_string(),
-                Value::String(expected_type.to_string()),
-            );
-        let value = self.domain_record_list(&query, grant_id)?;
+        let value = self.domain_record_list(params_value, grant_id, Some(expected_type))?;
         let records = value
             .get("records")
             .and_then(Value::as_array)
@@ -2599,6 +2570,39 @@ mod artifact_page_tests {
 #[cfg(test)]
 mod log_page_tests {
     use super::*;
+
+    #[test]
+    fn durable_record_pages_count_only_visible_rows_and_preserve_legacy_owner_failure() {
+        let root = std::env::temp_dir().join(format!("record-page-{}", Uuid::new_v4()));
+        let mut storage = Storage::open(&root, "host").unwrap();
+        storage.issue_grant(&json!({"grantId":"reader","hostGeneration":"generation",
+            "capabilities":["storage.read"],"pathScopes":[""],"threadId":"thread","runId":"run",
+            "owningWorkspace":"workspace","executionWorkspace":"workspace"}),
+            "host","generation",&root.to_string_lossy(),"epoch").unwrap();
+        let grant = storage.load_grant("reader").unwrap();
+        for (id, thread, run, timestamp) in [
+            ("first", Some("thread"), Some("run"), 1),
+            ("other-run", Some("thread"), Some("foreign"), 2),
+            ("other-thread", Some("foreign"), None, 3),
+            ("unbound", None, None, 4),
+        ] {
+            storage.conn.execute("INSERT INTO domain_records(record_id,workspace_id,record_type,state,thread_id,run_id,record_revision,payload_json,created_at,updated_at)
+                VALUES(?1,'workspace','example','active',?2,?3,1,'{}',?4,?4)",
+                params![id, thread, run, timestamp]).unwrap();
+        }
+        let read = |cursor| RecordQuery::decode("storage.record.list", &json!({"workspaceId":"workspace","recordType":"example","cursor":cursor,"pageSize":1}))
+            .unwrap().unwrap().execute(&storage, &grant);
+        let first = read(0).unwrap();
+        assert_eq!(first["records"][0]["recordId"], "first");
+        assert_eq!(first["nextCursor"], 1);
+        let next = read(1).unwrap();
+        assert_eq!(next["records"][0]["recordId"], "unbound");
+        assert!(next["nextCursor"].is_null());
+        storage.conn.execute("UPDATE domain_records SET session_id='legacy' WHERE record_id='other-run'", []).unwrap();
+        assert!(matches!(read(0), Err(KernelError::Authorization(message)) if message.contains("legacy session record owner")));
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn original_log_index_pages_byte_ranges_and_rechecks_record_authority() {

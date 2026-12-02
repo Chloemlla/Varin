@@ -1,13 +1,10 @@
-import { simpleGit, type SimpleGit, type SimpleGitOptions } from 'simple-git';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import * as childProcess from 'child_process';
-import { promisify } from 'util';
 import { resolveVarinDataDir } from '../platform/data-paths.js';
 import { createProjectIdFromPath } from '../projects/project-id.js';
+import { buildSshCommand, setLocalIdentity } from './identity.js';
 import { canonicalizePathIdentity, normalizePathIdentity } from '../workspace/path-safety.js';
-import type { ExecFileOptions } from 'node:child_process';
 import type { MutationOwner } from '../documents/authority.js';
 import type {
   GitClient,
@@ -20,27 +17,20 @@ import type {
   IntegratePlan,
   IntegrateState,
   ProcessWriter,
-  RepositoryGitContext,
   WorktreeBootstrapPhase,
   WorktreeBootstrapState,
   WorktreeBootstrapStatus,
   WorktreePorcelainEntry,
 } from './types.js';
 
+import { buildGitEnv, errorRecord, execFileAsync, getGitBinary, parseGitErrorText, runGitCommand } from './commands.js';
+import {
+  createGit, createRepositoryGitContext, isInsideOrSameDirectory,
+  normalizeDirectoryPath, normalizeFilePathList, normalizePath, resolveGitFileContext,
+  resolveGitInternalPath, resolveGitRepositoryRoot, toGitPath, validateRepositoryFilePaths, withGitIndexMutationQueue,
+} from './repository.js';
+
 const fsp = fs.promises;
-const promisifiedExecFile = promisify(childProcess.execFile);
-const execFileAsync = async (
-  file: string,
-  args: readonly string[],
-  options: ExecFileOptions = {},
-): Promise<{ stderr: string | Buffer; stdout: string | Buffer }> => {
-  if (typeof childProcess.execFile !== 'function') {
-    throw new Error('child_process.execFile is unavailable');
-  }
-  return await promisifiedExecFile(file, [...args], options) as { stderr: string | Buffer; stdout: string | Buffer };
-};
-const gpgconfCandidates = ['gpgconf', '/opt/homebrew/bin/gpgconf', '/usr/local/bin/gpgconf'];
-let resolvedGitBinary: string | null = null;
 const worktreeBootstrapState = new Map<string, WorktreeBootstrapState>();
 const activeWorktreeBootstrapTasks = new Map<string, Promise<void>>();
 export const hasActiveWorktreeBootstrap = (): boolean => activeWorktreeBootstrapTasks.size > 0;
@@ -48,10 +38,7 @@ export const drainWorktreeBootstraps = async (): Promise<void> => {
   while (activeWorktreeBootstrapTasks.size) await Promise.allSettled([...activeWorktreeBootstrapTasks.values()]);
 };
 const remoteExistenceCache = new Map<string, { checkedAt: number; exists: boolean }>();
-const SIMPLE_GIT_SAFE_BINARY_PATTERN = /^([a-z]:)?([a-z0-9/.\\_~-]+)$/i;
-const SIMPLE_GIT_UNSAFE_BINARY_WARNING = 'Invalid value supplied for custom binary, restricted characters must be removed';
 const REMOTE_EXISTENCE_CACHE_TTL_MS = 30_000;
-const gitIndexMutationQueues = new Map<string, Promise<void>>();
 
 const WORKTREE_BOOTSTRAP_PENDING = 'pending';
 const WORKTREE_BOOTSTRAP_READY = 'ready';
@@ -134,458 +121,6 @@ const waitForActiveWorktreeBootstrap = async (directory: unknown): Promise<void>
     }
     await task.catch(() => undefined);
   }
-};
-
-const isExecutableFile = (candidate: unknown): candidate is string => {
-  if (typeof candidate !== 'string' || candidate.trim().length === 0) {
-    return false;
-  }
-  try {
-    const stat = fs.statSync(candidate);
-    if (!stat.isFile()) {
-      return false;
-    }
-    if (process.platform === 'win32') {
-      const ext = path.extname(candidate).toLowerCase();
-      return ext.length === 0 || ext === '.exe' || ext === '.cmd' || ext === '.bat' || ext === '.com';
-    }
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const normalizeGitExecutableCandidate = (candidate: unknown): string | null => {
-  if (typeof candidate !== 'string') {
-    return null;
-  }
-  const trimmed = candidate.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  const ext = path.extname(trimmed).toLowerCase();
-  if (ext === '.cmd' || ext === '.bat' || ext === '.com') {
-    const exeCandidate = trimmed.slice(0, -ext.length) + '.exe';
-    if (isExecutableFile(exeCandidate)) {
-      return exeCandidate;
-    }
-  }
-
-  return trimmed;
-};
-
-const isSafeSimpleGitBinary = (candidate: unknown): candidate is string => (
-  typeof candidate === 'string' && SIMPLE_GIT_SAFE_BINARY_PATTERN.test(candidate)
-);
-
-const createSimpleGit = (options: Partial<SimpleGitOptions> & {
-  env?: NodeJS.ProcessEnv;
-  spawnOptions?: SimpleGitOptions['spawnOptions'] & { windowsHide?: boolean };
-  unsafe?: { allowUnsafeCustomBinary?: boolean; allowUnsafeSshCommand?: boolean };
-}): SimpleGit => {
-  if (!options?.unsafe?.allowUnsafeCustomBinary) {
-    return simpleGit(options);
-  }
-
-  const originalWarn = console.warn;
-  console.warn = (...args: unknown[]) => {
-    if (String(args[0] || '').includes(SIMPLE_GIT_UNSAFE_BINARY_WARNING)) {
-      return;
-    }
-    originalWarn(...args);
-  };
-
-  try {
-    return simpleGit(options);
-  } finally {
-    console.warn = originalWarn;
-  }
-};
-
-const listPathExecutableCandidates = (binaryName: string): string[] => {
-  const currentPath = process.env.PATH || '';
-  const seen = new Set<string>();
-  const matches: string[] = [];
-  for (const segment of currentPath.split(path.delimiter)) {
-    const dir = typeof segment === 'string' ? segment.trim() : '';
-    if (!dir || seen.has(dir)) {
-      continue;
-    }
-    seen.add(dir);
-    matches.push(path.join(dir, binaryName));
-  }
-  return matches;
-};
-
-const listWindowsGitInstallCandidates = (): string[] => {
-  const roots = [
-    process.env.ProgramFiles,
-    process.env['ProgramFiles(x86)'],
-    process.env.LocalAppData,
-  ]
-    .map((value) => (typeof value === 'string' ? value.trim() : ''))
-    .filter(Boolean);
-
-  const candidates: string[] = [];
-  for (const root of roots) {
-    candidates.push(path.join(root, 'Git', 'cmd', 'git.exe'));
-    candidates.push(path.join(root, 'Git', 'bin', 'git.exe'));
-    candidates.push(path.join(root, 'Git', 'mingw64', 'bin', 'git.exe'));
-    candidates.push(path.join(root, 'Programs', 'Git', 'cmd', 'git.exe'));
-    candidates.push(path.join(root, 'Programs', 'Git', 'bin', 'git.exe'));
-  }
-  return candidates;
-};
-
-const resolveGitBinary = (): string => {
-  if (process.platform !== 'win32') {
-    return 'git';
-  }
-  if (resolvedGitBinary) {
-    return resolvedGitBinary;
-  }
-
-  const explicit = [process.env.GIT_BINARY, process.env.VARIN_GIT_BINARY]
-    .map((value) => (typeof value === 'string' ? value.trim() : ''))
-    .filter(Boolean);
-  for (const candidate of explicit) {
-    const normalized = normalizeGitExecutableCandidate(candidate);
-    if (isExecutableFile(normalized)) {
-      resolvedGitBinary = normalized;
-      return resolvedGitBinary;
-    }
-  }
-
-  const pathDiscovered = [
-    ...listPathExecutableCandidates('git.exe'),
-    ...listPathExecutableCandidates('git'),
-  ]
-    .map(normalizeGitExecutableCandidate)
-    .filter(Boolean)
-    .filter((candidate) => isExecutableFile(candidate));
-  if (pathDiscovered.length > 0) {
-    resolvedGitBinary = 'git';
-    return resolvedGitBinary;
-  }
-
-  const discovered = [
-    ...listWindowsGitInstallCandidates(),
-  ]
-    .map(normalizeGitExecutableCandidate)
-    .filter(Boolean)
-    .filter((candidate) => isExecutableFile(candidate));
-
-  const preferredExe = discovered.find((candidate) => isSafeSimpleGitBinary(candidate) && candidate.toLowerCase().endsWith('.exe'))
-    || discovered.find((candidate) => candidate.toLowerCase().endsWith('.exe'));
-  resolvedGitBinary = preferredExe || discovered[0] || 'git.exe';
-  return resolvedGitBinary;
-};
-
-const getGitBinary = (): string => resolveGitBinary();
-
-/**
- * Escape an SSH key path for use in core.sshCommand.
- * Handles Windows/Unix differences and prevents command injection.
- */
-function escapeSshKeyPath(sshKeyPath: string): string {
-  const isWindows = process.platform === 'win32';
-
-  // Normalize path first on Windows (convert backslashes to forward slashes)
-  let normalizedPath = sshKeyPath;
-  if (isWindows) {
-    normalizedPath = sshKeyPath.replace(/\\/g, '/');
-  }
-
-  // Validate: reject paths with characters that could enable injection
-  // Allow only alphanumeric, path separators, dots, dashes, underscores, spaces, and colons (for Windows drives)
-  // Note: backslash is not in this list since we've already normalized Windows paths
-  const dangerousChars = /[`$!"';&|<>(){}[\]*?#~]/;
-  if (dangerousChars.test(normalizedPath)) {
-    throw new Error(`SSH key path contains invalid characters: ${sshKeyPath}`);
-  }
-
-  if (isWindows) {
-    // On Windows, Git (via MSYS/MinGW) expects Unix-style paths
-    // Convert "C:/path" to "/c/path" for MSYS compatibility
-    let unixPath = normalizedPath;
-    const driveMatch = unixPath.match(/^([A-Za-z]):\//);
-    if (driveMatch) {
-      unixPath = `/${(driveMatch[1] ?? '').toLowerCase()}${unixPath.slice(2)}`;
-    }
-
-    // Use single quotes for the path (prevents shell interpretation)
-    return `'${unixPath}'`;
-  } else {
-    // On Unix, use single quotes and escape any single quotes in the path
-    // Single quotes prevent all shell interpretation except for single quotes themselves
-    const escaped = normalizedPath.replace(/'/g, "'\\''");
-    return `'${escaped}'`;
-  }
-}
-
-/**
- * Build the SSH command string for git config
- */
-function buildSshCommand(sshKeyPath: string): string {
-  const escapedPath = escapeSshKeyPath(sshKeyPath);
-  return `ssh -i ${escapedPath} -o IdentitiesOnly=yes`;
-}
-
-const isSocketPath = async (candidate: unknown): Promise<boolean> => {
-  if (!candidate || typeof candidate !== 'string') {
-    return false;
-  }
-  try {
-    const stat = await fsp.stat(candidate);
-    return typeof stat.isSocket === 'function' && stat.isSocket();
-  } catch {
-    return false;
-  }
-};
-
-const resolveSshAuthSock = async (): Promise<string | null> => {
-  const existing = (process.env.SSH_AUTH_SOCK || '').trim();
-  if (existing) {
-    return existing;
-  }
-
-  if (process.platform === 'win32') {
-    return null;
-  }
-
-  const gpgSock = path.join(os.homedir(), '.gnupg', 'S.gpg-agent.ssh');
-  if (await isSocketPath(gpgSock)) {
-    return gpgSock;
-  }
-
-  const runGpgconf = async (args: string[]): Promise<string> => {
-    for (const candidate of gpgconfCandidates) {
-      try {
-        const { stdout } = await execFileAsync(candidate, args);
-        return String(stdout || '');
-      } catch {
-        continue;
-      }
-    }
-    return '';
-  };
-
-  const candidate = (await runGpgconf(['--list-dirs', 'agent-ssh-socket'])).trim();
-  if (candidate && await isSocketPath(candidate)) {
-    return candidate;
-  }
-
-  if (candidate) {
-    await runGpgconf(['--launch', 'gpg-agent']);
-    const retried = (await runGpgconf(['--list-dirs', 'agent-ssh-socket'])).trim();
-    if (retried && await isSocketPath(retried)) {
-      return retried;
-    }
-  }
-
-  return null;
-};
-
-const buildGitEnv = async (): Promise<NodeJS.ProcessEnv> => {
-  const env = { ...process.env };
-  if (!env.SSH_AUTH_SOCK || !env.SSH_AUTH_SOCK.trim()) {
-    const resolved = await resolveSshAuthSock();
-    if (resolved) {
-      env.SSH_AUTH_SOCK = resolved;
-    }
-  }
-  return env;
-};
-
-const createGit = async (
-  directory: unknown,
-  { allowUnsafeSshCommand = false, nonInteractiveEditor = false }: {
-    allowUnsafeSshCommand?: boolean;
-    nonInteractiveEditor?: boolean;
-  } = {},
-): Promise<SimpleGit> => {
-  const baseDir = normalizeDirectoryPath(directory);
-  if (typeof baseDir !== 'string' || !baseDir.trim()) {
-    throw new Error('Git directory is required');
-  }
-
-  const env = await buildGitEnv();
-  const spawnOptions: SimpleGitOptions['spawnOptions'] & { windowsHide: boolean } = { windowsHide: true };
-  const binary = getGitBinary();
-  const hasCustomBinary = Boolean(binary.trim() && binary !== 'git' && binary !== 'git.exe');
-  const unsafe = hasCustomBinary || allowUnsafeSshCommand || nonInteractiveEditor
-    ? {
-      ...(hasCustomBinary && { allowUnsafeCustomBinary: true }),
-      ...(allowUnsafeSshCommand && { allowUnsafeSshCommand: true }),
-      ...(nonInteractiveEditor && { allowUnsafeEditor: true }),
-    }
-    : undefined;
-  return createSimpleGit({
-    baseDir,
-    env,
-    spawnOptions,
-    binary,
-    ...(nonInteractiveEditor ? { allowEnvironment: ['GIT_EDITOR'] } : {}),
-    ...(unsafe ? { unsafe } : {}),
-  });
-};
-
-const createGitForGlobalConfig = async (): Promise<SimpleGit> => createGit(os.homedir());
-
-const normalizeDirectoryPath = (value: unknown): string => {
-  if (typeof value !== 'string') {
-    return '';
-  }
-
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return trimmed;
-  }
-
-  if (trimmed === '~') {
-    return os.homedir();
-  }
-
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2));
-  }
-
-  return trimmed;
-};
-
-const normalizePath = (value: unknown): string => {
-  const normalized = normalizeDirectoryPath(value);
-  if (typeof normalized !== 'string') {
-    return '';
-  }
-  return normalized.replace(/\\/g, '/');
-};
-
-const getGitIndexMutationQueueKey = (directory: unknown): string => {
-  const normalized = normalizeDirectoryPath(directory);
-  if (!normalized) {
-    return '';
-  }
-  return path.resolve(normalized);
-};
-
-const withGitIndexMutationQueue = async <Result>(directory: unknown, task: () => Promise<Result>): Promise<Result> => {
-  let key = getGitIndexMutationQueueKey(directory);
-  try {
-    const directoryPath = normalizeDirectoryPath(directory);
-    if (directoryPath) {
-      const git = await createGit(directoryPath);
-      key = await resolveGitRepositoryRoot(directoryPath, git);
-    }
-  } catch {
-    // Fall back to the normalized directory key when the repo root is unavailable.
-  }
-  if (!key) {
-    return task();
-  }
-
-  const previous = gitIndexMutationQueues.get(key) || Promise.resolve();
-  const current = previous.catch(() => undefined).then(task);
-  const tail = current.then(() => undefined, () => undefined);
-  gitIndexMutationQueues.set(key, tail);
-
-  try {
-    return await current;
-  } finally {
-    if (gitIndexMutationQueues.get(key) === tail) {
-      gitIndexMutationQueues.delete(key);
-    }
-  }
-};
-
-const normalizeFilePathList = (paths: unknown): string[] => Array.from(new Set(
-  (Array.isArray(paths) ? paths : [paths])
-    .map((value) => String(value || '').trim())
-    .filter(Boolean)
-));
-
-const validateRepositoryFilePaths = (directoryPath: string, filePaths: string[]): void => {
-  const repoRoot = path.resolve(directoryPath);
-
-  for (const filePath of filePaths) {
-    const absoluteTarget = path.resolve(repoRoot, filePath);
-    if (!absoluteTarget.startsWith(repoRoot + path.sep) && absoluteTarget !== repoRoot) {
-      throw new Error(`Path is outside repository: ${filePath}`);
-    }
-  }
-};
-
-const toGitPath = (value: string): string => value.replace(/\\/g, '/');
-
-const isInsideOrSameDirectory = (root: string, target: string): boolean => {
-  const relative = path.relative(root, target);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-};
-
-const resolveGitRepositoryRoot = async (directoryPath: string, git: GitClient): Promise<string> => {
-  const topLevel = await git.raw(['rev-parse', '--show-toplevel']);
-  const normalizedTopLevel = topLevel.trim();
-  return path.isAbsolute(normalizedTopLevel)
-    ? path.resolve(normalizedTopLevel)
-    : path.resolve(directoryPath, normalizedTopLevel);
-};
-
-const createRepositoryGitContext = async (
-  directory: unknown,
-  options?: Parameters<typeof createGit>[1],
-): Promise<RepositoryGitContext> => {
-  const directoryPath = normalizeDirectoryPath(directory);
-  if (typeof directoryPath !== 'string' || !directoryPath.trim()) {
-    throw new Error('Git directory is required');
-  }
-  const directoryGit = await createGit(directoryPath, options);
-  const repoRoot = await resolveGitRepositoryRoot(directoryPath, directoryGit);
-  const git = path.resolve(directoryPath) === repoRoot ? directoryGit : await createGit(repoRoot, options);
-  return { directoryPath, directoryGit, repoRoot, git };
-};
-
-const resolveGitInternalPath = async (repoRoot: string, git: GitClient, gitPath: string): Promise<string> => {
-  const resolved = await git.raw(['rev-parse', '--git-path', gitPath]);
-  return path.resolve(repoRoot, resolved.trim());
-};
-
-const resolveGitFileContext = async (
-  directoryPath: string,
-  git: GitClient,
-  filePath: string,
-  repoRootOverride: string | null = null,
-): Promise<GitFileContext> => {
-  const repoRoot = repoRootOverride || await resolveGitRepositoryRoot(directoryPath, git);
-  const candidates = Array.from(new Set([
-    path.resolve(repoRoot, filePath),
-    path.resolve(directoryPath, filePath),
-  ]));
-
-  for (const absolutePath of candidates) {
-    if (!isInsideOrSameDirectory(repoRoot, absolutePath)) {
-      continue;
-    }
-
-    const repoPath = toGitPath(path.relative(repoRoot, absolutePath));
-    const worktreeEntry = await fsp.lstat(absolutePath).catch(() => null);
-    const isSymbolicLink = worktreeEntry?.isSymbolicLink() ?? false;
-    const existsInWorktree = worktreeEntry?.isFile() || isSymbolicLink;
-    const existsInIndex = await git.raw(['cat-file', '-e', `:${repoPath}`]).then(() => true).catch(() => false);
-    const existsInHead = await git.raw(['cat-file', '-e', `HEAD:${repoPath}`]).then(() => true).catch(() => false);
-
-    if (existsInWorktree || existsInIndex || existsInHead) {
-      return {
-        absolutePath,
-        repoPath,
-        repoRoot,
-        isSymbolicLink,
-      };
-    }
-  }
-
-  throw new Error('Invalid file path');
 };
 
 const buildUntrackedSymlinkDiff = async (fileContext: GitFileContext): Promise<string> => {
@@ -855,22 +390,6 @@ const normalizeUpstreamTarget = (remote: unknown, branch: unknown): { branch: st
   };
 };
 
-const errorRecord = (error: unknown): Record<string, unknown> => (
-  error && typeof error === 'object' ? error as Record<string, unknown> : {}
-);
-
-const parseGitErrorText = (error: unknown): string => {
-  const failure = errorRecord(error);
-  const stderr = typeof failure.stderr === 'string' ? failure.stderr : '';
-  const stdout = typeof failure.stdout === 'string' ? failure.stdout : '';
-  const message = typeof failure.message === 'string' ? failure.message : '';
-  return [stderr, stdout, message]
-    .map((chunk) => String(chunk || '').trim())
-    .filter(Boolean)
-    .join('\n')
-    .trim();
-};
-
 const parseAheadBehindCounts = (value: unknown): { ahead: number; behind: number } | null => {
   const [aheadRaw, behindRaw] = String(value || '').trim().split(/\s+/);
   const ahead = parseInt(aheadRaw ?? '', 10);
@@ -1013,31 +532,6 @@ const isMissingDirectoryError = (error: unknown): boolean => {
   }
   const text = parseGitErrorText(error);
   return /directory that does not exist|does not exist|no such file or directory/i.test(text);
-};
-
-const runGitCommand = async (cwd: string, args: string[]): Promise<GitCommandResult> => {
-  try {
-    const { stdout, stderr } = await execFileAsync(getGitBinary(), args, {
-      cwd,
-      env: await buildGitEnv(),
-      windowsHide: true,
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    return {
-      success: true,
-      exitCode: 0,
-      stdout: String(stdout || ''),
-      stderr: String(stderr || ''),
-    };
-  } catch (error) {
-    return {
-      success: false,
-      exitCode: typeof errorRecord(error).code === 'number' ? Number(errorRecord(error).code) : 1,
-      stdout: String(errorRecord(error).stdout || ''),
-      stderr: String(errorRecord(error).stderr || ''),
-      message: parseGitErrorText(error),
-    };
-  }
 };
 
 const resolveGitCommitFilePath = async (repoRoot: string, hash: string, candidates: string[]): Promise<string> => {
@@ -2190,29 +1684,6 @@ export async function getDirectoryGitSummary(directory: string) {
   return { branch: branch === '(detached)' ? 'HEAD' : branch, remote, ahead, behind, dirty };
 }
 
-export async function getGlobalIdentity() {
-  const git = await createGitForGlobalConfig();
-
-  try {
-    const userName = await git.getConfig('user.name', 'global').catch(() => null);
-    const userEmail = await git.getConfig('user.email', 'global').catch(() => null);
-    const sshCommand = await git.getConfig('core.sshCommand', 'global').catch(() => null);
-
-    return {
-      userName: userName?.value || null,
-      userEmail: userEmail?.value || null,
-      sshCommand: sshCommand?.value || null
-    };
-  } catch (error) {
-    console.error('Failed to get global Git identity:', error);
-    return {
-      userName: null,
-      userEmail: null,
-      sshCommand: null
-    };
-  }
-}
-
 export async function getRemoteUrl(directory: string, remoteName = 'origin') {
   const git = await createGit(directory);
 
@@ -2221,91 +1692,6 @@ export async function getRemoteUrl(directory: string, remoteName = 'origin') {
     return url?.trim() || null;
   } catch {
     return null;
-  }
-}
-
-export async function getCurrentIdentity(directory: string) {
-  const git = await createGit(directory);
-
-  try {
-
-    const userName = await git.getConfig('user.name', 'local').catch(() =>
-      git.getConfig('user.name', 'global')
-    );
-
-    const userEmail = await git.getConfig('user.email', 'local').catch(() =>
-      git.getConfig('user.email', 'global')
-    );
-
-    const sshCommand = await git.getConfig('core.sshCommand', 'local').catch(() =>
-      git.getConfig('core.sshCommand', 'global')
-    );
-
-    return {
-      userName: userName?.value || null,
-      userEmail: userEmail?.value || null,
-      sshCommand: sshCommand?.value || null
-    };
-  } catch (error) {
-    console.error('Failed to get current Git identity:', error);
-    return {
-      userName: null,
-      userEmail: null,
-      sshCommand: null
-    };
-  }
-}
-
-export async function hasLocalIdentity(directory: string) {
-  const git = await createGit(directory);
-
-  try {
-    const localName = await git.getConfig('user.name', 'local').catch(() => null);
-    const localEmail = await git.getConfig('user.email', 'local').catch(() => null);
-    return Boolean(localName?.value || localEmail?.value);
-  } catch {
-    return false;
-  }
-}
-
-export async function setLocalIdentity(directory: string, profile: GitIdentityInput) {
-  const git = await createGit(directory, { allowUnsafeSshCommand: true });
-
-  try {
-
-    await git.addConfig('user.name', profile.userName, false, 'local');
-    await git.addConfig('user.email', profile.userEmail, false, 'local');
-
-    const authType = profile.authType || 'ssh';
-
-    if (authType === 'ssh' && profile.sshKey) {
-      await git.raw([
-        'config',
-        '--local',
-        'core.sshCommand',
-        buildSshCommand(profile.sshKey)
-      ]);
-      await git.raw(['config', '--local', '--unset', 'credential.helper']).catch(() => {});
-    } else if (authType === 'token' && profile.host) {
-      await git.addConfig(
-        'credential.helper',
-        'store',
-        false,
-        'local'
-      );
-      await git.raw(['config', '--local', '--unset', 'core.sshCommand']).catch(() => {});
-    }
-
-    if (profile.signCommits === true && typeof profile.signingKey === 'string' && profile.signingKey.trim()) {
-      await git.addConfig('gpg.format', 'ssh', false, 'local');
-      await git.addConfig('user.signingkey', profile.signingKey.trim(), false, 'local');
-      await git.addConfig('commit.gpgsign', 'true', false, 'local');
-    }
-
-    return true;
-  } catch (error) {
-    console.error('Failed to set Git identity:', error);
-    throw error;
   }
 }
 

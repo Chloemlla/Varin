@@ -11,11 +11,14 @@ import type {
   ResolvedPath,
 } from "../recovery/journal-files.js";
 import { createRecoveryFileReader, normalizeResourceId, parseRecoveryState } from "../recovery/journal-files.js";
-import type { HostResourceOperation, HostResourceOperationGate } from "../recovery/durable-file-operation.js";
+import type { DocumentPathChange, DocumentPathReceipt, DocumentTextWriteOptions, FileWriteReceipt, HostResourceOperation, HostResourceOperationGate } from "../recovery/durable-file-operation.js";
+import { isDocumentTextFormat } from '../documents/inspect.js';
 import type { RecoveryOperationConflict } from "../recovery/journal-engine.js";
 import { canonicalizePathIdentity } from "../workspace/path-safety.js";
 import type { KernelFileAuthorityContext, KernelStorageAdapter } from "./storage-adapter.js";
 import type { KernelFileApplyParams } from './protocol.generated.js';
+import { documentMimeType } from '@varin/protocol';
+import { readOwnedFileBytes } from './binary-result.js';
 
 export interface KernelExecutionRoot {
   workspaceId: string;
@@ -37,7 +40,8 @@ interface BoundFileContext extends KernelFileAuthorityContext {
 }
 
 interface LeaseContext {
-  key: string;
+  binding: BoundFileContext;
+  requestedRoot: string;
   leaseId: string;
   signal?: AbortSignal;
   observed: Map<string, RecoveryState>;
@@ -89,6 +93,12 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
   }
 
   private async bind(identity: RecoveryIdentity): Promise<BoundFileContext> {
+    const held = this.leaseContext.getStore();
+    if (held?.binding.owningWorkspaceId === identity.workspaceId && sameFsPath(held.requestedRoot, identity.canonicalRoot)) {
+      // Keep the root and grant that acquired the lease. The kernel still
+      // checks them when admitting the effect and resolving its actual paths.
+      return held.binding;
+    }
     if (this.options.authority) {
       const authority = this.options.authority;
       if (identity.workspaceId !== authority.owningWorkspaceId) {
@@ -125,7 +135,8 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
   private leaseFor(context: BoundFileContext): LeaseContext | undefined {
     const current = this.leaseContext.getStore();
     if (!current) return undefined;
-    return current.key === `${context.owningWorkspaceId}\0${context.rootId}` ? current : undefined;
+    return current.binding.owningWorkspaceId === context.owningWorkspaceId && current.binding.rootId === context.rootId
+      ? current : undefined;
   }
 
   async recoveryFiles(identity: RecoveryIdentity, method: Parameters<KernelFileAuthorityContext['client']['recoveryFiles']>[0],
@@ -137,7 +148,8 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
   }
 
   async previewRecoveryFile(identity: RecoveryIdentity, command: Parameters<KernelFileResourceBackend['recoveryFiles']>[2],
-    input: { path: string; currentOffset?: number; targetOffset?: number }, signal?: AbortSignal): Promise<import('@varin/extension-contract').FileRecoveryPreview> {
+    input: { path: string; currentOffset?: number; targetOffset?: number; visualPage?: number }, signal?: AbortSignal,
+    comparePages?: ReturnType<typeof import('../office/page-comparison.js').createOfficePageComparison>): Promise<import('@varin/extension-contract').FileRecoveryPreview> {
     const context = await this.bind(identity);
     const selected = await this.recoveryFiles(identity, 'recovery.points', { ...command,
       arguments: { point: command.arguments.point, paths: [input.path], references: true } }, signal);
@@ -147,6 +159,39 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
     // Same page size as existing recovery object reads. Further pages are requested by the viewer.
     const length = 256 * 1024;
     type Slice = import('@varin/extension-contract').FileRecoveryTextSlice;
+    const mime = documentMimeType(input.path);
+    if (mime && mime !== 'application/pdf') {
+      const [{ OfficePackage }, { officeComparison }] = await Promise.all([import('../office/package.js'), import('../office/projection.js')]);
+      const project = (state: RecoveryState, bytes: Buffer | undefined, offset: number): Slice => {
+        if (state.kind === 'missing') return { kind:'missing', byteLength:0, nextOffset:0, eof:true };
+        if (state.kind !== 'regular-file' || !bytes) return { kind:'unsupported', byteLength:0, nextOffset:0, eof:true };
+        try {
+          const data = [...officeComparison(new OfficePackage(bytes)).values()].map(row => row.text).join('\n');
+          let nextOffset = Math.min(offset + length, data.length);
+          if (nextOffset < data.length && /[\uDC00-\uDFFF]/.test(data[nextOffset]!)) nextOffset--;
+          return { kind:'text', text:data.slice(offset, nextOffset), byteLength:state.byteLength, nextOffset, eof:nextOffset === data.length, version:state.objectHash };
+        } catch {
+          return { kind:'binary', byteLength:state.byteLength, nextOffset:0, eof:true, version:state.objectHash };
+        }
+      };
+      const captured = await context.client.fileCapture({ workspaceId:identity.workspaceId, rootId:context.rootId, path:input.path,
+        store:true, operationId:`office-recovery-preview:${randomUUID()}` }, signal);
+      const current = parseCaptured(captured).state;
+      const ownerId = typeof captured.ownerId === 'string' ? captured.ownerId : undefined;
+      try {
+        if (item.target.kind === 'regular-file' && !item.targetSource) throw new Error('The recorded file content is unavailable');
+        const [currentBytes, targetBytes] = await Promise.all([
+          current.kind === 'regular-file' && ownerId ? readOwnedFileBytes(context.client, current, { ownerId }, signal) : undefined,
+          item.target.kind === 'regular-file' && item.targetSource ? readOwnedFileBytes(context.client, item.target, item.targetSource, signal) : undefined,
+        ]);
+        if (input.visualPage !== undefined && !comparePages) throw new Error('Office page comparison is unavailable on the original resource Host');
+        const pages = input.visualPage === undefined ? undefined : await comparePages!(currentBytes, targetBytes, input.visualPage, signal);
+        return { path:input.path, current:project(current, currentBytes, input.currentOffset ?? 0),
+          target:project(item.target, targetBytes, input.targetOffset ?? 0), office:true, ...(pages ? { pages } : {}) };
+      } finally {
+        if (ownerId) await context.client.releaseBlob(ownerId);
+      }
+    }
     const target = async (): Promise<Slice> => {
       const state = item.target;
       if (state.kind === 'missing') return { kind: 'missing', byteLength: 0, nextOffset: 0, eof: true };
@@ -238,7 +283,8 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
         }
         const leaseId = await this.acquire(context, resources, options.signal);
         const lease: LeaseContext = {
-          key: `${context.owningWorkspaceId}\0${context.rootId}`,
+          binding: context,
+          requestedRoot: identity.canonicalRoot,
           leaseId,
           ...(options.signal ? { signal: options.signal } : {}),
           observed: new Map(),
@@ -283,6 +329,7 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
     const result: CapturedState & { ownerId?: string } = {
       path: resolved.relative,
       state: captured.state,
+      ...(isDocumentTextFormat(value.textFormat) ? { textFormat: value.textFormat } : {}),
       ...(typeof value.ownerId === "string" ? { ownerId: value.ownerId } : {}),
     };
     lease.observed.set(relative, result.state);
@@ -322,7 +369,7 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
     identity: RecoveryIdentity,
     relativePath: string,
     state: RecoveryState,
-    options: { expected?: RecoveryState; ownerId?: string; recordId?: string; slot?: string; operationId?: string; reservationOperationId?: string; journalBinding?: KernelFileApplyParams['journalBinding'] } = {},
+    options: { expected?: RecoveryState; textFormat?: KernelFileApplyParams['recoveryTextFormat']; ownerId?: string; recordId?: string; slot?: string; operationId?: string; reservationOperationId?: string; journalBinding?: KernelFileApplyParams['journalBinding'] } = {},
   ): Promise<{ status: "applied" | "conflict"; state: RecoveryState }> {
     await this.assertApplyState(identity, relativePath, state);
     const resolved = await this.relativePathFor(identity, relativePath);
@@ -341,6 +388,7 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
       targetJson: JSON.stringify(state),
       ...(options.reservationOperationId ? {reservationOperationId:options.reservationOperationId} : {}),
       ...(options.journalBinding ? { journalBinding: options.journalBinding } : {}),
+      ...(options.textFormat ? { recoveryTextFormat: options.textFormat } : {}),
       ...(expected ? { expectedJson: JSON.stringify(expected) } : {}),
       ...(options.ownerId ? { ownerId: options.ownerId } : {}),
       ...(options.recordId ? { recordId: options.recordId, slot: options.slot } : {}),
@@ -358,15 +406,74 @@ export class KernelFileResourceBackend implements RecoveryFileStore {
     await this.options.authorizeApplyState?.(identity, relativePath, state);
   }
 
-  async readWriteReceipt(identity: RecoveryIdentity, operationId: string): Promise<{ status: 'applied' | 'conflict'; state: RecoveryState } | null> {
+  async readWriteReceipt(identity: RecoveryIdentity, operationId: string): Promise<FileWriteReceipt | null> {
     const context = await this.bind(identity);
     const value = await context.client.fileOperationReconcile({ workspaceId: context.owningWorkspaceId,
       rootId: context.rootId, operationId });
     if (value.status === 'missing') return null;
     if (value.status !== 'reconciled' || value.kind !== 'file.apply') throw new Error('The original document write outcome is still uncertain');
     const result = value.result as Record<string, unknown>;
-    if ((result?.status !== 'applied' && result?.status !== 'conflict') || typeof result.stateJson !== 'string') throw new Error('The original document write receipt is malformed');
-    return { status: result.status, state: parseRecoveryState(JSON.parse(result.stateJson)) };
+    const text = result?.textMutation as { format?: unknown } | undefined;
+    return this.parseTextWriteReceipt(result?.status, typeof result?.stateJson === 'string' ? JSON.parse(result.stateJson) : undefined, text?.format);
+  }
+
+  async writeText(identity: RecoveryIdentity, relativePath: string, options: DocumentTextWriteOptions): Promise<FileWriteReceipt | { status: 'existing' }> {
+    const resolved = await this.relativePathFor(identity, relativePath);
+    const context = await this.bind(identity);
+    const lease = this.leaseFor(context);
+    if (!lease) throw new Error('An admitted document write lease is required');
+    const pathId = this.translated(context, resolved.relative);
+    const value = await context.client.fileWriteText({ ...options,
+      workspaceId: context.owningWorkspaceId, rootId: context.rootId, path: pathId, leaseId: lease.leaseId,
+    }, lease.signal);
+    if (value.status === 'existing') return { status: 'existing' };
+    const receipt = this.parseTextWriteReceipt(value.status, value.state, value.format);
+    if (receipt.status === 'applied') lease.observed.set(pathId, receipt.state);
+    return receipt;
+  }
+
+  async changeDocumentPath(
+    identity: RecoveryIdentity, relativePath: string, change: DocumentPathChange,
+    options: { expectedRevision: string; operationId: string },
+  ): Promise<DocumentPathReceipt> {
+    const context = await this.bind(identity);
+    const lease = this.leaseFor(context);
+    if (!lease) throw new Error('An admitted document mutation lease is required');
+    const fromPath = this.translated(context, relativePath);
+    const toPath = change.kind === 'move' ? this.translated(context, change.to) : undefined;
+    const request = { ...options, workspaceId: context.owningWorkspaceId, rootId: context.rootId, leaseId: lease.leaseId };
+    const value = toPath === undefined
+      ? await context.client.fileApply({ ...request, path: fromPath, targetJson: JSON.stringify({ kind: 'missing' }) }, lease.signal)
+      : await context.client.fileRename({ ...request, fromPath, toPath, targetMustBeMissing: true }, lease.signal);
+    if (value.status === 'missing' || value.status === 'conflict' || value.status === 'target-exists') {
+      return { status: value.status };
+    }
+    const replayed = value.replayed === true;
+    const missing = { kind: 'missing' } as const;
+    if (toPath === undefined && value.status === 'applied') {
+      if (!replayed) lease.observed.set(fromPath, missing);
+      return { status: 'deleted', replayed };
+    }
+    if (toPath !== undefined && value.status === 'renamed' && typeof value.stateJson === 'string') {
+      const state = parseRecoveryState(JSON.parse(value.stateJson));
+      if (state.kind === 'regular-file') {
+        if (!replayed) {
+          lease.observed.set(fromPath, missing);
+          lease.observed.set(toPath, state);
+        }
+        return { status: 'moved', state, replayed };
+      }
+    }
+    throw new Error('Kernel returned an invalid document path receipt');
+  }
+
+  private parseTextWriteReceipt(status: unknown, rawState: unknown, format: unknown): FileWriteReceipt {
+    if (status === 'conflict') return { status };
+    if (status === 'applied' && rawState) {
+      const state = parseRecoveryState(rawState);
+      if (state.kind === 'regular-file') return { status, state, ...(isDocumentTextFormat(format) ? { format } : {}) };
+    }
+    throw new Error('The original document write receipt is malformed');
   }
 
   async writeBytes(

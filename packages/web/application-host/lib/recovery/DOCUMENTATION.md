@@ -26,8 +26,9 @@ original draft; it does not replay a batch to recover a lost HTTP response.
    before-image and commits `file.apply` intent and receipt under that same owner.
 3. Repeated writes preserve the first before-image and last after-image.
 4. `checkpoint-lifecycle.ts` follows existing terminal `run.changed` events and startup discovery.
-   Original Run history is readable after branch navigation; visible metadata reads also repair
-   unsettled records. Read-only inputs create no empty checkpoint.
+   Original Run history is readable after branch navigation. For startup and visible refresh,
+   Storage returns the distinct original Run IDs whose checkpoints still need settlement. The UI's
+   checkpoint page follows Storage's sequence cursor. Read-only inputs create no empty checkpoint.
 5. Settlement uses original tool effects to identify uncovered external writes. It does not scan
    workspace files or add a polling loop.
 
@@ -43,6 +44,8 @@ New sessions, ordinary prompts, and unchanged turns therefore perform no recursi
 with the files actually written by the journalled tools.
 
 ## Restore path
+
+The Host and the workspace recovery capability share one recovery coordinator. Its per-workspace queue orders operation progress and cancellation. Each file restore or compensation uses a stable operation ID and the persisted expected state. The original kernel owner reconciles an interrupted effect and returns the observed state used to advance recovery. An explicit text interpretation is recorded with the expected, target, and safety states when available. For example, a UTF-8 to GBK conversion of ASCII text still produces a restorable change. The file owner's durable receipt commits the selected format even when the disk bytes match.
 
 `storage/recovery_points.rs` provides the native file-only path. `recovery_points` and `file_restore`
 are resident tools in eligible physical Sources. Points group input checkpoints by Run and expose
@@ -65,6 +68,8 @@ Inspect reads only path metadata; opening a file reads the current physical file
 create a checkpoint. Large text is paged at UTF-8 boundaries and the viewer checks versions before
 appending. Restore history is separately paged, and storage details are requested from the original
 resource Host only when opened.
+Storage decodes recovery operation lookup, listing and branch lookup once at the protocol boundary.
+Each read uses the admitted workspace and operation identity when selecting retained files and references.
 The Host uses Documents barriers for the affected registered paths, preserves unsaved drafts as
 per-file results, and lets clean files proceed. File-only recovery keeps the conversation active.
 

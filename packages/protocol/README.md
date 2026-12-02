@@ -10,6 +10,9 @@ owns Thread/branch identity, Runs, Operations, input admission, history, queues,
 execution receipts. Consumers retain those original identities and revisions rather than reconstructing
 state from renderer timing or a generic busy flag. The Application Host exposes the authenticated
 product boundary through `ThreadsAPI` in `@varin/application-client`.
+The generated runtime API imports the types it shares with the public extension SDK from
+`@varin/extension-contract`. The Host wire imports the runtime and SDK types under their existing
+names. Tool origin helpers use the SDK's narrow nested-tools export, which has no runtime dependencies.
 
 Change the schema and owning Rust implementation together, then regenerate from the repository root:
 
@@ -17,12 +20,12 @@ Change the schema and owning Rust implementation together, then regenerate from 
 bun run kernel:protocol
 ```
 
-Do not edit generated DTOs by hand or add a second TypeScript execution authority. The kernel wire
-protocol is version 80, as declared by [the schema](../../kernel/protocol/schema.json). This is
-independent of kernel resource storage format 22 (SQLite `user_version` 16) and Agent Catalog format 86.
-A wire version is not a database migration version: Catalog upgrades supported older stores through its
-original writer and ordered conversion chain; Storage currently accepts only its own current format. Unsupported
-stores fail without rebuilding user assets. See [storage ownership](../../docs/architecture.md#state-ownership).
+Generate DTOs from the schema alongside the owning Rust implementation. The kernel wire protocol is
+version 99, as declared by [the schema](../../kernel/protocol/schema.json). Kernel resource Storage uses
+format 23 (SQLite `user_version` 17), and the Agent Catalog uses format 104. Storage upgrades format 22
+transactionally and still reads its immutable roots. The Agent Catalog upgrades supported older stores
+through its original writer and ordered conversion chain. Unsupported stores fail without rebuilding
+user assets. See [storage ownership](../../docs/architecture.md#state-ownership).
 
 ## Domain contracts
 
