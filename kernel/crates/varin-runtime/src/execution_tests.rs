@@ -1,5 +1,4 @@
-#[path = "../tests/fixtures/content_collection.rs"]
-mod content_collection;
+use crate::test_fixtures::content_collection;
 use super::*;
 use crate::test_submission::InputAdmission;
 use crate::{Catalog, SubmitInput};
@@ -290,12 +289,16 @@ impl ModelProvider for Provider {
         };
         if matches!(self.mode, Mode::CorrectUndeclared) {
             if call == 0 {
+                send(emit, ProviderEvent::ItemCompleted { item: ProviderItem {
+                    id: "rejected".into(), content: Content::Text { text: "discard this model output".into() }, opaque: None,
+                } })?;
                 return Err(crate::tool_disclosure::model_tool_for(
                     &request.view.binding.tools, request.view.binding.direct_tools.as_deref(), "read"
                 ).unwrap_err().into());
             }
             assert!(request.view.history.iter().any(|item| matches!(&item.content,
-                Content::Text { text } if text.contains("tool_invoke") && text.contains("read"))));
+                Content::Text { text } if text.starts_with("The response you gave at this point was not accepted")
+                    && text.contains("tool_invoke") && text.contains("read"))));
             send(emit, ProviderEvent::ItemCompleted { item: ProviderItem { id: "answer".into(),
                 content: Content::Text { text: "corrected".into() }, opaque: None } })?;
             return Ok(FinishReason::Stop);
@@ -617,10 +620,16 @@ fn undeclared_tool_feedback_continues_without_executing_rejected_calls() {
     input.binding.tools.extend(crate::tool_disclosure::schemas());
     input.binding.direct_tools = Some(vec!["tool_describe".into(), "tool_invoke".into()]);
     let cancel = CancellationToken::default();
-    let engine = engine(db, Mode::CorrectUndeclared, cancel.clone(), ProgressSink::default());
+    let engine = engine(db.clone(), Mode::CorrectUndeclared, cancel.clone(), ProgressSink::default());
     assert_eq!(engine.run(input, cancel).unwrap().state, RunState::Completed);
     assert_eq!(engine.provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(engine.tools.calls.load(Ordering::SeqCst), 0);
+    let history = db.lock().unwrap().history("main").unwrap();
+    assert!(history.iter().any(|item| item.source == crate::HistorySource::Environment
+        && item.content.to_string().contains("The response you gave at this point")));
+    let history = serde_json::to_string(&history).unwrap();
+    assert!(!history.contains("discard this model output"));
+    assert!(!history.contains("Send the calls again"));
 }
 
 #[test]

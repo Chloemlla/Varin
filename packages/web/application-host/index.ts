@@ -158,6 +158,7 @@ import { createMcpLease } from './lib/kernel/mcp-owner.js';
 import { createChildMcpPreparer } from './lib/kernel/mcp-child-preparation.js';
 import { createManagedChildMcpPreparer } from './lib/kernel/managed-child-mcp-preparation.js';
 import { createExtensionTools, configuredToolAvailability } from './lib/kernel/extension-tool-owner.js';
+import { createDeferredExtensionEffects, type DeferredExtensionEffects } from './lib/kernel/deferred-extension-effects.js';
 import { MATERIAL_SNAPSHOT_CAPABILITY } from './lib/kernel/material-tool-owner.js';
 import { createIntegrationToolOwner, createIntegrationTargetOpener, createFileEffectReceiptReconciler, CHILD_INTEGRATION_CAPABILITY } from './lib/kernel/integration-tool-owner.js';
 
@@ -384,6 +385,7 @@ import { clearAppImageArgv0FromProcessEnv } from './lib/platform/inherited-env.j
 import { pathLooksUserConfigured, mergePathValues } from './lib/platform/path-utils.js';
 import { createProjectDirectoryRuntime } from './lib/platform/project-directory-runtime.js';
 import { projectHostActivity, registerHostActivityRoute } from './lib/lifecycle/host-activity.js';
+import { HostObservability, registerHostMetricsRoute } from './lib/lifecycle/host-observability.js';
 import { startSupervisorInbox } from './lib/lifecycle/supervisor-inbox.js';
 import { createInboxReplayAuth, requestInboxReplayProof } from './lib/lifecycle/user-inbox-auth.js';
 import { INBOX_RECONCILE_PATH } from './lib/lifecycle/user-inbox-wire.js';
@@ -677,18 +679,21 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   if (hostDrainFailed) throw new Error('The previous Varin Host did not stop. Restart the process before starting it again.');
   starting = true;
   const resources = createHostResources();
+  const observability = HostObservability.fromEnvironment('host');
+  const startup = observability?.startup();
   try {
-    return await startHost(options, resources);
+    return await startHost(options, resources, observability, startup);
   } catch (error) {
+    startup?.finish('failed');
     if (!resources.empty && !resources.closing) {
       isShuttingDown = true;
       const deadline = new ShutdownDeadline(SHUTDOWN_TIMEOUT_MS);
       try {
         await resources.stop(deadline);
-        reportShutdownOutcome(deadline);
+        reportShutdownOutcome(deadline, undefined, observability);
       } catch (failure) {
         hostDrainFailed = true;
-        reportShutdownOutcome(deadline, failure);
+        reportShutdownOutcome(deadline, failure, observability);
       }
     }
     throw error;
@@ -697,7 +702,12 @@ async function main(options: StartWebUiServerOptions = {}): Promise<WebUiServerC
   }
 }
 
-async function startHost(options: StartWebUiServerOptions, resources: HostResources): Promise<WebUiServerController> {
+async function startHost(
+  options: StartWebUiServerOptions,
+  resources: HostResources,
+  observability: HostObservability | undefined,
+  startup: ReturnType<HostObservability['startup']> | undefined,
+): Promise<WebUiServerController> {
   hostEnvironment.capture();
   const deployment = await readDeploymentPolicy(process.env.VARIN_DEPLOYMENT_POLICY, VARIN_DATA_DIR);
   const denyLocalExecution = deployment?.execution?.mode === 'none'
@@ -705,7 +715,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     : undefined;
   const placement = denyLocalExecution ? { denyLocal: denyLocalExecution } : {};
   const providerOptions = deployment?.resourceProvider;
-  const resourceProvider = providerOptions ? await deploymentResourceProvider(providerOptions, VARIN_DATA_DIR) : undefined;
+  const resourceProvider = providerOptions ? await deploymentResourceProvider(providerOptions, VARIN_DATA_DIR, observability) : undefined;
   const providerLeases = resourceProvider && deployment?.extensions?.brokeredTransport === 'sandbox'
     ? createProviderLeaseOwner(resourceProvider, () => console.warn('[ResourceProvider] A resource lease could not be renewed or released'))
     : undefined;
@@ -720,7 +730,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
   }
   const localPark = !managedLifecycle && gatewayOnly && process.env[SUPERVISOR_PARKING] === '1'
     && validSupervisorLaunch(supervisorLaunch) && process.connected && process.send;
-  const parkIngress = localPark || managedLifecycle ? createParkIngress() : undefined;
+  const parkIngress = localPark || managedLifecycle ? createParkIngress(Boolean(observability)) : undefined;
   const sandboxRelay = localPark && providerLeases ? new SandboxRelayClient() : undefined;
   if (sandboxRelay) resources.own("sandboxRelay.close", sandboxRelay.close);
   const authenticateInboxReplay = parkIngress
@@ -856,6 +866,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     });
   let extensionRuntime = options.extensionRuntime || null;
   const pluginCredentialOwner: { current?: PluginCredentialCapability } = {};
+  const deferredExtensionEffectsOwner: { current?: DeferredExtensionEffects } = {};
   const ownsExtensionRuntime = !extensionRuntime;
   app.set('trust proxy', true);
   app.use((_req, res, next) => {
@@ -983,6 +994,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
   const resolvePairingTransports = (req: Request) => ({
     local: `http://127.0.0.1:${activePort()}`,
     lan: resolveDirectLanUrls(req)[0] ?? null,
+    lanListening: !isLoopbackBindHost(effectiveBindHost),
     relayAvailable: resolveRelayEndpoint().state === 'configured',
   });
 
@@ -1122,6 +1134,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     error => console.error('[Context] Message time configuration failed', error));
   kernelClient = createKernelClient({
     hostId: extensionRuntime.services.hostId,
+    ...(observability && { observability }),
     storageRoot: path.join(VARIN_DATA_DIR, 'kernel', extensionRuntime.services.hostId),
     buildVersion: VARIN_VERSION,
     kernelBuildIdentity: VARIN_VERSION,
@@ -1134,7 +1147,9 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     onExit: (error) => console.error('[VarinKernel] Kernel process exited:', error.message),
   });
   resources.own("kernelClient?.close", deadline => kernelClient?.close(deadline));
+  startup?.enter('kernel');
   await kernelClient.start();
+  startup?.enter('assembly');
   if (cacheRoot) await relocateModelCaches(VARIN_DATA_DIR, cacheRoot);
   await kernelClient.agentRuntimeRequest('runtime.principals.initialize', {
     ownerPrincipalId: await hostPrincipals().ownerId(), claimLegacy: gatewayOnly || uiAuthController.enabled,
@@ -1625,18 +1640,18 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
       return botLifecycleRuntime;
     },
     onChange: (bot) => { publishVarinEvent({ type: 'varin:bot-changed', properties: { botId: bot.id } }); botPresence.schedule(); botGroupDelivery.botChanged?.(bot.id); },
-    onDeleted: (botId) => { publishVarinEvent({ type: 'varin:bot-changed', properties: { botId } }); botPresence.schedule(); },
+    onDeleted: (botId) => { publishVarinEvent({ type: 'varin:bot-changed', properties: { botId, deleted: true } }); botPresence.schedule(); },
     onOrganizationChange: () => { publishVarinEvent({ type: 'varin:bot-organization-changed', properties: {} }); },
     onAppearanceLibraryChange: () => { publishVarinEvent({ type: 'varin:bot-appearance-library-changed', properties: {} }); },
     removeData: createBotDataCleanup({
       dataDir: VARIN_DATA_DIR, hostId,
       deleteAgentScope: async bot => {
-        const gate = await botService.executionGate(bot.id);
-        if (!gate.activityOperationId) throw new Error('Bot deletion requires the original Sleep intent');
         const scope = await agentRuntime.botScope(bot.id);
         for (const thread of scope.threads) await agentRuntime.cancelTree({ kind: 'thread', thread_id: thread.thread_id });
         await collaboration.releaseCancelledThreads(new Set(scope.threads.map(thread => thread.thread_id)));
         for (const run of scope.runs) await agentRuntime.retireSourceGrants(run.runId);
+        const gate = await botService.executionGate(bot.id);
+        if (!gate.activityOperationId) throw new Error('Bot deletion requires the original Sleep intent');
         await kernelClient.agentRuntimeRequest('runtime.bot.scope.remove', { botId: bot.id, profileRevision: gate.profileRevision, activityOperationId: gate.activityOperationId });
       },
       releaseRemoteScope: (scopeId) => managedRemoteTargets.releaseScope(scopeId),
@@ -1983,6 +1998,13 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     onError: () => console.error('[MCP] Target contribution is unavailable; original calls are not replayed'),
   });
   resources.own("managedMcpOwner.current?.close", () => managedMcpOwner.current?.close());
+  const extensionToolPolicy = async (runId: string) => {
+    const launch = await kernelClient.agentRuntimeRequest<import('./lib/kernel/protocol.generated.js').LaunchIntent | null, 'runtime.launch.inspect'>('runtime.launch.inspect', { runId });
+    const workspace = launch?.selection.source?.resource_owner.kind === 'local'
+      ? await documentsAuthority.admitWorkspaceRegistration(launch.selection.source.workspace_id) : undefined;
+    const cwd = workspace?.canonicalPath ?? VARIN_DATA_DIR;
+    return agentMcpPolicy(cwd, Boolean(workspace) && await projectTrust.trusted(cwd));
+  };
   const agentRuntime: AgentRuntimeClient = new AgentRuntimeClient(kernelClient, async (input, signal) => {
     const projectMcp = input.child?.selected_profile.project_mcp;
     if (input.fixed && !input.projectDiscovery) return prepareChildMcp(input, signal);
@@ -2077,6 +2099,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     settings: async () => ({ global: await modelsService.readGlobalInferenceSettings() }),
   }), liveSources.validate, createExtensionTools({runtime:extensionRuntime,kernel:kernelClient,
     judgePermission,
+    deferredEffects: () => deferredExtensionEffectsOwner.current,
     permissionSubjects: createSettingsPermissionSubjects({ models: () => modelsService }),
     subscribeConfiguration: listener => { extensionConfigurationListeners.add(listener); return () => extensionConfigurationListeners.delete(listener); },
     prepareConfiguration: async (run, required) => {
@@ -2099,12 +2122,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
         ? (await documentsAuthority.admitWorkspaceRegistration(run.source.workspace_id)).canonicalPath : undefined;
       return configuredToolAvailability(await modelsService.settings.snapshot(root), configuration);
     } catch (error) { configuration.release?.(); throw error; }
-  },currentPolicy:async runId=>{
-    const launch=await kernelClient.agentRuntimeRequest<import('./lib/kernel/protocol.generated.js').LaunchIntent|null,'runtime.launch.inspect'>('runtime.launch.inspect',{runId});
-    const workspace=launch?.selection.source?.resource_owner.kind === 'local'?await documentsAuthority.admitWorkspaceRegistration(launch.selection.source.workspace_id):undefined;
-    const cwd=workspace?.canonicalPath??VARIN_DATA_DIR;
-    return agentMcpPolicy(cwd,Boolean(workspace) && await projectTrust.trusted(cwd));
-  }}), documentsAuthority.admitWorkspaceRegistration, createAgentDriver(extensionRuntime));
+  },currentPolicy: extensionToolPolicy}), documentsAuthority.admitWorkspaceRegistration, createAgentDriver(extensionRuntime));
   agentRuntime.principalCanUseHostResources = async principalId => principalId === null || typeof principalId === 'string' && await hostPrincipals().isOwner(principalId);
   agentRuntime.bindManagedSources(managedRemoteTargets);
   agentRuntime.executionEnvironment = () => executionEnvironment.snapshot();
@@ -2785,6 +2803,14 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
   resources.own("pluginCredentials.close", () => pluginCredentials.close());
   pluginCredentialOwner.current = pluginCredentials;
   pluginCredentials.start();
+  const deferredExtensionEffects = createDeferredExtensionEffects({ runtime: extensionRuntime, kernel: kernelClient, agent: agentRuntime,
+    attachments: threadAttachments, credentials: pluginCredentials, currentPolicy: extensionToolPolicy,
+    permissionSubjects: createSettingsPermissionSubjects({ models: () => modelsService }),
+    reportError: () => console.error('[Extensions] Could not settle a deferred effect from its original Operation.'),
+  });
+  deferredExtensionEffectsOwner.current = deferredExtensionEffects;
+  resources.own("deferredExtensionEffects.dispose", () => deferredExtensionEffects.dispose());
+  threads.bindExtensionEffects(deferredExtensionEffects);
   const pluginEventSources = new PluginEventSources(extensionRuntime, agentRuntime, pluginCredentials, 5_000, hostId, sandboxRelay);
   resources.own("pluginEventSources.close", () => pluginEventSources.close());
   const pluginEventTransport = new PluginEventTransport(hostId, agentRuntime, managedRemoteTargets,
@@ -3448,10 +3474,19 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     knowledgeRequests: activeKnowledgeStorageRequests,
     installingComponent: localKnowledgeComponent.installing,
   }, signal);
-  registerHostActivityRoute(app, uiAuthController.requireAuth, async request => {
+  const authorizeHostDiagnostics = async (request: Request) => {
     const auth = await uiAuthController!.resolveRequestAuth(request, { allowUrlToken: false });
     return typeof auth?.principalId === 'string' && await hostPrincipals().isOwner(auth.principalId);
-  }, getHostActivity);
+  };
+  registerHostActivityRoute(app, uiAuthController.requireAuth, authorizeHostDiagnostics, getHostActivity);
+  if (observability) registerHostMetricsRoute(app, observability, uiAuthController.requireAuth, authorizeHostDiagnostics, async () => {
+    const acceptsWork = () => ready && !isShuttingDown && kernelClient.isReady;
+    const admission = acceptsWork()
+      ? await agentRuntime.status(AbortSignal.timeout(2000)).then(status => status.admission, () => undefined)
+      : undefined;
+    return { ready: acceptsWork(), observations: httpObservationDrain.count(), provider: managedRemoteTargets.providerActivity(),
+      ...(admission && { admission }) };
+  });
 
 
   await platformRoutesRuntime.registerRoutes(app, {
@@ -3665,11 +3700,11 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
       stopTask = (async () => {
         await resources.stop(deadline);
         if (!validParkCheckpoint) throw new Error('Catalog advanced during Host parking');
-        reportShutdownOutcome(deadline);
+        reportShutdownOutcome(deadline, undefined, observability);
         if (shutdownOptions.exitProcess) process.exit(0);
       })().catch(error => {
         if (!resources.empty) hostDrainFailed = true;
-        reportShutdownOutcome(deadline, error);
+        reportShutdownOutcome(deadline, error, observability);
         if (shutdownOptions.exitProcess) process.exit(1);
         throw error;
       }).finally(() => {
@@ -3684,6 +3719,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
   try {
     await botService.reconcile();
     if (isShuttingDown) throw new Error('Application Host stopped during startup');
+    startup?.enter('listeners');
     listenersStarting = startupPipelineRuntime.run(listenerOptions).then(started => {
       startupResult = started;
       terminalRuntime = started.terminalRuntime;
@@ -3697,9 +3733,14 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
     terminalCommandSubscription = started.terminalRuntime.subscribeCommands(record => {
       void terminalCommandProjector.project(record);
     });
-    const calendarStartup = scheduledTasksRuntime.start().catch((error) => {
-      console.warn('[ScheduledTasks] Failed to start runtime:', error?.message || error);
-    });
+    startup?.enter('calendar');
+    const calendarStartup = scheduledTasksRuntime.start().then(
+      () => startup?.finish('success'),
+      (error) => {
+        startup?.finish('failed');
+        console.warn('[ScheduledTasks] Failed to start runtime:', error?.message || error);
+      },
+    );
     if (isShuttingDown) throw new Error('Application Host stopped during startup');
     if (!gatewayOnly) {
       void relayService.reconcile();
@@ -3707,6 +3748,7 @@ async function startHost(options: StartWebUiServerOptions, resources: HostResour
       relayReconcileTimer.unref();
     }
     ready = true;
+    startup?.ready();
     started.announceReady();
     // Calendar discovery can walk project files. The HTTP listener is usable
     // now, while parking is enabled only after calendar discovery settles.
