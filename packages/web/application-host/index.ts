@@ -149,6 +149,7 @@ import { RunObservers } from './lib/kernel/run-observers.js';
 import { McpAuthority, McpCompositions, composeMcpAuthorityLeases, StdioTransport, type McpCompositionScope } from './lib/mcp/authority.js';
 import { createMcpProcessTransport } from './lib/kernel/mcp-process-transport.js';
 import { createMcpSettings } from './lib/mcp/settings.js';
+import { PluginDiscoveryService } from './lib/extensions/discovery.js';
 import { createMcpInteractionRuntime } from './lib/kernel/mcp-interaction-runtime.js';
 import { createMcpResourceRuntime } from './lib/kernel/mcp-resource-runtime.js';
 import { createMcpResourceRecovery } from './lib/kernel/mcp-resource-recovery.js';
@@ -369,7 +370,6 @@ import { createPreviewProxyRuntime } from './lib/preview/proxy-runtime.js';
 import { attachRealtimeProxy } from './lib/realtime-proxy.js';
 import { attachObservations } from './lib/observations.js';
 import { createRelayService } from './lib/relay/service.js';
-import { resolveRelayEndpoint } from './lib/relay/endpoint.js';
 import { createRelayHostLock } from './lib/relay/host-lock.js';
 
 import { createScheduledTasksRuntime } from './lib/scheduled-tasks/runtime.js';
@@ -764,6 +764,7 @@ async function startHost(
   const uiPassword = gatewayOnly ? null : typeof options.uiPassword === 'string'
     ? options.uiPassword
     : hostEnvironment.read('VARIN_UI_PASSWORD') ?? null;
+  const uiUsername = gatewayOnly ? null : hostEnvironment.read('VARIN_UI_USERNAME')?.trim() || null;
   if (
     isNetworkExposedBindHost(effectiveBindHost)
     && !gatewayOnly
@@ -790,7 +791,9 @@ async function startHost(
   const publishVarinEvent = uiEvents.varinStream.publish;
   let isNativeThreadLive: (identity: { threadId: string; branchId: string }) => Promise<boolean> = async () => false;
   const clientSurfaceBridge = createClientSurfaceBridge({ writeSseEvent, isThreadLive: identity => isNativeThreadLive(identity) });
-  const remoteClientAuthRuntime = createRemoteClientAuthRuntime({ fsPromises, path, crypto, storePath: REMOTE_CLIENTS_FILE_PATH });
+  let relayServiceInstance: ReturnType<typeof createRelayService> | null = null;
+  const remoteClientAuthRuntime = createRemoteClientAuthRuntime({ fsPromises, path, crypto, storePath: REMOTE_CLIENTS_FILE_PATH,
+    isRelayConnection: id => relayServiceInstance?.isRelayConnection(id) === true });
   resources.own("remoteClientAuthRuntime.dispose", () => remoteClientAuthRuntime.dispose());
   const clientPairingRuntime = createClientPairingRuntime({ fsPromises, path, crypto, storePath: CLIENT_PAIRING_SESSIONS_FILE_PATH, remoteClientAuthRuntime });
   let botCalendarScopes: () => Promise<Array<{ id: string; path: string }>> = async () => [];
@@ -881,7 +884,7 @@ async function startHost(
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Accept,X-Requested-With,Cache-Control,X-Varin-Application-Token,X-Varin-Directory,X-Varin-Directory-Encoding,X-Varin-Archive-Name');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Accept,X-Requested-With,Cache-Control,Last-Event-ID,X-Varin-Application-Token,X-Varin-Directory,X-Varin-Directory-Encoding,X-Varin-Archive-Name');
       res.setHeader('Access-Control-Expose-Headers', 'x-next-cursor');
       res.setHeader('Vary', 'Origin');
       if (req.method === 'OPTIONS') return res.status(204).end();
@@ -976,10 +979,8 @@ async function startHost(
   let externalIngressError: string | undefined;
   let ingressActivation = 0;
   const serverStartedAt = new Date().toISOString();
-  type RelayService = ReturnType<typeof createRelayService>;
   type TunnelRuntimeContext = ReturnType<typeof attachLegacyTunnel>;
   const tunnelAuthController = createTunnelAuth();
-  let relayServiceInstance: RelayService | null = null;
   let tunnelRuntimeContext: TunnelRuntimeContext | null = null;
   let kernelClient: KernelClient | null = null;
   let ready = false;
@@ -988,14 +989,29 @@ async function startHost(
   resources.own("dictationRuntime?.stop?.", () => dictationRuntime?.stop?.());
 
   const activePort = () => tunnelRuntimeContext?.getActivePort() || port;
+  const isDirectLocalAccessControl = (request: Request): boolean => {
+    if (getExternalIngress(request) || request.headers['x-varin-relay-connection']
+      || tunnelAuthController.classifyRequestScope(request) !== 'local' || !isLoopbackBindHost(request.socket.remoteAddress)) return false;
+    try { return isLoopbackBindHost(new URL(`http://${request.headers.host ?? ''}`).hostname); }
+    catch { return false; }
+  };
+  const canManageRelay = async (request: Request) => {
+    if ((request.method !== 'GET' || request.headers.origin) && !await isRequestOriginAllowed(request)) return false;
+    const auth = await uiAuthController?.resolveRequestAuth(request, { allowUrlToken: false });
+    if (auth?.type === 'client' && !hasHostConnectionAccess(auth, 'configuration')) return false;
+    if (typeof auth?.principalId === 'string') return hostPrincipals().isOwner(auth.principalId);
+    return uiAuthController?.enabled === false && isDirectLocalAccessControl(request);
+  };
   const resolveDirectLanUrls = (req: Request): string[] => getLanHostAddresses(effectiveBindHost, req.socket.localAddress)
     .map(address => `http://${address.includes(':') ? `[${address}]` : address}:${activePort()}`);
-  // Anywhere pairing needs an operator-configured relay (VARIN_RELAY_URL); there is no built-in one.
-  const resolvePairingTransports = (req: Request) => ({
+  const resolvePairingTransports = async (req: Request) => ({
     local: `http://127.0.0.1:${activePort()}`,
     lan: resolveDirectLanUrls(req)[0] ?? null,
     lanListening: !isLoopbackBindHost(effectiveBindHost),
-    relayAvailable: resolveRelayEndpoint().state === 'configured',
+    ...(await relayServiceInstance?.pairingAvailability() ?? { relayAvailable: false }),
+    external: (externalIngress ?? selfHosted.getIngress())?.enabled
+      ? (externalIngress ?? selfHosted.getIngress())?.configuration.origin ?? null
+      : null,
   });
 
   const allowLocalSpeech = deployment?.localInference?.speech !== false;
@@ -1027,6 +1043,7 @@ async function startHost(
     },
     verboseRequestLogs: isEnvFlagEnabled(process.env.VARIN_VERBOSE_REQUEST_LOGS),
     uiPassword,
+    uiUsername,
     gatewayOnly,
     ...(authenticateInboxReplay && { authenticateInboxReplay }),
     updatesEnabled: background?.updateChecks !== false,
@@ -1036,9 +1053,12 @@ async function startHost(
     getRelayPairingCandidate: async (pairingOptions) => relayServiceInstance
       ? pairingOptions?.ensureEnabled
         ? relayServiceInstance.ensureEnabledForPairing()
-        : relayServiceInstance.getPairingCandidate()
+        : relayServiceInstance.getPairingCandidate(pairingOptions?.includeOffline)
       : null,
     reconcileRelay: () => relayServiceInstance?.reconcile() ?? Promise.resolve(),
+    isRelayConnection: id => relayServiceInstance?.isRelayConnection(id) === true,
+    onDeviceConnectionAccessChanged: id => relayServiceInstance?.revokeDevice(id),
+    canManageDeviceConnectionAccess: canManageRelay,
     getPairingTransports: resolvePairingTransports,
     getDirectCandidateUrls: resolveDirectLanUrls,
     getServerId: () => relayServiceInstance?.getServerId() ?? Promise.resolve(null),
@@ -1943,7 +1963,20 @@ async function startHost(
       environmentId: workspace ? `${hostId}:${workspace.workspaceId}` : `${hostId}:global`,
       executionScope: workspace ? 'workspace' : 'global', projectTrusted: !!workspace && await projectTrust.trusted(root), sessionId: 'mcp-settings' };
   };
-  const mcpSettings = createMcpSettings({ authority: mcpAuthority,
+  const pluginFetch: import('@varin/extension-host').ExtensionReleaseFetch = (url, init) => {
+    const { dispatcher: _dispatcher, ...request } = init ?? {};
+    return egressRuntime.fetch(url, request);
+  };
+  const pluginDiscovery = new PluginDiscoveryService({ dataDir: VARIN_DATA_DIR, hostId: (await extensionCatalog.snapshot()).hostId,
+    hostLabel: os.hostname(), catalog: extensionCatalog, deploymentSnapshot: pluginCatalogSnapshot, fetch: pluginFetch,
+    async mcpConnections() {
+      const scope = await resolveMcpSettingsScope(undefined, new AbortController().signal);
+      const opened = await mcpAuthority.open(scope);
+      try { return opened.config.servers.flatMap(({ name, config }) => 'url' in config && typeof config.url === 'string' ? [{ name, url: config.url }] : []); }
+      finally { mcpAuthority.closeScope(opened.scope); }
+    },
+  });
+  const mcpSettings = createMcpSettings({ authority: mcpAuthority, mcpListing: (catalog, id) => pluginDiscovery.mcpListing(catalog, id),
     resolveScope: resolveMcpSettingsScope,
     changed: () => {
       const revision = String(++mcpSettingsRevision);
@@ -3360,12 +3393,6 @@ async function startHost(
   // their owners and catalog observers have been assembled.
   memoryOrganizer.start();
 
-  const isDirectLocalAccessControl = (request: Request): boolean => {
-    if (getExternalIngress(request) || tunnelAuthController.classifyRequestScope(request) !== 'local'
-      || !isLoopbackBindHost(request.socket.remoteAddress)) return false;
-    try { return isLoopbackBindHost(new URL(`http://${request.headers.host ?? ''}`).hostname); }
-    catch { return false; }
-  };
   const authorizeExternalAccessControl = async (request: Request, operation: 'read' | 'write'): Promise<boolean> => {
     const auth = request.varinAuth;
     if (isShuttingDown || (auth?.principalId && !await hostPrincipals().isOwner(auth.principalId))) return false;
@@ -3420,6 +3447,15 @@ async function startHost(
     readSettingsFromDisk,
     updateSettingsOnDisk,
     getLocalPort: () => tunnelRuntimeContext.getActivePort(),
+    credentials: serviceCredentials,
+    disabled: constrainedEgress || gatewayOnly,
+    deployment: deployment?.relay,
+    affectedDevices: async () => (await remoteClientAuthRuntime.listClients()).filter(client => !client.revokedAt
+      && (!client.expiresAt || Date.parse(client.expiresAt) > Date.now())
+      && (client.connectionAccess?.scope === 'relay' || client.connectionAccess?.scope === 'auto'))
+      .map(({ id, label }) => ({ id, label })),
+    authenticateDevice: async token => (await remoteClientAuthRuntime.authenticateBearerToken(token))?.client,
+    canManage: canManageRelay,
     hostLock: createRelayHostLock({
       lockFilePath: path.join(VARIN_DATA_DIR, 'relay-host.lock'),
       fs,
@@ -3440,7 +3476,8 @@ async function startHost(
       return false;
     },
   });
-  resources.own("relayService.stop", () => relayService.stop());
+  const unsubscribeRelayRevocation = remoteClientAuthRuntime.onClientRevoked(relayService.revokeDevice);
+  resources.own("relayService.stop", () => { unsubscribeRelayRevocation(); relayService.stop(); });
   if (!gatewayOnly) {
     relayServiceInstance = relayService;
     relayService.registerRoutes(app);
@@ -3492,11 +3529,8 @@ async function startHost(
   await platformRoutesRuntime.registerRoutes(app, {
     onProjectGitDispatcher: dispatch => { projectGitDispatcher = dispatch; },
     onGitHubProjectReader: reader => { projectGitHubReader = reader; },
-    pluginCatalogSnapshot,
-    pluginFetch: (url, init) => {
-      const { dispatcher: _dispatcher, ...request } = init ?? {};
-      return egressRuntime.fetch(url, request);
-    },
+    pluginDiscovery,
+    pluginFetch,
     renderOffice: (bytes, format, signal, output = 'pdf') => officeRenderer.convert(bytes, format, output, signal),
     crypto,
     os,

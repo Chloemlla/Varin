@@ -2708,8 +2708,8 @@ export interface FollowupEventSourceSubscription {
 
 export interface FollowupEventEcho {
   ownerHostId?: string | null;
-  followupId: string;
-  occurrenceId: string;
+  followupId?: string | null;
+  occurrenceId?: string | null;
   operationId?: string | null;
 }
 
@@ -3069,6 +3069,7 @@ export interface RunFailure {
   code: string;
   message: string;
   toolName?: string | null;
+  providerRequestId?: string;
 }
 
 export interface Run {
@@ -3515,6 +3516,7 @@ export interface DelegatedExecution {
   child_branch_id: string;
   project_id: string | null;
   trigger: DelegatedExecutionTrigger;
+  dispatch_thread_role?: 'main' | 'worker';
   input: unknown;
   configuration: unknown;
   selected_profile: ChildSelectedProfile;

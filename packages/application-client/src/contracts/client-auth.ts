@@ -1,3 +1,5 @@
+import type { OfficialRelayStatus } from '../relay-directory.js';
+
 export interface PushSubscribePayload {
   endpoint: string;
   keys: {
@@ -93,6 +95,7 @@ export interface RemoteClientRecord {
   deviceModel?: string | null;
   appVersion?: string | null;
   usesRelay?: boolean;
+  connectionAccess?: { scope: 'auto' | 'lan' | 'local' | 'public' | 'relay' };
   /** Transport that carried the device's most recent authenticated request. */
   lastTransport?: 'relay' | 'direct' | null;
 }
@@ -172,14 +175,17 @@ export interface ClientAuthAPI {
     // produces a relay-only link (no direct candidate).
     includeRelay?: boolean;
     includeDirect?: boolean;
+    scope?: 'auto' | 'local' | 'lan' | 'public' | 'relay';
   }): Promise<PairingSessionCreateResult>;
   purgeRevokedClients(): Promise<RemoteClientPurgeRevokedResult>;
   revokeClient(id: string): Promise<RemoteClientRevokeResult>;
+  renameClient?(id: string, label: string): Promise<RemoteClientRecord>;
+  setClientConnectionScope?(id: string, scope: 'auto' | 'lan' | 'relay'): Promise<RemoteClientRecord>;
   // Pairing links created but not yet redeemed (the "pending devices" list).
   listPendingPairings(): Promise<PendingPairingRecord[]>;
   cancelPairing(id: string): Promise<{ cancelled: boolean }>;
   // Direct transports the server can be reached on, for the create-device dialog.
   // LAN reflects the server's actual bind, independent of the UI origin.
-  // `relayAvailable` is false unless the server has a relay endpoint (VARIN_RELAY_URL).
-  getPairingTransports(): Promise<{ local: string | null; lan: string | null; lanListening?: boolean; relayAvailable: boolean }>;
+  // The Host reports the configured, enabled routes available for pairing.
+  getPairingTransports(): Promise<{ local: string | null; lan: string | null; lanListening?: boolean; external?: string | null; relayAvailable: boolean; relayEditable?: boolean; officialRelayEnabled?: boolean; officialRelayStatus?: OfficialRelayStatus }>;
 }

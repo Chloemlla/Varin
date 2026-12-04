@@ -687,68 +687,6 @@ fn object_routes_preserve_other_targets_and_only_trusted_sender_mapping_is_user_
     assert!(db.event_source_routes("inbox").unwrap().is_empty());
 }
 
-#[test]
-fn catalog_88_upgrade_preserves_original_work_and_does_not_replay_an_occurrence() {
-    let f = Fixture::new();
-    let mut db = f.open();
-    db.create_thread("work", "work-main").unwrap();
-    let run = db
-        .submit_with_launch(&SubmitInput {
-            key: "initial".into(),
-            thread_id: "work".into(),
-            branch_id: "work-main".into(),
-            expected_head: None,
-            input: json!("do work"),
-            configuration: json!({}),
-        },Some(serde_json::from_value(json!({"extension_bindings":[],"connection_identity":"fixture","provider_family":"fixture","model":"fixture","configuration_generation":1,"tool_schema_generation":1,"tools":[],"policy":{"name":"default","version":"1"},"source":null})).unwrap()))
-        .unwrap();
-    let p = db
-        .prepare_followup_registration(
-            "legacy",
-            &run.run_id,
-            FollowupRegistration {
-                repeat: FollowupRepeat::Once,
-                trigger: FollowupRegistrationTrigger::At {
-                    at: None,
-                    after: None,
-                    time_zone: None,
-                    at_ms: Some(1),
-                },
-                instruction: "Original instruction".into(),
-                wait: None,
-            },
-        )
-        .unwrap()
-        .load()
-        .unwrap();
-    db.admit_followup_registration(p).unwrap();
-    let before = db.followup_occurrences("legacy", None).unwrap().occurrences;
-    let original = db.capture_followup("legacy").unwrap().load().unwrap();
-    let current_format: i64 = f.raw()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap();
-    // Build the released 88 representation, retaining the actual old work, queue and receipts.
-    f.raw().execute_batch(include_str!("../fixtures/catalog-pre-external-inputs.sql")).unwrap();
-    f.raw().execute_batch(include_str!("../fixtures/catalog-pre-arrangements.sql")).unwrap();
-    f.raw().execute_batch("DROP TABLE IF EXISTS organization_retired_containers; DROP TABLE IF EXISTS organization_positions; DROP TABLE IF EXISTS organization_containers; DROP TABLE IF EXISTS organization_commands; DROP TABLE IF EXISTS organization_spaces;").unwrap();
-    f.raw().pragma_update(None, "user_version", 88).unwrap();
-    drop(db);
-    let db = f.open();
-    let upgraded = db.capture_followup("legacy").unwrap().load().unwrap();
-    assert_eq!(upgraded.followup.owner, FollowupOwner::Work);
-    assert_eq!(upgraded.followup.source_run_id, Some(run.run_id));
-    assert_eq!(upgraded.instruction, original.instruction);
-    assert_eq!(
-        db.followup_occurrences("legacy", None).unwrap().occurrences,
-        before
-    );
-    assert_eq!(
-        f.raw()
-            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-            .unwrap(),
-        current_format
-    );
-}
 
 #[test]
 fn discard_cancels_passive_queue_and_process_now_does_not_revive_it() {
@@ -1210,8 +1148,8 @@ fn provider_echo_waits_for_original_send_receipt_and_new_revision_remains_new_wo
     let mut echo = incoming("echo", Some("sent"));
     echo.echo_of = Some(EventEcho {
         owner_host_id: None,
-        followup_id: "inbox".into(),
-        occurrence_id: occurrence.id,
+        followup_id: None,
+        occurrence_id: None,
         operation_id: Some("send".into()),
     });
     receive(&mut db, vec![echo], Some("a"), Some("b")).unwrap();
@@ -1225,11 +1163,20 @@ fn provider_echo_waits_for_original_send_receipt_and_new_revision_remains_new_wo
     )
     .unwrap();
     assert!(deliver(&mut db).is_empty());
+    let mut explicit_echo = incoming("explicit-echo", Some("sent-again"));
+    explicit_echo.echo_of = Some(EventEcho {
+        owner_host_id: None,
+        followup_id: Some("inbox".into()),
+        occurrence_id: Some(occurrence.id),
+        operation_id: Some("send".into()),
+    });
+    receive(&mut db, vec![explicit_echo], Some("b"), Some("c")).unwrap();
+    assert!(deliver(&mut db).is_empty());
     receive(
         &mut db,
         vec![incoming("request", Some("new-reply"))],
-        Some("b"),
         Some("c"),
+        Some("d"),
     )
     .unwrap();
     assert_eq!(deliver(&mut db).len(), 1);

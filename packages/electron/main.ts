@@ -60,7 +60,7 @@ import { createStartupSplashHtml } from './startup-splash.js';
 import { createQuitLifecycle } from './quit-lifecycle.js';
 import { observeDesktopResume, registerDesktopWindowLifecycle } from './window-lifecycle.js';
 import { registerDesktopRendererIpc } from './renderer-ipc.js';
-import { createDesktopDeepLinks, DEEP_LINK_PROTOCOL, desktopDeepLinkArguments, parseConnectPairingDeepLinkPayload, type DeepLink, type PairingPayload } from './deep-links.js';
+import { createDesktopDeepLinks, DEEP_LINK_PROTOCOL, desktopDeepLinkArguments, parseConnectPairingDeepLinkPayload, type DeepLink } from './deep-links.js';
 import { readLocalHostMode, writeLocalHostMode, restartDesktopNormally, type LocalHostModeContext } from './local-host-mode.js';
 import { nativeHostRequestInit, sanitizeRuntimeRequestHeaders } from './runtime-request-headers.js';
 import { assertUpdaterCapability } from './updater-capability.js';
@@ -1351,7 +1351,8 @@ const extractCookieHeader = (response: Response): string => {
     .join('; ');
 };
 
-const loginRemoteAndIssueClientToken = async ({ url, password, trustDevice, requestHeaders }: {
+const loginRemoteAndIssueClientToken = async ({ url, username, password, trustDevice, requestHeaders }: {
+  username?: unknown;
   password: unknown;
   requestHeaders: unknown;
   trustDevice: boolean;
@@ -1370,7 +1371,7 @@ const loginRemoteAndIssueClientToken = async ({ url, password, trustDevice, requ
     ? { clientKind: LOCAL_DESKTOP_CLIENT_KIND, dedupeKey: LOCAL_DESKTOP_CLIENT_DEDUPE_KEY, ...desktopDeviceMetadata() }
     : { clientKind: REMOTE_DESKTOP_CLIENT_KIND, dedupeKey: `desktop:${await getOrCreateDesktopInstallId()}`, ...desktopDeviceMetadata() };
 
-  const loginUrl = new URL('/auth/session', `${baseUrl}/`);
+  const loginUrl = new URL('auth/session', `${baseUrl}/`);
   const loginResponse = await fetch(loginUrl, nativeHostRequestInit(loginUrl, {
     method: 'POST',
     signal: AbortSignal.timeout(10_000),
@@ -1381,6 +1382,7 @@ const loginRemoteAndIssueClientToken = async ({ url, password, trustDevice, requ
     },
     body: JSON.stringify({
       password: candidatePassword,
+      username,
       trustDevice: trustDevice === true,
       issueClientToken: true,
       clientLabel: 'Varin Desktop',
@@ -1490,93 +1492,6 @@ interface ConnectImportPayload {
 
 const pendingTrayActions: TrayAction[] = [];
 
-const importConnectDeepLink = async (payload: ConnectImportPayload): Promise<string | null> => {
-  if (!payload?.serverUrl || !payload?.token) return null;
-  const serverUrl = normalizeHostUrl(payload.serverUrl);
-  if (!serverUrl) return null;
-  const config = readDesktopHostsConfig();
-  const existing = config.hosts.find((host) => {
-    const hostUrl = normalizeHostUrl(host?.url || '');
-    const apiUrl = normalizeHostUrl(host?.apiUrl || host?.url || '');
-    return serverUrl === hostUrl || serverUrl === apiUrl;
-  });
-
-  const id = existing?.id || `host-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const importedHost = {
-    ...(existing || {}),
-    id,
-    label: payload.label || existing?.label || serverUrl,
-    url: serverUrl,
-    apiUrl: serverUrl,
-    clientToken: payload.token,
-  };
-  const hosts = existing
-    ? config.hosts.map((host) => (host.id === existing.id ? importedHost : host))
-    : [importedHost, ...config.hosts];
-  await writeDesktopHostsConfig({
-    ...config,
-    hosts,
-    defaultHostId: config.defaultHostId || id,
-    initialHostChoiceCompleted: true,
-  });
-  return id;
-};
-
-const requestJsonWithTimeout = async (
-  url: string,
-  init: RequestInit = {},
-  timeoutMs = 8000,
-): Promise<{ data: Record<string, unknown> | null; ok: boolean; status: number }> => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, nativeHostRequestInit(url, { ...init, signal: controller.signal }));
-    const rawData = await response.json().catch(() => null);
-    const data = rawData && typeof rawData === 'object' ? recordOf(rawData) : null;
-    return { ok: response.ok, status: response.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
-};
-
-const selectPairingCandidateUrl = async (payload: PairingPayload): Promise<string | null> => {
-  return Promise.any(payload.candidates.map(async (candidate) => {
-    const url = candidate.url.replace(/\/+$/g, '');
-    const health = await requestJsonWithTimeout(`${url}/health`, { method: 'GET', redirect: 'error' }, 3500);
-    if (health.ok && (!payload.serverId || health.data?.serverId === payload.serverId)) return url;
-    throw new Error('Pairing address did not identify the expected Host');
-  })).catch(() => null);
-};
-
-const redeemConnectPairingDeepLink = async (
-  payload: PairingPayload,
-  serverUrl: string,
-): Promise<ConnectImportPayload | null> => {
-  const response = await requestJsonWithTimeout(`${serverUrl.replace(/\/+$/g, '')}/api/client-auth/pairing/redeem`, {
-    method: 'POST',
-    redirect: 'error',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      pairingId: payload.pairingId,
-      secret: payload.secret,
-      clientLabel: 'Varin Desktop',
-      clientKind: 'desktop',
-      deviceName: 'Varin Desktop',
-      ...desktopDeviceMetadata(),
-      dedupeKey: `desktop:${await getOrCreateDesktopInstallId()}`,
-    }),
-  });
-  if (!response.ok || !response.data || typeof response.data.clientToken !== 'string') return null;
-  const token = sanitizeClientTokenForStorage(response.data.clientToken);
-  if (!token) return null;
-  const server = recordOf(response.data.server);
-  return {
-    serverUrl,
-    token,
-    label: payload.label || (typeof server.label === 'string' ? server.label : '') || serverUrl,
-  };
-};
-
 const switchToHostById = async (rawId: unknown): Promise<void> => {
   const id = typeof rawId === 'string' ? rawId.trim() : '';
   if (!id) return;
@@ -1618,32 +1533,19 @@ const dispatchDeepLink = (link: DeepLink): void => {
   log.info('[electron] dispatching deep-link', { type: link.type, valueLen: link.value?.length || 0 });
   if (link.type === 'connect') {
     const pairingPayload = parseConnectPairingDeepLinkPayload(link.raw, normalizeHostUrl);
-    if (pairingPayload) {
+    if (pairingPayload && link.raw) {
+      const url = link.raw;
       const previewUrl = pairingPayload.candidates[0]?.url || pairingPayload.label;
       void confirmConnectDeepLink({
         serverUrl: previewUrl,
         token: 'pairing-v2',
         label: pairingPayload.fingerprint ? `${pairingPayload.label} (${pairingPayload.fingerprint})` : pairingPayload.label,
-      }).then(async (confirmed) => {
+      }).then((confirmed) => {
         if (!confirmed) {
           log.info('[electron] connect pairing deep-link declined by user');
           return;
         }
-        const serverUrl = await selectPairingCandidateUrl(pairingPayload);
-        if (!serverUrl) {
-          log.warn('[electron] connect pairing deep-link has no reachable candidate');
-          return;
-        }
-        const importedPayload = await redeemConnectPairingDeepLink(pairingPayload, serverUrl).catch((error) => {
-          log.warn('[electron] connect pairing redeem failed:', error);
-          return null;
-        });
-        if (!importedPayload?.token) {
-          log.warn('[electron] connect pairing redeem returned no client token');
-          return;
-        }
-        const id = await importConnectDeepLink(importedPayload);
-        if (id) void switchToHostById(id);
+        emitToWindow(state.mainWindow, 'varin:connect-pairing-link', { url });
       });
       return;
     }
@@ -3411,6 +3313,7 @@ const handleInvoke = async (
       return loginRemoteAndIssueClientToken({
         url: args.url,
         password: args.password,
+        username: args.username,
         trustDevice: args.trustDevice === true,
         requestHeaders: args.requestHeaders || {},
       });
@@ -3563,6 +3466,10 @@ const handleInvoke = async (
 
     case 'desktop_get_lan_address':
       return await detectLanIPv4Address();
+
+    case 'desktop_switch_saved_host':
+      await switchToHostById(args.hostId);
+      return null;
 
     case 'desktop_new_window':
     case 'desktop_new_window_for_host': {

@@ -16,6 +16,7 @@ The archive contains only distributable templates; it never includes your Host s
 
 1. Start Varin on loopback or a private interface and confirm `GET /health` succeeds.
 2. Set a long random `VARIN_UI_PASSWORD` before allowing traffic from outside the local machine.
+   Set `VARIN_UI_USERNAME` alongside it when the owner should enter a login name as well.
 3. Keep `VARIN_DATA_DIR` and workspaces outside immutable release directories.
 4. Terminate TLS at the proxy. Do not publish an unauthenticated plain-HTTP Varin server.
 
@@ -72,6 +73,9 @@ own grant and clear its cookies. Clearing the browser's site data still
 requires pairing again.
 
 The local settings screen can generate the same browser pairing link or QR.
+When a Host opens a version 1 or 2 temporary pairing store, it replaces the old
+links. Generate a fresh link for a device that has yet to pair. Previously
+issued client credentials stay in the separate device registry.
 Do not route remote HTTP clients directly to the ordinary local listener as a
 substitute for this guarded backend. This mode does not provision a VPS or
 manage TLS certificates.
