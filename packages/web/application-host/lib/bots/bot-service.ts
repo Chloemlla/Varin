@@ -72,11 +72,12 @@ export interface BotServiceOptions {
     /** Directly bound conversations, primary entry first. */
     listSessions(bot: BotSummary, view?: 'owned' | 'visible'): Promise<BotSession[]>;
     /** Bind a new conversation to the Bot under fresh native identities. */
-    createSession(bot: BotSummary, identity: ThreadIdentity, organization?: ConversationOrganizationPlacement): Promise<BotSession>;
+    createSession(bot: BotSummary, identity: ThreadIdentity, organization?: ConversationOrganizationPlacement, memory?: import('@varin/application-client').BotConversationMemorySettings): Promise<BotSession>;
     applyProfile?(bot: BotSummary): Promise<void>;
   };
   onError?(error: unknown): void;
   lifecycle?(): BotLifecycleRuntime;
+  beforeSleep?(botId: string): Promise<void>;
   removeData?(bot: BotSummary): Promise<void>;
   /** Private execution projection of this service's exact authoritative record. */
   publishExecutionGate?(gate: BotExecutionGate): Promise<void>;
@@ -182,7 +183,7 @@ export interface BotService {
   /** The Bot's own conversations; each is an independent Thread bound to the Bot. */
   listSessions(botId: string, view?: 'owned' | 'visible'): Promise<BotSession[]>;
   /** Start another conversation with the same Bot identity, memory and profile. */
-  createSession(botId: string, options?: { key?: string; organization?: ConversationOrganizationPlacement }): Promise<BotSession>;
+  createSession(botId: string, options?: { key?: string; organization?: ConversationOrganizationPlacement; memory?: import('@varin/application-client').BotConversationMemorySettings }): Promise<BotSession>;
 }
 
 export function createBotService(options: BotServiceOptions): BotService {
@@ -533,6 +534,7 @@ export function createBotService(options: BotServiceOptions): BotService {
       if (state === "sleeping" || state === "waking") {
         throw new HarnessServiceError("invalid-params", "Finish the current Bot lifecycle operation before switching state");
       }
+      if (!waking && state === "awake") await options.beforeSleep?.(botId).catch(error => options.onError?.(error));
       const activity: BotActivity = (waking || state === "sleep-failed") && current.activity
         ? { ...structuredClone(current.activity), state: waking ? "waking" : "sleeping", error: null }
         : { state: "sleeping", operationId: randomUUID(), planned: false, work: [], machines: [], error: null };
@@ -653,7 +655,7 @@ export function createBotService(options: BotServiceOptions): BotService {
     const principal = currentRequestPrincipal();
     const key = input?.key === undefined ? undefined : principal ? `${principal}\0${botId}\0${input.key}` : `${botId}\0${input.key}`;
     const id = key === undefined ? randomUUID() : createHash('sha256').update(key).digest('hex');
-    return options.agent.createSession(bot, { runtime: 'agent', threadId: `thread:bot:${botId}:${id}`, branchId: `branch:bot:${botId}:${id}` }, input?.organization);
+    return options.agent.createSession(bot, { runtime: 'agent', threadId: `thread:bot:${botId}:${id}`, branchId: `branch:bot:${botId}:${id}` }, input?.organization, ...input?.memory ? [input.memory] as const : []);
   });
 
   return {

@@ -199,11 +199,13 @@ forwarded bytes, and refusals. `VARIN_RELAY_BUFFER_BYTES` controls the forwardin
 budget. SIGTERM drains current connections for up to `VARIN_RELAY_DRAIN_MS`
 (default 120 seconds).
 
-Under **Settings → Remote access → Relay nodes**, add a WSS address or an HTTPS
-directory, with the deployment access code where applicable. A `wss://` node needs
+Under **Settings → Remote access → Relay**, choose **Add node** to enter a WSS
+address or an HTTPS directory, with the deployment access code where applicable.
+The node list shows the attempt order, with the community relay last. Use a
+node's menu to verify, edit, reorder, or remove it. A `wss://` node needs
 a trusted TLS certificate matching the hostname or public IP in its address. The Host keeps
 access codes in its service credential store and excludes them from pairing
-links and status responses. Import and export are owner-only. Imports update
+links and status responses. Import and export are in the section menu and require ownership. Imports update
 an existing entry at the same address and append other entries.
 
 For deployments, `VARIN_RELAY_URL` and `VARIN_RELAY_DIRECTORY_URL` provide
@@ -213,8 +215,11 @@ a preset entry, with optional `VARIN_RELAY_ACCESS_CODE`. Alternatively,
 to disable user-managed entries. A deployment policy can also set
 `relay.locked` and `relay.nodes`; each entry may reference an access code through
 `accessCodeEnv`, using `VARIN_RELAY_ACCESS_CODE` or a suffixed variable such as
-`VARIN_RELAY_ACCESS_CODE_HOME`. A release can include an official directory
-and fallback snapshot. The Host enables that entry only with owner consent.
+`VARIN_RELAY_ACCESS_CODE_HOME`. The official entry uses
+`https://relay.varin.dev/directory.json` by default. A deployment can override it
+with `VARIN_OFFICIAL_RELAY_DIRECTORY_URL` or a single `VARIN_OFFICIAL_RELAY_URL`.
+A release can also include a fallback snapshot. The Host enables the official
+entry only with owner consent.
 Set `relay.official` to `false` to hide the official entry and exclude it from
 registrations and pairing candidates. `relay.locked` controls user-managed entries independently.
 
@@ -286,11 +291,22 @@ stream while other requests continue. Uploads also await the encryption send cha
 The first data frame of each stream is sent immediately. Subsequent frames coalesce within the event
 loop by default; WebSocket input never waits for an operator-configured HTTP batching delay.
 
+A client with a streaming gzip decoder advertises `acceptGzip` on each HTTP request. The Host can
+mark a successful JSON or finite plain-text response with `bodyEncoding: "gzip"` and compress its
+body before encryption. Credits track bytes on the tunnel. The client decodes the body before
+exposing the response to the application. SSE, partial responses, and authentication responses use
+ordinary frames. Either endpoint can omit the optional field when talking to an older build.
+
 The E2EE and framing logic exists twice: TypeScript in `packages/ui/src/lib/relay/` (the client and normative reference) and a separate TypeScript implementation in this Host module. They **must stay byte-compatible** — a client encrypted by one must decrypt on the other. A cross-compatibility test (`cross-compat.test.ts`) imports the TS modules directly and exercises a full client ↔ Host exchange. Any change to the wire format, frame codec, handshake, or batching must update both sides and keep that test green.
 
 ## Runtime integration (client)
 
 Relay mode plugs into the existing client transport layer rather than a parallel path: `runtime-switch` activates the tunnel singleton, `runtime-fetch` routes runtime requests through it, `runtime-url`/`runtime-socket` yield tunnel-backed URLs and sockets, and `runtime-auth` mints the URL-scoped token through the tunnel. Direct-URL connections and the Electron realtime-proxy path are unaffected.
+
+The active relay keeps serving requests during peer negotiation. Transient peer failures schedule
+another attempt with backoff while the client is online and visible. The Host's capability check
+decides which pairings may use peer negotiation. After an upgrade, pending requests can finish on
+their original tunnel and resumable observations reconnect through their existing cursor.
 
 ### Adding a realtime endpoint
 

@@ -149,8 +149,8 @@ try {
     }
   };
   copyAssets(sourceDir, buildDir);
-  // Resource-node builds copy the Host's runtime asset graph. An empty
-  // descriptor keeps that graph complete when there is no official endpoint.
+  // Keep the descriptor in the Host's runtime asset graph even when no
+  // official relay overrides are set.
   const officialRelay = process.env.VARIN_OFFICIAL_RELAY_URL || process.env.VARIN_OFFICIAL_RELAY_DIRECTORY_URL
     ? {
       url: process.env.VARIN_OFFICIAL_RELAY_URL,
@@ -160,7 +160,9 @@ try {
         ? JSON.parse(fs.readFileSync(process.env.VARIN_OFFICIAL_RELAY_SNAPSHOT_FILE, 'utf8'))
         : undefined,
     } : {};
-  fs.writeFileSync(path.join(buildDir, 'lib/relay/official-endpoint.json'), JSON.stringify(officialRelay));
+  const relayAssetDir = path.join(buildDir, 'lib/relay');
+  fs.mkdirSync(relayAssetDir, { recursive: true });
+  fs.writeFileSync(path.join(relayAssetDir, 'official-endpoint.json'), JSON.stringify(officialRelay));
   prepareTriviumMigrator(path.join(buildDir, 'lib/knowledge/native'));
   // The small browser extension is delivered by the Host settings page on every platform.
   fs.cpSync(path.join(repoRoot, 'packages/browser-connector/extension'), path.join(buildDir, 'browser-connector'), { recursive: true });

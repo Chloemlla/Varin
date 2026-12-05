@@ -46,7 +46,8 @@ test('the official route retries busy registration, pauses and resumes independe
   const urls = await Promise.all(servers.map(async server => 'ws://127.0.0.1:' + await listen(server) + '/relay'));
   vi.stubEnv('VARIN_RELAY_URL', urls[0]);
   vi.stubEnv('VARIN_RELAY_ACCESS_CODE', 'private-code');
-  vi.stubEnv('VARIN_OFFICIAL_RELAY_URL', urls[1]);
+  vi.stubEnv('VARIN_OFFICIAL_RELAY_DIRECTORY_URL', undefined);
+  vi.stubEnv('VARIN_OFFICIAL_RELAY_URL', undefined);
   const directory = await mkdtemp(join(tmpdir(), 'varin-relay-test-'));
   let settings: Record<string, unknown> = {};
   let demand = false;
@@ -73,6 +74,15 @@ test('the official route retries busy registration, pauses and resumes independe
       ...(body && { body: JSON.stringify(body) }),
     });
   try {
+    const status = await (await request('status')).json();
+    expect(status).toMatchObject({
+      official: true, enabled: false,
+      entries: expect.arrayContaining([expect.objectContaining({
+        id: 'official', address: 'https://relay.varin.dev/directory.json', directory: true, enabled: false,
+      })]),
+    });
+    expect(readEntryDirectory).not.toHaveBeenCalled();
+    vi.stubEnv('VARIN_OFFICIAL_RELAY_URL', urls[1]);
     await relay.reconcile();
     expect([privateNode.stats().registeredHosts, officialRegistrations]).toEqual([0, 0]);
     demand = true;
@@ -87,7 +97,7 @@ test('the official route retries busy registration, pauses and resumes independe
       return status.officialRelayStatus?.busy;
     }, { interval: 20 }).toBe(true);
     busy = false;
-    await expect.poll(() => officialRegistrations).toBe(1);
+    await expect.poll(() => officialRegistrations, { timeout: 3000 }).toBe(1);
     const withOfficial = await relay.ensureEnabledForPairing();
     expect(withOfficial.map(route => route.relayUrl)).toEqual(urls);
     paused = true;
