@@ -66,13 +66,14 @@ const changes = [
   action('chart_source', {sheet:text,chart:text,range:{type:'string',pattern:'^\\$?[A-Za-z]{1,3}\\$?[1-9][0-9]*(?::\\$?[A-Za-z]{1,3}\\$?[1-9][0-9]*)?$'}}, ['sheet','chart','range']),
 ];
 const source: JsonObject = { path: text, snapshotId: text, ref: text };
+const location = { ...text, description: 'Optional file location returned by work_locations.' };
 const exactlyOneSource = { oneOf: [{ required: ['path'] }, { required: ['snapshotId'] }, { required: ['ref'] }] };
 const declaration = (method: string, description: string, inputSchema: JsonObject, operation: 'read' | 'effect' = 'read', physical = false, version = 1): VarinExtensionServiceProvision => ({
   id: `varin.office.${method}`, version,
   tool: { name: `office_${method}`, description, inputSchema, operation, completion: 'result', outputSchema: { type: 'object' },
     disclosure: { summary: ({read:'Read Office structure, paragraphs, cells, shapes and revision-bound objects.',write:'Create, replace or edit DOCX, XLSX and PPTX files.',render:'Render Office files through the available LibreOffice engine.',export:'Convert Office formats and recalculate spreadsheets through LibreOffice.',environment:'Inspect Office libraries, renderer availability and supported operations.'} as Record<string,string>)[method]!,
       aliases:['Office','办公','文档','表格','演示'], namespace:'office',
-      ...(method === 'write' ? { operations: version === 2 ? [
+      ...(method === 'write' ? { operations: version >= 2 ? [
         {name:'create',description:'Create a new file with content or reuse an existing file as the base.',paths:['/oneOf/0','/oneOf/1']},
         {name:'replace',description:'Replace an existing file with new content.',paths:['/oneOf/2']},
         {name:'edit',description:'Edit the current file using anchors, worksheet addresses or original text.',paths:['/oneOf/3']},
@@ -91,7 +92,7 @@ const declaration = (method: string, description: string, inputSchema: JsonObjec
     ...(physical ? { requirements: { source: 'physical' as const, process: false } } : {}) },
 });
 
-export const OFFICE_TOOL_DECLARATIONS = [
+const officeTools = [
   declaration('read', 'Read DOCX, XLSX or PPTX structure from a fixed attachment ref, file path on the source Host or fixed snapshotId. Overview lists sections; content returns paragraphs, cells, shapes and notes with revision-bound object IDs. Select a section, objectId, worksheet range or query; offset/limit continue results. Formulas and cached values are distinct; a stored cache is not a new calculation. Use document_read for PDF pages.', {
     ...object({ ...source, view: { enum: ['overview', 'content', 'find'] }, section: text, objectId: text, range: text, query: text, offset: integer, limit: { type: 'integer', minimum: 1 } }), ...exactlyOneSource,
   }),
@@ -127,3 +128,19 @@ export const OFFICE_TOOL_DECLARATIONS = [
     oneOf:[{required:['ref']},{required:['sourcePath']},{required:['snapshotId']}],
   },'effect',true,2),
 ] as const;
+
+// Version 2 remains available to already frozen runs. Version 3 adds a location
+// to the model-facing schema without changing the operation or output contract.
+const locatedOfficeWrites = officeTools.filter(service => service.version === 2).map(service => {
+  const tool = service.tool!;
+  const schema = tool.inputSchema as JsonObject;
+  const withLocation = (branch: JsonObject): JsonObject => ({
+    ...branch, properties: { ...branch.properties as JsonObject, location },
+  });
+  const inputSchema = service.id === 'varin.office.write'
+    ? { ...schema, oneOf: (schema.oneOf as JsonObject[]).map(withLocation) }
+    : withLocation(schema);
+  return { ...service, version: 3, tool: { ...tool, inputSchema } };
+});
+
+export const OFFICE_TOOL_DECLARATIONS = [...officeTools, ...locatedOfficeWrites] as const;

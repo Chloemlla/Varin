@@ -77,7 +77,6 @@ export interface BotServiceOptions {
   };
   onError?(error: unknown): void;
   lifecycle?(): BotLifecycleRuntime;
-  beforeSleep?(botId: string): Promise<void>;
   removeData?(bot: BotSummary): Promise<void>;
   /** Private execution projection of this service's exact authoritative record. */
   publishExecutionGate?(gate: BotExecutionGate): Promise<void>;
@@ -340,9 +339,7 @@ export function createBotService(options: BotServiceOptions): BotService {
         ...(appearance ? { appearance } : {}),
       });
     };
-    const bot = appearance?.kind === 'custom' ? await appearances.use(appearance.assetId, save) : await save();
-    await options.agent.ensureEntry(bot);
-    return bot;
+    return appearance?.kind === 'custom' ? appearances.use(appearance.assetId, save) : save();
   };
 
   const update: BotService["update"] = (botId, patch) => serialize(botId, async () => {
@@ -534,7 +531,6 @@ export function createBotService(options: BotServiceOptions): BotService {
       if (state === "sleeping" || state === "waking") {
         throw new HarnessServiceError("invalid-params", "Finish the current Bot lifecycle operation before switching state");
       }
-      if (!waking && state === "awake") await options.beforeSleep?.(botId).catch(error => options.onError?.(error));
       const activity: BotActivity = (waking || state === "sleep-failed") && current.activity
         ? { ...structuredClone(current.activity), state: waking ? "waking" : "sleeping", error: null }
         : { state: "sleeping", operationId: randomUUID(), planned: false, work: [], machines: [], error: null };

@@ -15,10 +15,10 @@
     "electron-context-menu": "^5.1.0",
     "electron-log": "^5.4.4",
     "electron-updater": "^6.8.11",
-    "puppeteer-core": "25.18.1"
+    "puppeteer-core": "25.19.0"
   },
   "devDependencies": {
-    "electron": "^45.4.1",
+    "electron": "^45.6.0",
     "electron-builder": "^26.18.0",
     "node-abi": "^4.43.0"
   },
@@ -72,7 +72,7 @@
       "dist-bundle/preload.mjs",
       "!node_modules/@varin/*/{src,test,tests}/**/*",
       "!node_modules/@varin/web/!(server|bin|node_modules|package.json|LICENSE|THIRD_PARTY_NOTICES.md|README.md){,/**/*}",
-      "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts}.map",
+      "!node_modules/**/*.map",
       "!node_modules/@vscode/ripgrep-*/bin/**/*",
       "!node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
       "!node_modules/**/*.d.{mts,cts}",

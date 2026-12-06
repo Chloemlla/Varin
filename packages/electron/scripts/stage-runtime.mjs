@@ -9,6 +9,13 @@ const { FileMatcher, excludedExts } = library('./fileMatcher');
 const { NodeModuleCopyHelper } = library('./util/NodeModuleCopyHelper');
 const configuration = require('./package.json').build;
 const onNodeModuleFile = require('./scripts/node-module-file-policy.cjs');
+const dependencyExclusions = configuration.files.filter(value => value.startsWith('!')).map(value => value.slice(1));
+const posixPath = value => value.replaceAll('\\', '/');
+const includeStagedFile = relative => {
+  const name = posixPath(relative);
+  if (/\.d\.(?:ts|mts|cts)$/u.test(name)) return onNodeModuleFile('/' + name);
+  return !dependencyExclusions.some(pattern => path.matchesGlob(name, pattern));
+};
 const metadata = new Set(['package.json', 'LICENSE', 'LICENSE.md', 'LICENSE.txt', 'COPYING', 'NOTICE', 'THIRD_PARTY_NOTICES.md']);
 const matches = (values, actual) => !Array.isArray(values) || !values.includes(`!${actual}`)
   && (!values.some(value => !value.startsWith('!')) || values.includes(actual));
@@ -59,12 +66,13 @@ export async function stageRuntime({ repository, destination, hostDirectory, bun
       if (nodes.get(target).source !== source) throw new Error(`Conflicting runtime dependency at ${target}`);
       return nodes.get(target);
     }
-    const node = { name, source, target, dependencies: [], physical: name.startsWith('@varin/') || Boolean(manifest.bin) };
+    const node = { name: manifest.name, version: manifest.version, source, target, dependencies: [], physical: name.startsWith('@varin/') || Boolean(manifest.bin) };
     nodes.set(target, node);
-    const matcher = new FileMatcher(source, target, value => value, ['**/*', ...configuration.files.filter(value => value.startsWith('!'))]);
+    const matcher = new FileMatcher(source, target, value => value, ['**/*']);
     const helper = new NodeModuleCopyHelper(matcher, { config: { onNodeModuleFile }, appInfo: { type: 'module' }, getWorkspaceRoot: async () => repository });
     const ignored = ['.o', '.obj', '.pdb', ...excludedExts.split(',').map(ext => `.${ext}`), ...(platform === 'win32' ? [] : ['.dll', '.exe'])];
     let files = await helper.collectNodeModules({ dir: source, name }, ignored, path.relative(destination, target));
+    files = files.filter(file => includeStagedFile(path.relative(destination, path.join(target, path.relative(source, file)))));
     if (name.startsWith('@varin/')) files = files.filter(file => {
       const relative = path.relative(source, file).replaceAll('\\', '/');
       // Workspace packages declare their runtime payload: some own broker entries or schemas
@@ -84,7 +92,10 @@ export async function stageRuntime({ repository, destination, hostDirectory, bun
       if (/\.(?:node|dll|exe|so(?:\.\d+)*|dylib|wasm)$/u.test(relative)) node.physical = true;
     }));
     if (name === '@varin/web') {
-      await fs.cp(hostDirectory, path.join(target, 'server'), { recursive: true });
+      await fs.cp(hostDirectory, path.join(target, 'server'), {
+        recursive: true,
+        filter: (_source, output) => includeStagedFile(path.relative(destination, output)),
+      });
       delete manifest.bin; // Desktop embeds the Host; the separately built Web CLI remains a Web product.
     }
     delete manifest.devDependencies;
@@ -126,11 +137,20 @@ export async function stageRuntime({ repository, destination, hostDirectory, bun
   for (const node of nodes.values()) {
     if (node.physical) physical.add(node.target);
     if (['@varin/script-runtime', '@varin/extension-host', '@varin/extension-builtins', '@varin/protocol',
-      'triviumdb', 'sherpa-onnx-node', '@konbakuyomu/smart-search'].includes(node.name)) unpack(node);
+      'triviumdb', 'sherpa-onnx-node', '@konbakuyomu/smart-search',
+      'exceljs', 'docx', 'pptxgenjs', 'adm-zip'].includes(node.name)) unpack(node);
   }
   // Native package wrappers may themselves import JS helpers from a physical entry.
   for (const node of nodes.values()) if (node.physical && !node.name.startsWith('@varin/')) unpack(node);
   const unpackPatterns = [...physical].map(target => `${path.relative(destination, target).replaceAll('\\', '/')}/**/*`);
-  await fs.writeFile(path.join(destination, 'runtime-layout.json'), JSON.stringify({ schema: 1, role, platform, architecture, unpackPatterns }, null, 2) + '\n');
+  const isUnpacked = target => {
+    for (let directory = target; directory !== modules; directory = path.dirname(directory)) {
+      if (physical.has(directory)) return true;
+    }
+    return false;
+  };
+  const packages = [...nodes.values()].map(node => ({ path: path.relative(destination, node.target).replaceAll('\\', '/'),
+    name: node.name, version: node.version, unpacked: isUnpacked(node.target) })).sort((a, b) => a.path.localeCompare(b.path));
+  await fs.writeFile(path.join(destination, 'runtime-layout.json'), JSON.stringify({ schema: 2, role, platform, architecture, unpackPatterns, packages }, null, 2) + '\n');
   return { directory: destination, unpackPatterns };
 }

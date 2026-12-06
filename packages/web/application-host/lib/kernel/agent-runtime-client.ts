@@ -386,8 +386,10 @@ export class AgentRuntimeClient {
     const scope = await this.prepareExtensionOwner(
       { runId, threadId: run.thread_id, branchId: run.branch_id, source: launch?.selection.source ?? null,
         workFocus: launch?.selection.agent?.workFocus ?? 'general', ...(projectId ? { projectId } : {}),
-        ...(!child && launch?.selection.lazy_work_location && launch.selection.tools.some(tool => tool.name === 'process_spawn')
-          ? { lazyWorkLocation: launch.selection.lazy_work_location } : {}), ...(child ? { fixed: true } : {}) },
+        ...(!child && launch?.selection.lazy_work_location
+          ? { lazyWorkLocation: launch.selection.lazy_work_location,
+              deferredProcessAvailable: launch.selection.tools.some(tool => tool.name === 'process_spawn') }
+          : {}), ...(child ? { fixed: true } : {}) },
       required,
       AbortSignal.any([signal, state.controller.signal]),
     );
@@ -1104,9 +1106,6 @@ export class AgentRuntimeClient {
   }
   botMemoryPolicy(input: import('./protocol.generated.js').BotMemoryPolicyParams): Promise<import('../memory/bot-memory-metadata.js').ConversationMemoryPolicy | null> {
     return this.kernel.agentRuntimeRequest('runtime.bot.memory.policy', input);
-  }
-  botMemorySchedule(input: import('./protocol.generated.js').BotMemoryScheduleParams, signal?: AbortSignal): Promise<import('../memory/bot-memory-metadata.js').MemorySchedule | null> {
-    return this.kernel.agentRuntimeRequest('runtime.bot.memory.schedule', input, signal);
   }
   /** One page of the Bot's activity across all of its sessions, newest first. */
   botActivity(input: import('./protocol.generated.js').BotActivityParams, signal?: AbortSignal): Promise<import('./protocol.generated.js').BotActivityPage> {
@@ -2065,6 +2064,7 @@ export class AgentRuntimeClient {
         const extensionBindings = await this.prepareExtensions(runId, signal);
         await this.reconcileMemory(runId, signal);
         await this.reconcilePlan(runId, signal);
+        // Host resource permission and project registration can change during preparation.
         await this.admitStartingSource(runId, signal);
         const receipt = await this.kernel.agentRuntimeRequest<
           RunStartReceipt,
@@ -2117,6 +2117,7 @@ export class AgentRuntimeClient {
           const extensionBindings = await this.prepareExtensions(runId, signal);
           await this.reconcileMemory(runId, signal);
           await this.reconcilePlan(runId, signal);
+          // The Kernel binds the supplied source. The Host owns current registration and access.
           await this.admitStartingSource(runId, signal);
           const receipt = await this.kernel.agentRuntimeRequest<
             RunStartReceipt,

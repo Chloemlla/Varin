@@ -1440,7 +1440,6 @@ export type KernelMethod =
   | "runtime.bot.activity.read"
   | "runtime.bot.gate.publish"
   | "runtime.bot.memory.policy"
-  | "runtime.bot.memory.schedule"
   | "runtime.bot.thread.create"
   | "runtime.bot.entry.resolve"
   | "runtime.bot.scope.suspend"
@@ -2413,14 +2412,6 @@ export interface BotMemoryPolicyParams {
   imported?: unknown;
 }
 
-export interface BotMemoryScheduleParams {
-  branchId?: string;
-  activityAt?: number;
-  target?: string;
-  completed?: string;
-  reviewedAt?: number;
-}
-
 export interface BotKernelScopeStatus {
   suspension: BotScopeSuspension;
   kernelEpoch: number;
@@ -2932,6 +2923,7 @@ export interface HostToolErrorMarker {
   code: string;
   admission?: boolean;
   message?: string;
+  details?: unknown;
 }
 
 export interface KernelProcessSubscribeParams {
@@ -5221,7 +5213,6 @@ export type KernelMethodParams = {
   "runtime.bot.activity.read": BotActivityParams;
   "runtime.bot.gate.publish": BotExecutionGate;
   "runtime.bot.memory.policy": BotMemoryPolicyParams;
-  "runtime.bot.memory.schedule": BotMemoryScheduleParams;
   "runtime.bot.thread.create": BotThreadCreateParams;
   "runtime.bot.entry.resolve": BotThreadCreateParams;
   "runtime.bot.scope.suspend": BotScopeSuspension;
@@ -6273,15 +6264,6 @@ export type KernelRequest =
       id: string;
       method: "runtime.bot.memory.policy";
       params: BotMemoryPolicyParams;
-      epoch?: string;
-      grantId?: string;
-    }
-  | {
-      v: typeof KERNEL_PROTOCOL_VERSION;
-      kind: "request";
-      id: string;
-      method: "runtime.bot.memory.schedule";
-      params: BotMemoryScheduleParams;
       epoch?: string;
       grantId?: string;
     }
