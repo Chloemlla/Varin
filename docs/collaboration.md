@@ -6,7 +6,7 @@ The lead agent coordinates goals, delegates focused work, and judges overall del
 - Known targets can be dispatched or messaged directly without querying catalogs first.
 - **Roster.** With tool disclosure on, a conversation holding `dispatch` gets its targets as context frozen with the dispatch snapshot. A Bot sees native work focuses, custom Agents and configured external harnesses, since it starts main Agents; other conversations see the available presets with their team descriptions (noting a required work focus) and the external harnesses. With disclosure off, the full discovery JSON is injected instead. [child_capabilities.rs](../kernel/crates/varin-kernel/src/child_capabilities.rs)
 - **What a child sees.** A delegated Agent receives the task, attachments and selected background, and the dispatcher's conversation only with `inheritContext`. A worker child's system prompt states that its final reply returns to the requesting Agent as a report, in place of the user-facing presentation sections; older children keep their frozen sections. [render.ts](../packages/web/application-host/lib/agent-resources/render.ts)
-- **Report delivery.** A delegated Agent's final report is delivered to its requester. If the requester is idle, the first report can start a turn. Other eligible reports already waiting on that branch join the same turn at admission. Reports that arrive during work join the next input boundary. Turn admission checks pauses, pending questions, and Goal constraints. Group-origin reports and reports for cancelled requesters are delivered passively. Use `wait_child` when the current work depends on the report.
+- **Report delivery.** A delegated Agent's final report is delivered to its requester. The conversation shows the Agent as the sender and uses the Bot profile when the recipient is a direct Bot conversation. If the requester is idle, the first report can start a turn. Other eligible reports already waiting on that branch join the same turn at admission. Reports that arrive during work join the next input boundary. Turn admission checks pauses, pending questions, and Goal constraints. Group-origin reports and reports for cancelled requesters are delivered passively. Use `wait_child` when the current work depends on the report.
 - Core entrypoints: [harness-presets.ts](../packages/protocol/src/harness-presets.ts) · [child-profiles.ts](../packages/web/application-host/lib/kernel/child-profiles.ts) · [catalog_delegated.rs](../kernel/crates/varin-runtime/src/catalog_delegated.rs) · [code-exchange.ts](../packages/web/application-host/lib/kernel/code-exchange.ts).
 
 ## Cross-Session Messaging
@@ -25,7 +25,7 @@ The lead agent coordinates goals, delegates focused work, and judges overall del
 
 ## Free Dispatch & Model Selection
 
-- Native `dispatch` accepts `model` (stable channel-config ID from `providers.models`, not raw model name), `thinking`, `inputTypes`, `workFocus` (`general` | `code` | `research` | `office`), `workMode`, and `tools`. Explicit `preset` cannot combine with free `model`/`thinking` overrides.
+- Native `dispatch` accepts `model` (channel configuration ID), `thinking`, `inputTypes`, `workFocus` (`general` | `code` | `research` | `office`) and `workMode`. Use `preset` to select a configured role and its tools. A preset selects its own model and thinking settings.
 - **Delegation model selector** (optional, off by default in Agents settings):
   - When off, omitted model/thinking inherits the parent's full binding.
   - When on, runs asynchronously as the first step of `delegation-model:<executionId>` (after tool ACK, before preparing child source/context) to pick only unspecified fields from enabled local channel configs.
@@ -45,19 +45,20 @@ The lead agent coordinates goals, delegates focused work, and judges overall del
 
 ## File Sources, Isolation & Code Exchange
 
-Without a file source, a default native dispatch delegates source-independent tools. Explicitly selecting a tool that requires files calls for a source or a supported deferred file route.
+Native dispatch starts a Workbench conversation with its own tool directory. The selected Host, deployment policy and member access determine what that conversation can use. Its work focus controls tool disclosure and a preset can narrow its tool list. The frozen dispatch snapshot retains the chosen profile and default work location. The first launch binds the concrete directory and Host tools, including their original extension and MCP owners.
 
 `workMode` is chosen per dispatch (independent of role/model/tools):
 
 | `workMode` | Behavior |
 | --- | --- |
-| `shared` (default) | Shares the selected live/working source directly; edits take effect immediately |
-| `isolated_write` | Forks a Native Workspace (WinFsp/FUSE/macFUSE) with a pinned baseline; changes merge back via code exchange. Fails fast with `workspace_backend_unavailable` if backend is missing — never silently downgrades to `shared` |
-| `read_only` | Strips file/physical mutation tools (explicitly requesting them fails) |
+| `shared` (default) | Works in the selected live working directory; edits take effect immediately |
+| `isolated_write` | Requires a selected project, directory or source Agent. Forks a Native Workspace with a pinned baseline for code exchange |
+| `read_only` | Offers native workspace reads and coordination tools. File mutations, processes, scripts, extension tools and MCP are unavailable. Descendant dispatches inherit this mode |
 
-- **`sourcePath`**: Scopes the child to a subdirectory of the source; handoff preserves parent ↔ child path mapping for merges and recovery.
+- **`sourcePath`** supplies an absolute directory or a path relative to the dispatcher's working directory. A dispatcher with no file source uses the saved Workbench default as its base.
 - **`sourceAgent`**: Captures a running agent's current working state or reuses a finished agent's published revision as the starting point (also supported on continuation via three-way merge).
-- **`dispatch.projectId`**: Resolves the target project's real Host, Source, trust, and workspace MCP at preparation time without borrowing the parent's grants or copying MCP across projects.
+- **`projectId`** chooses the project's directory, its work context and the default navigation placement. A project-bearing organization target can supply the same default. Path access follows Host policy.
+- With no location argument, the child starts at its organization default project, the saved Workbench location or the Host workspace root, in that order. Direct Bot conversations keep their own home directory. A selected or default project and a related Agent's retained file view can supply the project context. Observer project IDs reflect the contexts actually recorded on the conversation's Runs.
 - **Bidirectional code exchange**:
   - `submit_code({ target?, files?, afterCurrent? })` pushes changes (default: direct parent); `update({ source?, files?, afterCurrent? })` pulls changes.
   - Same writable source returns `status: shared_source, effect: none`.

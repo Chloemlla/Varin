@@ -26,23 +26,6 @@ pub(super) fn execute(
             let id = lock()?.admit_model_text(&p, body).map_err(domain)?;
             Ok(json!({"requestId":id}))
         }
-        "runtime.model_text.read" => {
-            let p: ModelTextReadParams = serde_json::from_value(params)?;
-            let read = lock()?.capture_model_text(&p.request_id);
-            match read {
-                Ok(read) => Ok(serde_json::to_value(read.load().map_err(domain)?)?),
-                Err(varin_runtime::RuntimeError::NotFound(_)) if p.allow_missing => Ok(Value::Null),
-                Err(error) => Err(domain(error)),
-            }
-        }
-        "runtime.model_text.status" => {
-            let p: ModelTextReadParams = serde_json::from_value(params)?;
-            match lock()?.model_text_status(&p.request_id) {
-                Ok(status) => Ok(serde_json::to_value(status)?),
-                Err(varin_runtime::RuntimeError::NotFound(_)) if p.allow_missing => Ok(Value::Null),
-                Err(error) => Err(domain(error)),
-            }
-        }
         "runtime.model_text.cancel" => {
             let p: ModelTextReadParams = serde_json::from_value(params)?;
             lock()?.cancel_model_text(&p.request_id).map_err(domain)?;
@@ -82,11 +65,13 @@ mod tests {
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let view = execute(
-                runtime.clone(),
+            let mut reader = runtime.catalog().lock().unwrap().read_view().unwrap();
+            let view = super::super::catalog_reads::read_snapshot(
+                &mut reader,
+                &Arc::downgrade(&runtime),
                 "runtime.model_text.read",
                 json!({"requestId":"model-text:original"}),
-                &cancelled,
+                &Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
             if view["inference"]["phase"] == "terminal" {

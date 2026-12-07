@@ -25,27 +25,48 @@ and live operations before releasing the Catalog.
 - **Context & usage**: Context window occupancy (`usage_update`, Codex window usage, Claude/Pi reports) displays when reported, marked as last-recorded on history reopen. Billing usage stays separate from window occupancy.
 - **Manual compaction**: A Codex conversation can start compaction from the composer command menu. The control has its own receipt and progress comes from the native compaction item and its final turn.
 - **Goals**: The Codex goal command reads the native objective, status, and token budget. Setting and clearing use separate operation receipts.
+- **Sign-in**: The settings detail shows a verified live connection or an observed authentication requirement for that executable on the selected execution Host. Without either observation, it shows an unverified state and the program's sign-in instructions. The settings panel leaves the program's session lifecycle independent.
 
-## Continue or Copy a Native Session
+## Reading and Working in an External Conversation
 
-Use **Continue an existing session** in the composer Agent picker or Agent
-configuration menu. The browser lists Codex, Claude Code, and Pi sessions on the
-selected execution Host and loads a history page when you select one. ACP Agents
-publish session listing, preview, and continuation capabilities independently.
+- **Attention**: A completed turn with a visible reply, a failed or interrupted turn, and a pending approval or question can send notifications through the selected Host's normal notification channels. Delegated sessions notify when they need an answer. Notifications use fixed text and open the original conversation. Moving to the latest visible output acknowledges the activity shown in the sidebar.
+- **Tools and approvals**: Live items and original history share read, search, file edit, terminal and result components. An approval includes the available diff, command or URL. File summaries use the confirmed changes reported by the Agent. An overwrite with an unknown before-image carries partial line counts.
+- **Long conversations**: Use the turn navigator on wide layouts and load older history from the top of the conversation. The timeline virtualizes loaded rows. A reply can be copied, quoted into the draft, or brought into a new conversation with a reference to its source. Native forks depend on the original Agent's capabilities.
+- **Commands**: `/export` streams Markdown or JSON for this conversation, optionally including tools and original attachments. `/contact` sends to an existing session. `/handoff` sends selected context to a native or external Agent, and `/bot` uses the existing Bot handoff. `/remember` saves to personalization, shared memory, or an available Bot's memory. `/schedule` sets up a one-time follow-up or event arrangement for this conversation under a selected Bot with an available session.
+
+## Scan, Continue, or Copy Native Sessions
+
+Open **Scan external conversations** in the sidebar's new-conversation menu or in
+External Agents settings. **Continue an existing session** in the composer and
+the action on an individual Agent's settings page open the same view with that
+Agent selected. Choose an execution device, then filter by Agent, date, or search.
+Scanning reports progress for each Agent and can be cancelled. Results are
+grouped by working directory and show the matching Varin project where one exists.
+
 Codex reads through App Server, Claude Code uses the Agent SDK history API, and
-Pi indexes the recorded active branch using entry IDs and byte offsets. Pi
-loads message bodies for the requested page and verifies that the file stayed
-unchanged during the read. Browsing uses the directories granted on the
-selected device.
+Pi reads its configured JSONL session directory. Pi indexes the recorded active
+branch with entry IDs and byte offsets. It loads bodies for the requested page
+and verifies that the file stayed unchanged during the read. ACP Agents publish
+listing, preview, and continuation capabilities independently. A standard local
+OpenCode 1.18.9 installation uses its SQLite session index for discovery and ACP
+for history and continuation. Other OpenCode versions, custom stores, and
+managed remote OpenCode use ACP listing. Remote readers run on the selected
+device and apply the directories granted on that device. Sessions without
+continuation support are counted per Agent.
 
 Continuing a session retains the original native thread ID and work directory.
-The Catalog atomically registers the product conversation and its first history
-page. The same user opening the same native session again gets the existing
-product conversation. History on another execution Host has a separate
-identity even when the native ID and directory strings match. Older pages are
-available from the conversation's history control.
+Select several rows and choose **Add selected** to place them in their projects
+using their native titles. Each row has its own result and retry key. Batch add
+loads the first history page for each session and leaves conversations idle.
+Selecting a joined session opens its existing Varin conversation. Selecting an
+unjoined session opens a preview, where **Continue** adds and opens it.
+Previously deleted sessions require confirmation before creating a new Varin
+conversation. Deleting a Varin entry leaves the original native session with
+its Agent. History on another execution Host has a separate identity even when
+the native ID and directory strings match. Older pages are available from the
+conversation's history control.
 
-When an idle Codex or Claude Code conversation is reopened, Varin reads
+Scanning is manual. When an idle Codex or Claude Code conversation is reopened, Varin reads
 forward from the last known native turn without keeping a prompt connection
 open. Reconnecting for execution uses the same history reconciliation. Codex
 can settle an interrupted turn when its original native

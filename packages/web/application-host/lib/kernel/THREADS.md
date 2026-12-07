@@ -27,6 +27,10 @@ unbounded delivery buffers; lagging cursors replay from Catalog. Disconnect neve
 Run/Operation cancellation returns actual cancellation/effect state, not fabricated executor completion.
 The full ownership and transport boundaries live in [Host adapters](DOCUMENTATION.md).
 
+The Host registers its event cursor before startup recovery. The kernel returns eligible launches and individual read failures, and the Host starts or settles each result independently. Delegated execution recovery and unaccepted dependency discovery also report failures with the original identity. The read pool and actor fallback use the same snapshot dispatcher.
+
+Thread summaries carry the Catalog's `kind`. The UI issues one conversation deletion, and the kernel marks and cancels the native tree. The collaboration loop can still release original handoffs after tombstoning. The execution gate applies to starts. A script environment that remains open after a successful Run can execute cells in a later Run in the same live conversation branch. Closing it uses the original environment owner.
+
 The product workbench and default main conversation use this native path. The projection controller
 reconstructs durable history, queue and Operation facts while keeping transient progress separate.
 Host/Thread/branch changes fence stale asynchronous results. The multiline composer, skills, editor
@@ -353,13 +357,20 @@ preparations may share the same resolution, but each Operation owns its
 individual grant and release.
 `work_location_switch` remains an explicit next-Run live workspace change.
 
-An ordinary native child dispatch with explicitly selected file tools and a
-shared or read-only work mode can borrow the original recorded dormant
-default. It uses a child-specific tool schema, has no location selector, and
-cannot discover devices, switch location, transfer files, or acquire command
-execution from that descriptor. Both the Catalog and Host check the original
-dispatch and recorded launch before binding. Child continuations and explicit
-project/fixed/native selections keep their existing behavior.
+A native model dispatch can borrow the parent's recorded dormant default
+when no project or other source is selected. Omitting the tool list includes the
+available file tools. Shared is the default work mode, and read-only omits file
+mutations. The child-specific tools have no location selector and the recorded
+default grants no command execution. The Catalog and Host check the original
+dispatch and launch before binding each operation. A project dispatch uses the
+project's concrete source declarations, even when the parent used a dormant router.
+
+`work_location_transfer` takes two directory references from
+`work_locations`, with a relative path on each end. Resolve a device and an
+absolute directory with `work_locations({ device, path })` to get its location
+reference. Rejection during argument, reference or source preparation records a
+failed operation with no effect. A failure after handoff uses the transfer
+owner's receipt and keeps an unknown effect when the result is unavailable.
 
 The bundled script evaluator can also open an environment on an admitted
 ordinary Run's dormant local default. It first resolves the original saved

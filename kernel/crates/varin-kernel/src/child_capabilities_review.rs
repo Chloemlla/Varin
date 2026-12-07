@@ -1,5 +1,10 @@
 use super::*;
 use varin_runtime::execution::*;
+fn frozen_directory() -> Vec<ToolSchema> {
+    let mut directory = schemas();
+    *directory.iter_mut().find(|tool| tool.name == "dispatch").unwrap() = crate::collaboration::frozen_dispatch_v12();
+    directory
+}
 fn with_disclosure(mut tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
     tools.extend(varin_runtime::tool_disclosure::schemas());
     tools
@@ -8,7 +13,7 @@ fn with_disclosure(mut tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
 #[test]
 fn bot_default_delegation_excludes_main_only_tools_and_still_resolves() {
     let read=schemas().into_iter().find(|schema|schema.name=="file_read").unwrap();
-    let dispatch=schemas().into_iter().find(|schema|schema.name=="dispatch").unwrap();
+    let dispatch=crate::collaboration::frozen_dispatch_v12();
     let wait=schemas().into_iter().find(|schema|schema.name=="wait_child").unwrap();
     let fixture=fixture::Fixture::new_extended_parent_with_schemas(read.clone(),dispatch,wait);
     let mut selection=fixture.db.capture_child_dispatch_invocation(&fixture.context).unwrap().load().unwrap();
@@ -93,7 +98,7 @@ fn available_metadata_is_the_actual_native_directory_and_classifies_real_source_
 
 #[test]
 fn explicit_normal_narrowing_keeps_frozen_extensions_and_checks_exact_owning_schema() {
-    let available = schemas();
+    let available = frozen_directory();
     let read = available
         .iter()
         .find(|tool| tool.name == "file_read")
@@ -228,7 +233,7 @@ fn binding_hook_freezes_model_visible_configuration_without_changing_tool_schema
             if source == "child_dispatch_configuration" => Some(text),
         _ => None,
     }).expect("expected visible selection");
-    assert!(text.contains("allowed_delegation"));
+    assert!(text.contains("independent Workbench conversation"));
     assert!(text.contains("fixture-catalog"));
     assert!(!text.contains("credential-ref"));
     assert!(!text.contains("credential-owner"));
@@ -248,7 +253,7 @@ fn binding_hook_freezes_model_visible_configuration_without_changing_tool_schema
 
 #[test]
 fn normal_child_inherits_actual_parent_note_and_plan_declarations() {
-    let native = schemas();
+    let native = frozen_directory();
     let get = |name: &str| {
         native
             .iter()
@@ -299,7 +304,7 @@ fn shipped_defaults_resolve_actual_declarations_with_their_required_sources() {
     use varin_runtime::catalog::dispatch::{
         ChildModelSource, ChildPreset, ChildPresetDefault, ChildWorkMode,
     };
-    let directory = schemas();
+    let directory = frozen_directory();
     let metadata = descriptors();
     let get = |name: &str| {
         directory
@@ -417,7 +422,7 @@ fn absent_source_defaults_derive_from_frozen_declarations_but_explicit_domain_to
     use varin_runtime::catalog::dispatch::{
         ChildModelSource, ChildPreset, ChildPresetDefault, ChildPresetToolsSource, ChildWorkMode,
     };
-    let native = schemas();
+    let native = frozen_directory();
     let get = |name: &str| {
         native
             .iter()
@@ -576,7 +581,7 @@ fn unavailable_quick_retrieval_is_absent_from_the_request_and_legacy_dispatch_gu
     assert!(binding.tools.iter().all(|tool| !varin_runtime::tool_disclosure::is_quick_retrieval_tool(&tool.name)));
     assert!(binding.direct_tools.iter().flatten().all(|name| !varin_runtime::tool_disclosure::is_quick_retrieval_tool(name)));
     let selected = hook.catalog.lock().unwrap().capture_child_dispatch(binding.child_dispatch.as_ref().unwrap()).load().unwrap();
-    assert!(!discovery(&selected).to_string().contains("code_retrieval"));
+    assert!(!discovery(&selected, false).to_string().contains("code_retrieval"));
     assert!(!serde_json::to_string(&context).unwrap().contains("retrieval_control"));
     drop(selected);
     drop(hook);
@@ -619,10 +624,10 @@ fn durable_tree_cancel_reaches_original_binding_token_before_physical_notificati
 }
 
 #[test]
-fn lazy_file_child_admission_is_explicit_and_belongs_to_its_original_dispatch() {
+fn lazy_file_child_admission_uses_the_resolved_mode_and_belongs_to_its_original_dispatch() {
     use varin_runtime::catalog::dispatch::ChildWorkMode;
     use varin_runtime::catalog::launches::{LazyWorkLocation, SourceResourceOwner};
-    let native = schemas();
+    let native = frozen_directory();
     let get = |name: &str| native.iter().find(|t| t.name == name).unwrap().clone();
     let location = LazyWorkLocation { resource_owner: SourceResourceOwner::Local,
         path: "/remembered".into(), workspace_id: None };
@@ -638,8 +643,9 @@ fn lazy_file_child_admission_is_explicit_and_belongs_to_its_original_dispatch() 
     assert_eq!(frozen.resolve(&f.input).unwrap().lazy_work_location.as_ref(), Some(&location));
 
     let mut unselected = f.input.clone();
+    unselected.tools = None;
     unselected.work_mode = None;
-    assert!(frozen.resolve(&unselected).unwrap().lazy_work_location.is_none());
+    assert_eq!(frozen.resolve(&unselected).unwrap().lazy_work_location.as_ref(), Some(&location));
     unselected.work_mode = Some(ChildWorkMode::IsolatedWrite);
     assert!(frozen.resolve(&unselected).unwrap().lazy_work_location.is_none());
 

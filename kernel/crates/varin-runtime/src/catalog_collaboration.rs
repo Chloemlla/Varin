@@ -557,8 +557,15 @@ impl Catalog {
                 "dispatch origin has different input or source".into(),
             ));
         }
-        let project_id = prepared.project.as_ref().map(|p|p.id.clone())
-            .or(if user_dispatch { None } else { self.run_project_id(origin.run_id())? });
+        let project_id = if let Some(project) = &prepared.project {
+            Some(project.id.clone())
+        } else if let Some(handoff) = handoff.as_ref().filter(|_| prepared.workbench) {
+            self.run_project_id(handoff.source_run_id.as_deref().unwrap_or_else(|| origin.run_id()))?
+        } else if !user_dispatch && !prepared.workbench {
+            self.run_project_id(origin.run_id())?
+        } else {
+            None
+        };
         let tx = self.db.transaction()?;
         let run: Run = record(&tx, "runs", origin.run_id())?;
         let (mut op, admitted) = match origin {
@@ -579,7 +586,9 @@ impl Catalog {
             }
         };
         let parent: launch_content::LaunchMetadata = record(&tx, "run_launches", &run.id)?;
-        if !user_dispatch && prepared.project.is_none(){super::dispatch::validate_agent_source(&tx,&run,prepared.source_agent.as_deref(),handoff.as_ref(),op.resource_source.as_ref())?;}
+        if !user_dispatch && prepared.project.is_none() && (!prepared.workbench || prepared.source_agent.is_some() || handoff.is_some()) {
+            super::dispatch::validate_agent_source(&tx,&run,prepared.source_agent.as_deref(),handoff.as_ref(),op.resource_source.as_ref())?;
+        }
         if parent.selection.tool_schema_generation != child_launch.tool_schema_generation
             || parent.selection.tools_ref != prepared.parent_tools_ref
         {
@@ -589,7 +598,9 @@ impl Catalog {
         }
         let child_thread_id = format!("thread:child:{}", op.id);
         let child_branch_id = format!("branch:child:{}", op.id);
-        super::threads::insert(&tx, &child_thread_id, &child_branch_id, "child", None)?;
+        let kind = if prepared.internal_retrieval { identity::ThreadKind::CodeRetrieval } else { identity::ThreadKind::Child };
+        super::threads::insert(&tx, &child_thread_id, &child_branch_id, kind,
+            super::bot::thread_owner(&tx, &run.thread_id)?.into_bot())?;
         super::principals::assign_new(&tx, &child_thread_id, run.principal_id.as_deref())?;
         if !prepared.internal_retrieval {
             super::organization::admit_dispatch(&tx,run.principal_id.as_deref(),&super::organization::ConversationRef::Native{id:child_thread_id.clone()},prepared.organization.as_ref(),prepared.organization_project_id.as_deref(),&super::organization::ConversationRef::Native{id:run.thread_id.clone()},&format!("child:{}",op.id))?;
@@ -701,6 +712,9 @@ impl Catalog {
         op.revision += 1;
         put(&tx, "operations", &op.id, &op)?;
         super::background::retain_reference_ids(&tx, &prepared.background_reference_ids, &child.execution_id)?;
+        if !prepared.background_reference_ids.is_empty() {
+            super::model_references::publish_holder_scope(&tx, &child.execution_id, &child.child_thread_id)?;
+        }
         if let child_content::ChildAdmissionOrigin::User(user) = origin {
             super::user_dispatch::publish_receipt(&tx, user, &child, accepted_at_ms)?;
         } else { super::goals::bind_child(&tx, &op.id, &run.id)?; }
@@ -940,6 +954,7 @@ impl Catalog {
             expected_checkpoint: checkpoint.clone(),
             child,
             source,
+            workbench_directory: None,
             proposal,
             basis,
             resources: None,
@@ -1006,6 +1021,15 @@ impl Catalog {
         }
         Ok(Some(self.execution_task(&execution.execution_id)?))
     }
+
+    pub fn child_profile(&self, operation_id: &str) -> Result<super::dispatch::ChildSelectedProfile> {
+        let relation = delegated::relation(&self.db, operation_id)?;
+        Ok(serde_json::from_value(self.content.load(&relation.selected_profile_ref)?)?)
+    }
+
+    pub fn child_profile_for_run(&self, run_id: &str) -> Result<Option<super::dispatch::ChildSelectedProfile>> {
+        self.delegated_execution_for_run(run_id)?.map(|execution| self.child_profile(&execution.child_operation_id)).transpose()
+    }
 }
 pub(super) fn validate_lazy_dispatch(
     db: &Connection,
@@ -1054,6 +1078,7 @@ pub struct ChildPreparation {
     expected_checkpoint: Option<String>,
     child: ChildTask,
     source: Option<launches::SourceSelection>,
+    workbench_directory: Option<(Vec<crate::execution::ToolSchema>, Option<launches::LazyWorkLocation>)>,
     proposal: context::ContextProposal,
     basis: personalization::PersonalizationBasis,
     resources: Option<resources::ContextResources>,
@@ -1069,6 +1094,14 @@ pub struct PreparedChild {
     receipt: Option<Receipt>,
 }
 impl ChildPreparation {
+    pub fn with_workbench_directory(
+        mut self,
+        tools: Vec<crate::execution::ToolSchema>,
+        lazy: Option<launches::LazyWorkLocation>,
+    ) -> Self {
+        self.workbench_directory = Some((tools, lazy));
+        self
+    }
     pub fn with_input_preparation(
         mut self,
         input: Option<resources::InputResourcePreparation>,
@@ -1095,6 +1128,7 @@ impl ChildPreparation {
             expected_checkpoint,
             child,
             source,
+            workbench_directory,
             proposal,
             basis,
             mut resources,
@@ -1212,7 +1246,24 @@ impl ChildPreparation {
         };
         let configuration = content.load(&child.configuration_ref)?;
         let mut launch = child.launch.load_child_intent(&content)?;
+        let profile: super::dispatch::ChildSelectedProfile = serde_json::from_value(content.load(&child.selected_profile_ref)?)?;
         launch.source = source;
+        if let Some((tools, lazy)) = workbench_directory {
+            let workbench = profile.workbench.as_ref()
+                .ok_or_else(|| RuntimeError::Invalid("Workbench tools require a Workbench dispatch".into()))?;
+            if lazy.as_ref().is_some_and(|location| {
+                workbench.default_location.as_ref().is_none_or(|default| {
+                    location.resource_owner != default.resource_owner || location.path != default.path
+                        || location.workspace_id != default.workspace_id || default.selection.is_some()
+                })
+            }) {
+                return Err(RuntimeError::Conflict("Workbench work location differs from the accepted dispatch".into()));
+            }
+            launch.lazy_work_location = lazy;
+            launch.tools = tools;
+            launch.mcp_binding = None;
+            launch.extension_bindings.clear();
+        }
         let operation_id = child.execution_id;
         let source_fact = if let Some(delegated::ChildSourceBasis::Refreshed { incoming, root, .. }) = &execution.source_basis {
             let provenance = match &execution.source { Some(ChildSource::Ready { provenance_ref, .. }) => content.load(provenance_ref)?, _ => Value::Null };
@@ -1278,6 +1329,7 @@ impl ChildPreparation {
             content,
             publication,
         })?;
+        submission.workbench_child = profile.workbench.is_some();
         if let Some(fact) = source_fact { submission.environment.push(fact); }
         Ok(PreparedChild {
             operation_id,
@@ -1589,48 +1641,56 @@ struct UnacceptedChildDependencyRead {
 /// Short original identities are captured under Catalog; body reads and delegation resolution
 /// run on a worker after releasing its shared lock, just like child admission.
 pub struct UnacceptedChildDependenciesRead {
-    user_dispatches: Vec<(UnacceptedChildDependencies, Value)>,
-    dispatches: Vec<UnacceptedChildDependencyRead>,
+    rows: Vec<(String, Result<UnacceptedChildDependency>)>,
     content: crate::content::ContentStore,
     _publication: crate::content::ContentPublication,
 }
+enum UnacceptedChildDependency {
+    User(UnacceptedChildDependencies, Value),
+    Tool(UnacceptedChildDependencyRead),
+}
 impl UnacceptedChildDependenciesRead {
     pub fn load(self) -> Result<Vec<UnacceptedChildDependencies>> {
-        let mut pending = Vec::new();
-        for (mut dependencies, reference) in self.user_dispatches {
-            let binding: Option<launches::HostToolBinding> = serde_json::from_value(self.content.load(&reference)?)?;
-            dependencies.mcp_binding = binding.filter(|binding| binding.provenance.servers.values().any(|server| matches!(server.owner.resource_owner, launches::SourceResourceOwner::ManagedHost { .. })));
-            if dependencies.mcp_binding.is_some() { pending.push(dependencies); }
-        }
-        for read in self.dispatches {
-            let selected = read.dispatch.load()?;
-            let call = read.call.load(&self.content)?;
-            let input=DispatchInput::from_tool_call(&call.name,&call.arguments)?;
-            let resolved = selected.resolve(&input)?;
-            let mut dependencies = read.dependencies;
-            dependencies.source_pin = selected
-                .frozen
-                .source
-                .filter(|_|input.project_id.is_none())
-                .map(|source| UnacceptedChildSourcePin {
-                    source,
-                    pin_id: format!("child-pin:{}", dependencies.operation_id),
-                });
-            // Local MCP leases disappear with their process. Managed retains are durable on
-            // their exact original Source owners, even for live/materialized file selections.
-            dependencies.mcp_binding = resolved.mcp_binding.filter(|binding| {
-                binding.provenance.servers.values().any(|server| {
-                    matches!(
-                        server.owner.resource_owner,
-                        launches::SourceResourceOwner::ManagedHost { .. }
-                    )
-                })
-            });
-            if dependencies.source_pin.is_some() || dependencies.mcp_binding.is_some() {
-                pending.push(dependencies);
+        self.load_rows().into_iter().map(|(_, row)| row).collect()
+    }
+
+    pub fn load_rows(self) -> Vec<(String, Result<UnacceptedChildDependencies>)> {
+        self.rows.into_iter().filter_map(|(id, row)| {
+            let result = row.and_then(|read| read.load(&self.content));
+            match result {
+                Ok(None) => None,
+                Ok(Some(row)) => Some((id, Ok(row))),
+                Err(error) => Some((id, Err(error))),
             }
-        }
-        Ok(pending)
+        }).collect()
+    }
+}
+impl UnacceptedChildDependency {
+    fn load(self, content: &crate::content::ContentStore) -> Result<Option<UnacceptedChildDependencies>> {
+        let managed = |binding: &launches::HostToolBinding| binding.provenance.servers.values().any(|server|
+            matches!(server.owner.resource_owner, launches::SourceResourceOwner::ManagedHost { .. }));
+        let dependencies = match self {
+            Self::User(mut dependencies, reference) => {
+                let binding: Option<launches::HostToolBinding> = serde_json::from_value(content.load(&reference)?)?;
+                dependencies.mcp_binding = binding.filter(managed);
+                dependencies
+            }
+            Self::Tool(read) => {
+                let selected = read.dispatch.load()?;
+                let call = read.call.load(content)?;
+                let input = DispatchInput::from_tool_call(&call.name, &call.arguments)?;
+                let resolved = selected.resolve(&input)?;
+                let mut dependencies = read.dependencies;
+                dependencies.source_pin = selected.frozen.source.filter(|_| input.project_id.is_none())
+                    .map(|source| UnacceptedChildSourcePin {
+                        source,
+                        pin_id: format!("child-pin:{}", dependencies.operation_id),
+                    });
+                dependencies.mcp_binding = resolved.mcp_binding.filter(managed);
+                dependencies
+            }
+        };
+        Ok((dependencies.source_pin.is_some() || dependencies.mcp_binding.is_some()).then_some(dependencies))
     }
 }
 fn unaccepted_child_dependency_owner(db: &Connection, op: &Operation) -> Result<bool> {
@@ -1669,69 +1729,60 @@ impl Catalog {
     pub fn capture_selected_unaccepted_child_dependencies(
         &self, operation_ids: Option<&[String]>,
     ) -> Result<UnacceptedChildDependenciesRead> {
-        let mut dispatches = Vec::new();
-        let mut user_dispatches = Vec::new();
         let selected = operation_ids.map(serde_json::to_string).transpose()?;
         let candidates = if selected.is_some() {
             "json_each(?1) ids CROSS JOIN operations o ON o.id=ids.value"
         } else {
             "operations o INDEXED BY child_cleanup_candidates"
         };
-        let mut query = self.db.prepare_cached(&format!("SELECT o.body FROM {candidates}
+        let mut query = self.db.prepare_cached(&format!("SELECT o.id,o.body FROM {candidates}
             WHERE {CLEANUP_CANDIDATE}
             AND NOT EXISTS(SELECT 1 FROM child_tasks WHERE id=o.id)
             AND NOT EXISTS(SELECT 1 FROM external_children WHERE id=o.id)
             AND NOT EXISTS(SELECT 1 FROM events WHERE subject=o.id AND kind='child.dependencies_released')"))?;
-        let rows = query.query_map(rusqlite::params_from_iter(selected.iter()), |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let op: Operation = serde_json::from_str(&row?)?;
-            if op.executor.as_deref() == Some("user_dispatch") {
-                if op.intent["kind"] != "user_child_dispatch_v1" || op.intent["actor"] != json!({"kind":"user"}) || op.execution_owner != Some(ExecutorOwner::Kernel) {
-                    return Err(RuntimeError::Conflict("User handoff cleanup provenance changed".into()));
-                }
-                let reference = op.intent.get("dependenciesRef").filter(|v|v.is_object()).cloned()
-                    .ok_or_else(||RuntimeError::Invalid("User handoff cleanup binding missing".into()))?;
-                let run = self.run(&op.run_id)?;
-                user_dispatches.push((UnacceptedChildDependencies {
-                    parent_run_id: run.id, parent_thread_id: run.thread_id,
-                    operation_id: op.id, execution_owner: ExecutorOwner::Kernel,
-                    execution_epoch: op.epoch, source_pin: None, mcp_binding: None,
-                }, reference));
-                continue;
-            }
-            let intent = tool_content::ToolIntent::from_operation(&op)?;
-            if !matches!(intent.call().name.as_str(),DISPATCH_TOOL|"code_retrieval") {
-                return Err(RuntimeError::Conflict(
-                    "dispatch cleanup invocation changed".into(),
-                ));
-            }
-            let run = self.run(&op.run_id)?;
-            let context = ToolExecutionContext {
-                run_id: run.id.clone(),
-                operation_id: op.id.clone(),
-                origin: intent.origin().clone(),
-            };
-            let dispatch = self.capture_child_dispatch_invocation(&context)?;
-            dispatches.push(UnacceptedChildDependencyRead {
-                dependencies: UnacceptedChildDependencies {
-                    parent_run_id: run.id,
-                    parent_thread_id: run.thread_id,
-                    operation_id: op.id,
-                    execution_owner: op.execution_owner.expect("captured execution owner"),
-                    execution_epoch: op.epoch,
-                    source_pin: None,
-                    mcp_binding: None,
-                },
-                call: intent.call().clone(),
-                dispatch,
-            });
-        }
+        let rows = query.query_map(rusqlite::params_from_iter(selected.iter()), |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        let rows = rows.map(|row| {
+            let (id, raw) = row?;
+            Ok((id, self.capture_unaccepted_child_dependency(&raw)))
+        }).collect::<Result<Vec<_>>>()?;
         Ok(UnacceptedChildDependenciesRead {
-            user_dispatches,
-            dispatches,
+            rows,
             content: self.content.clone(),
             _publication: self.content.begin_publication(),
         })
+    }
+
+    fn capture_unaccepted_child_dependency(&self, raw: &str) -> Result<UnacceptedChildDependency> {
+        let op: Operation = serde_json::from_str(raw)?;
+        let run = self.run(&op.run_id)?;
+        let dependencies = UnacceptedChildDependencies {
+            parent_run_id: run.id, parent_thread_id: run.thread_id,
+            operation_id: op.id.clone(), execution_owner: op.execution_owner.clone()
+                .ok_or_else(|| RuntimeError::Invalid("Dispatch cleanup owner missing".into()))?,
+            execution_epoch: op.epoch, source_pin: None, mcp_binding: None,
+        };
+        if op.executor.as_deref() == Some("user_dispatch") {
+            if op.intent["kind"] != "user_child_dispatch_v1" || op.intent["actor"] != json!({"kind":"user"})
+                || dependencies.execution_owner != ExecutorOwner::Kernel {
+                return Err(RuntimeError::Conflict("User handoff cleanup provenance changed".into()));
+            }
+            let reference = op.intent.get("dependenciesRef").filter(|v|v.is_object()).cloned()
+                .ok_or_else(||RuntimeError::Invalid("User handoff cleanup binding missing".into()))?;
+            return Ok(UnacceptedChildDependency::User(dependencies, reference));
+        }
+        let intent = tool_content::ToolIntent::from_operation(&op)?;
+        if !matches!(intent.call().name.as_str(), DISPATCH_TOOL | "code_retrieval") {
+            return Err(RuntimeError::Conflict("dispatch cleanup invocation changed".into()));
+        }
+        let context = ToolExecutionContext {
+            run_id: dependencies.parent_run_id.clone(),
+            operation_id: dependencies.operation_id.clone(),
+            origin: intent.origin().clone(),
+        };
+        let dispatch = self.capture_child_dispatch_invocation(&context)?;
+        Ok(UnacceptedChildDependency::Tool(UnacceptedChildDependencyRead {
+            dependencies, call: intent.call().clone(), dispatch,
+        }))
     }
     /// The caller acknowledges only after all original file and managed MCP releases complete.
     /// This short commit rechecks ownership without decoding immutable input/binding bodies.
@@ -1786,7 +1837,10 @@ pub struct PreparedChildSource {
 impl ChildSourcePreparation {
     pub fn load(self) -> Result<PreparedChildSource> {
         if let Some(ChildSource::Project{project,..})=self.execution.source.clone() {
-            return self.load_project(project);
+            return self.load_workspace(Some(&project.resource_owner));
+        }
+        if matches!(self.execution.source, Some(ChildSource::Absent)) {
+            return self.load_workspace(None);
         }
         let pin=self.pin.ok_or_else(||RuntimeError::Invalid("Prepared source pin is missing".into()))?;
         let provenance=self.provenance.ok_or_else(||RuntimeError::Invalid("Prepared source provenance is missing".into()))?;
@@ -1886,10 +1940,13 @@ impl ChildSourcePreparation {
     }
 }
 impl ChildSourcePreparation {
-    fn load_project(self,project:super::dispatch::ChildProjectSource)->Result<PreparedChildSource> {
+    fn load_workspace(self, owner: Option<&launches::SourceResourceOwner>)->Result<PreparedChildSource> {
         self.selection.validate()?;
-        if self.selection.resource_owner!=project.resource_owner {return Err(RuntimeError::Conflict("Project source Host changed".into()));}
+        if owner.is_some_and(|owner| owner != &self.selection.resource_owner) {return Err(RuntimeError::Conflict("Project source Host changed".into()));}
         let profile:super::dispatch::ChildSelectedProfile=serde_json::from_value(self.content.load(&self.profile_ref)?)?;
+        if owner.is_none() && profile.workbench.is_none() {
+            return Err(RuntimeError::Invalid("Only a Workbench dispatch can prepare an independent directory".into()));
+        }
         let source=if profile.work_mode==super::dispatch::ChildWorkMode::IsolatedWrite {
             let pin=self.pin.ok_or_else(||RuntimeError::Invalid("Independent project source requires its original pin".into()))?;
             pin.source.validate()?;
@@ -1901,7 +1958,9 @@ impl ChildSourcePreparation {
             let provenance=self.provenance.ok_or_else(||RuntimeError::Invalid("Project source provenance is missing".into()))?;
             ChildSource::Ready{handoff:None,pin,selection:self.selection,provenance_ref:self.content.save(&serde_json::to_value(provenance)?)?}
         } else {
-            if !matches!(self.selection.mode,SourceMode::LiveRoot|SourceMode::NativeWorkspace) || self.pin.is_some() {
+            let fixed_read = profile.workbench.is_some() && profile.work_mode == super::dispatch::ChildWorkMode::ReadOnly
+                && self.selection.mode == SourceMode::FixedBranch;
+            if !(matches!(self.selection.mode,SourceMode::LiveRoot|SourceMode::NativeWorkspace) || fixed_read) || self.pin.is_some() {
                 return Err(RuntimeError::Conflict("Shared project source must refer to its actual live workspace".into()));
             }
             ChildSource::Shared{handoff:None,selection:self.selection}
@@ -1932,7 +1991,7 @@ impl Catalog {
     }
     pub fn prepare_project_child_source(&self,execution_id:&str,pin:Option<ChildSourcePin>,selection:launches::SourceSelection,provenance:Option<ChildSourceProvenance>)->Result<ChildSourcePreparation> {
         let execution=self.delegated_execution(execution_id)?;
-        if !matches!(execution.source,Some(ChildSource::Project{..})) {
+        if !matches!(execution.source,Some(ChildSource::Project{..}|ChildSource::Absent)) {
             return self.prepare_child_source(execution_id,pin.ok_or_else(||RuntimeError::Invalid("Prepared source pin is missing".into()))?,selection,
                 provenance.ok_or_else(||RuntimeError::Invalid("Prepared source provenance is missing".into()))?);
         }
@@ -1958,6 +2017,15 @@ impl Catalog {
             return Err(RuntimeError::Conflict(
                 "delegated source preparation was cancelled or superseded".into(),
             ));
+        }
+        if matches!(execution.source, Some(ChildSource::Absent)) {
+            let relation = delegated::relation(&self.db, &execution.child_operation_id)?;
+            let profile: super::dispatch::ChildSelectedProfile = serde_json::from_value(self.content.load(&relation.selected_profile_ref)?)?;
+            execution.code_result = match profile.work_mode {
+                super::dispatch::ChildWorkMode::Shared => ChildCodeResult::SharedSource,
+                super::dispatch::ChildWorkMode::ReadOnly => ChildCodeResult::NoChanges,
+                super::dispatch::ChildWorkMode::IsolatedWrite => ChildCodeResult::Pending,
+            };
         }
         execution.source = Some(prepared.source);
         execution.revision += 1;
@@ -2047,15 +2115,12 @@ impl Catalog {
         self.require_child_writers_stopped(bindings)?;
         let mut child = self.execution_task(operation_id)?;
         let publication_id = format!("child-result:{operation_id}");
+        let source = child.source.selection()
+            .ok_or_else(|| RuntimeError::Conflict("child source is not ready".into()))?;
         if candidate.publication_id != publication_id
             || candidate.candidate_operation_id != format!("result-prepare:{publication_id}")
-            || candidate.branch_id != format!("child-source:{operation_id}")
-            || candidate.workspace_id
-                != child
-                    .source
-                    .selection()
-                    .ok_or_else(|| RuntimeError::Conflict("child source is not ready".into()))?
-                    .workspace_id
+            || source.branch_id.as_deref() != Some(candidate.branch_id.as_str())
+            || candidate.workspace_id != source.workspace_id
         {
             return Err(RuntimeError::Conflict(
                 "result candidate does not belong to this child".into(),

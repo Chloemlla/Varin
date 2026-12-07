@@ -11,6 +11,7 @@ import {
   type ExternalAgentDetection,
   type ExternalAgentInstallations,
   type ExternalAgentInstallationRequest,
+  type ExternalExecutorInspection,
   type ThreadSourceTargets,
 } from "@varin/application-client";
 import type { SourceResourceOwner } from "@varin/protocol";
@@ -42,6 +43,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
+import { ExternalAuthentication } from "@/components/thread/ExternalAuthentication";
 import { Icon } from "@/components/icon/Icon";
 import { useI18n, type I18nKey } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/url";
@@ -179,6 +181,7 @@ function AgentManager({
     React.useState<ExternalAgentInstallations>();
   const [selected, setSelected] = React.useState<string>();
   const [adding, setAdding] = React.useState(false);
+  const [nativeScan, setNativeScan] = React.useState<boolean | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -456,6 +459,9 @@ function AgentManager({
             >
               <div className="ea-device-bar">
                 {picker}
+                <Button variant="outline" size="sm" onClick={() => setNativeScan(true)}>
+                  <Icon name="search" className="size-4" />{t("external.scan.title")}
+                </Button>
                 <Button
                   size="sm"
                   onClick={() => setAdding(true)}
@@ -497,6 +503,9 @@ function AgentManager({
           )}
         </motion.div>
       </AnimatePresence>
+      {nativeScan !== null && <React.Suspense fallback={null}>
+        <ExternalSessionBrowser resourceOwner={owner} open={nativeScan} onOpenChange={setNativeScan} onClosed={() => setNativeScan(null)} />
+      </React.Suspense>}
       {(error || deviceError || observationError) && (
         <p role="alert" className="ea-error">
           {error || deviceError || t("external.manage.reconnecting")}
@@ -568,6 +577,15 @@ function AgentDetail({
   const [uninstall, setUninstall] = React.useState(false);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [historyMounted, setHistoryMounted] = React.useState(false);
+  const [authentication, setAuthentication] = React.useState<ExternalExecutorInspection>();
+  React.useEffect(() => {
+    const controller = new AbortController();
+    const api = createExternalAgentsHttpAPI();
+    if (api.inspectExecutor) void api.inspectExecutor(agent.id, controller.signal, owner).then(value => {
+      if (!controller.signal.aborted) setAuthentication(value);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [agent.id, owner, detection?.checkedAt, cache?.cachedAt]);
   const historySelection = React.useMemo(() => ({
     configurationId: agent.id, ...(owner ? { resourceOwner: owner } : {}),
   }), [agent.id, owner]);
@@ -670,6 +688,12 @@ function AgentDetail({
           </div>
         }
       >
+        <SettingsSection title={t("external.authenticationSettings")}>
+          <p className="typography-meta text-muted-foreground">{t(authentication?.authentication === 'required' ? 'external.connection.authentication_required'
+            : authentication?.authentication === 'connected' ? 'external.connection.connected' : 'external.authenticationUnknown')}</p>
+          <ExternalAuthentication embedded authentication={authentication?.authenticationInstructions ?? cache?.capabilities.authentication ??
+            { methods: [], guidance: profile?.authentication ?? t('external.terminalAuthentication') }} />
+        </SettingsSection>
         <SettingsSection title={t("external.manage.program")}>
           <div className="ea-program">
             <div>
@@ -897,7 +921,7 @@ function AgentDetail({
           </DialogContent>
         </Dialog>
         {historyMounted && <React.Suspense fallback={null}>
-          <ExternalSessionBrowser selection={historySelection} name={agent.name}
+          <ExternalSessionBrowser selection={historySelection}
             open={historyOpen} onOpenChange={setHistoryOpen} onClosed={() => setHistoryMounted(false)} />
         </React.Suspense>}
       </SettingsPageLayout>

@@ -2155,7 +2155,6 @@ fn child_report_keeps_its_terminal_history_when_navigation_precedes_delivery() {
                     expected_head_id: Some(terminal_head.clone()),
                     target_head_id: navigation_head.clone(),
                     undo_of: None,
-                    preserved_plan: None,
                 })
                 .unwrap()
                 .load()
@@ -2296,6 +2295,7 @@ fn catalog_upgrade_does_not_reinterpret_prose_as_a_material_reference() {
     let root=f.root.clone();drop(f.db);
     let raw=rusqlite::Connection::open(root.join("conversation.sqlite")).unwrap();
     raw.execute_batch(include_str!("../fixtures/catalog-pre-external-inputs.sql")).unwrap();
+    raw.execute_batch(include_str!("../fixtures/catalog-pre-thread-identity.sql")).unwrap();
     raw.pragma_update(None, "user_version", 103).unwrap();drop(raw);
     f.db=Catalog::open(&root).unwrap();
     let plan=f.db.capture_material_retention(Some(&child.child_thread_id),&[], false).unwrap().load().unwrap();

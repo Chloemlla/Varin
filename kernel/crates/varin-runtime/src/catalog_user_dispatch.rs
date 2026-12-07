@@ -131,6 +131,7 @@ impl UserChildDispatchPreparation {
     pub fn load(mut self) -> Result<UserChildDispatchSelection> {
         let mut selection = self.read.take().expect("captured selection").load()?;
         selection.organization_project_id=self.organization_project_id.clone();
+        selection.frozen.lazy_work_location = None;
         let mut input = self.command.input.clone();
         if selection.project(&input)?.is_none() {
             input.tools = Some(
@@ -265,6 +266,7 @@ impl UserChildDispatchSelection {
             )?)
         };
         Ok(PreparedChildAdmission {
+            workbench: false,
             organization: p.command.input.organization.clone(),
             organization_project_id: p.command.input.project_id.clone(),
             model_contract: super::collaboration::ModelContract::default(),

@@ -121,7 +121,7 @@ import { createFollowupEventOwner } from './lib/kernel/followup-event-owner.js';
 import { createLiveSourceOwner } from './lib/kernel/live-source.js';
 import { createNativeWorkspaceOwner, type NativeWorkspaceOwner } from './lib/kernel/native-workspaces.js';
 import { registerNativeWorkspaceRoutes } from './lib/workspace/native-workspace-routes.js';
-import { listWorkLocations, createBotWorkingDirectoryResolver, createConversationWorkLocation } from './lib/kernel/default-work-location.js';
+import { listWorkLocations, createBotWorkingDirectoryResolver, createConversationWorkLocation, frozenWorkbenchLocation, workbenchDefaultLocation } from './lib/kernel/default-work-location.js';
 import { registeredModelSettingsScope } from './lib/models/project-settings-scope.js';
 import { createThreadSourcePreparer, createThreadSourceAdmission, createThreadSourceDirectory, parseSourceResourceOwner } from './lib/kernel/thread-sources.js';
 import { createManagedSourceConsumers } from './lib/kernel/managed-source-consumers.js';
@@ -1694,7 +1694,11 @@ async function startHost(
       dataDir: VARIN_DATA_DIR, hostId,
       deleteAgentScope: async bot => {
         const scope = await agentRuntime.botScope(bot.id);
-        for (const thread of scope.threads) await agentRuntime.cancelTree({ kind: 'thread', thread_id: thread.thread_id });
+        for (const thread of scope.threads) {
+          if (thread.deleted_at_ms != null || !['bot_session', 'bot_group', 'memory'].includes(thread.kind)) continue;
+          await agentRuntime.deleteThread({ threadId: thread.thread_id, expectedRevision: thread.revision,
+            key: `bot-delete:${bot.id}:${thread.thread_id}:${thread.revision}` });
+        }
         await collaboration.releaseCancelledThreads(new Set(scope.threads.map(thread => thread.thread_id)));
         for (const run of scope.runs) await agentRuntime.retireSourceGrants(run.runId);
         const gate = await botService.executionGate(bot.id);
@@ -2022,6 +2026,7 @@ async function startHost(
   };
   const agentRuntime: AgentRuntimeClient = new AgentRuntimeClient(kernelClient, async (input, signal) => {
     const projectMcp = input.child?.selected_profile.project_mcp;
+    const toolNames = input.toolNames ?? projectMcp?.tools;
     if (input.fixed && !input.projectDiscovery) return prepareChildMcp(input, signal);
     if (projectMcp) {
       const current = (sanitizeProjects((await readSettingsFromDisk()).projects) ?? []).find(project => project.id === projectMcp.project.id);
@@ -2092,7 +2097,7 @@ async function startHost(
         return originalTarget.retainChild(binding, selected);
       } } : {}),
       ...(input.requiredBinding ? { selection: input.requiredBinding } : {}),
-      ...(projectMcp?.tools ? { toolNames: projectMcp.tools } : {}),
+      ...(toolNames ? { toolNames } : {}),
       ...(input.source && !workspace && (!managed || !targetReady) ? { unavailableWorkspaceScope: {
         workspaceId: input.source.workspaceId,
         reason: managed ? 'The selected Host project MCP contribution is preparing or unavailable. Its tools are not being executed on this Host.' : 'Project MCP capabilities require a prepared execution environment matching the pinned source. Only global Host MCP capabilities are available for this read-only source.',
@@ -2254,7 +2259,7 @@ async function startHost(
   registerUsageRoutes(app, agentRuntime, modelsService, uiAuthController.requireAuth);
   const threadNotifications = createThreadNotificationRuntime({
     runtime: agentRuntime,
-    onError: () => console.error('[Notifications] Native activity projection is unavailable'),
+    onError: () => console.error('[Notifications] Conversation activity projection is unavailable'),
     send: createThreadNotificationDelivery({
       readSettings: readSettingsFromDisk,
       desktop: (payload, settings) => options.getIsWindowFocused?.() && settings.notificationMode !== 'always'
@@ -2350,7 +2355,7 @@ async function startHost(
         if (!thread.bot_id || thread.parent_thread_id) return null;
         const bot = await botService.get(thread.bot_id);
         if (!bot) throw new Error('Bot profile is unavailable');
-        return { id: bot.id, name: bot.name, instructions: bot.instructions, revision: (await botService.executionGate(bot.id)).profileRevision };
+        return { id: bot.id, name: bot.name, instructions: bot.instructions, revision: (await botService.executionGate(bot.id)).profileRevision, group: thread.kind === 'bot_group' };
       },
       botLineageForThread: async threadId => {
         const thread = await agentRuntime.thread(threadId);
@@ -2529,7 +2534,16 @@ async function startHost(
       terminal: () => terminalRuntime, resolveLiveSource: liveSources.validate,
       onError: () => console.error('[Thread] Original process terminal requires attention'),
     }), createChildProfilePreparer({ models: modelAuthority,
-      projects: async () => (sanitizeProjects((await readSettingsFromDisk()).projects) ?? []).map(project => ({ id: project.id, name: typeof project.label === 'string' && project.label || project.path, path: project.path, selection: freezeProjectSourceSelection(project), resource_owner: project.source?.resourceOwner ?? { kind: 'local' as const } })),
+      workspaceSettings: async () => {
+        const saved = await readSettingsFromDisk();
+        const projects = sanitizeProjects(saved.projects) ?? [];
+        return {
+          projects: projects.map(project => ({ id: project.id, name: typeof project.label === 'string' && project.label || project.path, path: project.path,
+            selection: freezeProjectSourceSelection(project), resource_owner: project.source?.resourceOwner ?? { kind: 'local' } })),
+          workbenchDefault: frozenWorkbenchLocation(workbenchDefaultLocation(saved, projects,
+            providerDefault ?? { resourceOwner: { kind: 'local' }, path: workspaceConfig.root }, !!denyLocalExecution)),
+        };
+      },
       externalAgents: owner => externalAgents.settings(undefined, owner),
       settings: () => modelsService.readGlobalInferenceSettings(),
       capabilities: signal => agentRuntime.childCapabilities(signal),
@@ -2619,7 +2633,7 @@ async function startHost(
   threads.bindSourceDirectory(sourceDirectory);
   threads.bindCreationDefaults((identity, signal) => agentRuntime.organizationCreationDefaults(identity.threadId, signal));
   threads.bindOrganizationCreation((identity, placement) => conversationOrganization.creationDefaults(currentRequestPrincipal() ?? null, identity.threadId, placement));
-  threads.bindDefaultDeviceSource(createConversationWorkLocation({ agentRuntime, sourceDirectory, servicePath: workspaceConfig.root,
+  const conversationWorkLocation = createConversationWorkLocation({ agentRuntime, sourceDirectory, servicePath: workspaceConfig.root,
     ...placement,
     ...(providerDefault && { providerDefault }),
     prepare: (input, signal) => threads.prepareSource(input, signal),
@@ -2629,7 +2643,8 @@ async function startHost(
       return botWorkingDirectory(bot.homeDir);
     },
     readWorkspaceSettings: async () => { const saved = await readSettingsFromDisk(); return { ...saved, projects: sanitizeProjects(saved.projects) ?? [] }; },
-  }));
+  });
+  threads.bindDefaultDeviceSource(conversationWorkLocation);
   const threadSourceFiles = createThreadSourceFiles({ kernel: kernelClient, documents: documentsAuthority,
     validateLiveSource: liveSources.validate, compute: kernelCompute, remote: managedSourceConsumers.files });
   threads.bindSourceFiles(threadSourceFiles);
@@ -2764,7 +2779,7 @@ async function startHost(
       readRetrySettings: () => modelsService.readGlobalInferenceSettings().then(value => value.retry),
       onError: () => console.error('[Delegation] Original selection inference requires attention') } });
   resources.own("delegationModels.close", () => delegationModels.close());
-  const collaboration = new ThreadCollaboration({ runtime: agentRuntime, prepareProjectSource, prepareModel: delegationModels.prepare,
+  const collaboration = new ThreadCollaboration({ runtime: agentRuntime, prepareProjectSource, workLocation: conversationWorkLocation, prepareModel: delegationModels.prepare,
     canExecuteThread: async (threadId, botSubjects) => {
       const botId = (await agentRuntime.thread(threadId)).bot_id;
       if (botSubjects && (!botId || !botSubjects.has(`bot:${botId}`))) return false;
@@ -2885,6 +2900,14 @@ async function startHost(
     requireAuth: uiAuthController.requireAuth, isDraining: () => isShuttingDown });
   kernelClient.setFollowupEventOwner(createFollowupEventOwner(agentRuntime, pluginEventSources));
   const conversationOrganization = new ConversationOrganizationService({ runtime: agentRuntime, threads, external: externalAgents, readSettings: readSettingsFromDisk });
+  externalAgents.bindNativeSessionOrganization({
+    projects: async () => sanitizeProjects((await readSettingsFromDisk()).projects) ?? [],
+    placement: async (principal, projectId, signal) => {
+      const { containers } = await conversationOrganization.read(principal, { limit: 1 }, signal);
+      const project = containers.find(container => container.kind === 'project' && container.projectId === projectId);
+      return project ? { containerId: project.id } : undefined;
+    },
+  });
   registerConversationOrganizationRoutes(app, conversationOrganization, uiAuthController.requireAuth, (req, res) => uiAuthController!.resolveAuthContext(req, res));
   registerThreadRoutes(app, threads, uiAuthController?.requireAuth ?? ((_request, _response, next) => next()), researchRuntime.user, computerExecution.user, webRuntimeOwner.current.user, userIntegrations, pluginEventSources, threadWriteAdmission);
   if (authenticateInboxReplay) {
@@ -3023,6 +3046,12 @@ async function startHost(
   registerAgentPersonalizationRoutes(app, agentPersonalization, uiAuthController?.requireAuth ?? ((_req, _res, next) => next()), resourceManagement.prompt, resourceManagement.toolCatalog);
   registerThreadExportRoutes(app, { runtime: agentRuntime, attachments: threadAttachments }, uiAuthController?.requireAuth ?? ((_request, _response, next) => next()));
   registerThreadRememberRoutes(app, createThreadRemember({ runtime: agentRuntime, memory: memoryService, personalization: agentPersonalization,
+    external: id => externalAgents.inspect(id),
+    externalBots: async principalId => {
+      const [profiles, sessions] = await Promise.all([botService.list(), agentRuntime.threadCatalog({ archived: 'exclude', principalId })]);
+      const available = new Set(sessions.filter(session => (session.principal_id ?? null) === principalId).map(session => session.bot_id));
+      return profiles.filter(bot => !bot.archived && !bot.deletion && available.has(bot.id));
+    },
     history: botHistory, settings: readBotConversationMemory }), uiAuthController?.requireAuth ?? ((_request, _response, next) => next()));
   registerThreadMemoryRoutes(app, createThreadMemory({ history: botHistory, memory: memoryService, settings: readBotConversationMemory,
     narrate: async (scopeId, system, prompt, signal, selection) => {

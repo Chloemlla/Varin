@@ -66,13 +66,13 @@ struct Call {
 }
 
 impl Reader {
-    fn attachment(&self, arguments: &Value) -> Result<Option<Read>, ExecutionError> {
+    fn attachment(&self, arguments: &Value, run_id: &str) -> Result<Option<Read>, ExecutionError> {
         let Some(reference) = arguments.get("ref") else { return Ok(None) };
         let reference = reference.as_str().ok_or_else(|| error("File reference must be a string"))?;
         let catalog = self.catalog.lock().map_err(error)?;
         let continuation;
         let arguments = if reference.starts_with("read:") {
-            let selected = catalog.resolve_model_reference(ReferenceKind::Read, reference).map_err(error)?;
+            let selected = catalog.resolve_model_reference_for_run(ReferenceKind::Read, reference, run_id).map_err(error)?;
             if selected.owner != "attachment" { return Ok(None); }
             if arguments.as_object().is_none_or(|fields| fields.len() != 1) {
                 return Err(error("Use nextRead without changing its fixed selection"));
@@ -87,7 +87,7 @@ impl Reader {
             arguments
         };
         let file = match arguments["ref"].as_str().filter(|reference| reference.starts_with("file:")) {
-            Some(reference) => match refs::resolve(&catalog, ReferenceKind::File, reference)? {
+            Some(reference) => match refs::resolve_for_run(&catalog, ReferenceKind::File, reference, run_id)? {
                 FileTarget::Observation { .. } => return Ok(None),
                 FileTarget::Attachment { reference } => Some(reference),
             },
@@ -117,7 +117,7 @@ impl ToolExecutor for Reader {
         let selection = if call.arguments.get("files").is_some() {
             let Batch { files } = Batch::deserialize(&call.arguments).map_err(error)?;
             if files.is_empty() { return Err(error("files must contain at least one read")); }
-            let items = files.iter().map(|item| match self.attachment(item) {
+            let items = files.iter().map(|item| match self.attachment(item, &frozen.run_id) {
                 Ok(Some(read)) => BatchItem::Attachment(read),
                 Ok(None) => BatchItem::Workspace,
                 Err(error) => BatchItem::Invalid(error),
@@ -135,7 +135,7 @@ impl ToolExecutor for Reader {
                 self.workspace().and_then(|owner| owner.bind_call(&native, frozen, cancel)).map(Some)
             };
             Selection::Batch { items, workspace }
-        } else if let Some(read) = self.attachment(&call.arguments)? {
+        } else if let Some(read) = self.attachment(&call.arguments, &frozen.run_id)? {
             Selection::Single(read)
         } else {
             return self.workspace()?.bind_call(call, frozen, cancel);
@@ -321,15 +321,21 @@ fn project_read(catalog:&mut Catalog, holder:&str, read:&Read, value:serde_json:
 #[cfg(test)]
 mod reference_tests {
     use super::*;
+    use crate::test_fixtures::input_admission::InputAdmission;
     #[test]
     fn attachment_page_ref_replays_exact_owner_selection_and_rejects_changed_receipts() {
         let root=std::env::temp_dir().join(format!("attachment-continuation-{}",uuid::Uuid::new_v4()));
         let mut catalog=Catalog::open(&root).unwrap();
+        catalog.create_thread("thread", "branch").unwrap();
+        let run = catalog.submit(&varin_runtime::SubmitInput {
+            key: "attachment-page".into(), thread_id: "thread".into(), branch_id: "branch".into(),
+            expected_head: None, input: json!("Read the attachment"), configuration: json!({}),
+        }).unwrap().run_id;
         let read=Read{reference:"attachment:immutable-version".into(),offset:0,length:Some(3)};
         let page=json!({"status":"ready","attachment":{"ref":read.reference,"filename":"file.txt","mimeType":"text/plain","byteLength":6},
             "content":{"text":"abc","offset":0,"nextOffset":3,"byteLength":6,"eof":false}});
-        let output=project_read(&mut catalog,"retained-run",&read,page.clone()).unwrap();
-        let again=project_read(&mut catalog,"retained-run",&read,page.clone()).unwrap();assert_eq!(output,again);
+        let output=project_read(&mut catalog,&run,&read,page.clone()).unwrap();
+        let again=project_read(&mut catalog,&run,&read,page.clone()).unwrap();assert_eq!(output,again);
         assert_eq!(output.data,page);assert!(!output.model_data().to_string().contains("attachment:immutable-version"));
         let next=output.model_data()["nextRead"]["arguments"].clone();
         let (tx,_rx)=std::sync::mpsc::sync_channel(1);let bridge=OwnerChannel::new("resource",tx);
@@ -338,15 +344,15 @@ mod reference_tests {
         // Exercise the same hybrid dispatch router used with no workspace Source.
         let mut call=ToolCall{call_id:"next".into(),name:"file_read".into(),schema_version:schema.version.clone(),arguments:next};
         let frozen=FrozenToolContext{tool_output_visible_bytes:None,execution_environment:None,direct_tools:None,child_dispatch:None,
-            resource_activations:vec![],resource_checkpoint_id:Some("original-resource-checkpoint".into()),run_id:"retained-run".into(),
+            resource_activations:vec![],resource_checkpoint_id:Some("original-resource-checkpoint".into()),run_id:run.clone(),
             origin:ToolOrigin::ModelStep{request_id:"original-request".into()},tools:Arc::new(vec![schema]),tool_schema_generation:1,source:None};
         let cancel=CancellationToken::default();
         for _ in 0..2 {assert!(declaration.implementation.clone().bind_call(&call,&frozen,&cancel).is_ok());}
         call.arguments["offset"]=json!(4);assert!(declaration.implementation.clone().bind_call(&call,&frozen,&cancel).is_err());
         drop(declaration);
         let mut catalog=Catalog::open(&root).unwrap();
-        let mut changed=page.clone();changed["attachment"]["ref"]=json!("attachment:other");assert!(project_read(&mut catalog,"retained-run",&read,changed).is_err());
-        let mut changed=page;changed["content"]["nextOffset"]=json!(7);assert!(project_read(&mut catalog,"retained-run",&read,changed).is_err());
+        let mut changed=page.clone();changed["attachment"]["ref"]=json!("attachment:other");assert!(project_read(&mut catalog,&run,&read,changed).is_err());
+        let mut changed=page;changed["content"]["nextOffset"]=json!(7);assert!(project_read(&mut catalog,&run,&read,changed).is_err());
         drop(catalog);std::fs::remove_dir_all(root).unwrap();
     }
 }

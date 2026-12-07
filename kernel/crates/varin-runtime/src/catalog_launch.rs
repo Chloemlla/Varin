@@ -796,6 +796,7 @@ pub(super) fn validate_policy_models(models: &[PolicyModelCapability]) -> Result
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LaunchIntent {
+    pub thread_kind: super::identity::ThreadKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_admission: Option<ExtensionAdmission>,
     pub principal_id: Option<String>,
@@ -1010,14 +1011,16 @@ impl Catalog {
         let mut selection = prepared.selection;
         // Root assembly prepares the current directory, including after a restart.
         // Delegated capabilities and context-job recipes have their own owners.
+        let workbench_child = self.child_profile_for_run(run_id)?.is_some_and(|profile| profile.workbench.is_some());
         let current_tools = bound && !self.is_context_job(run_id)?
-            && self.require_child_launch(run_id)?.is_none();
+            && (self.require_child_launch(run_id)?.is_none()
+                || (workbench_child && self.launch_metadata(run_id)?.is_some_and(|launch| launch.bound_epoch.is_none())));
         if let Some(location) = selection.lazy_work_location.as_ref() {
             let run = self.run(run_id)?;
             if !self.thread_has_host_authority(&run.thread_id)? || self.is_context_job(run_id)? {
                 return Err(RuntimeError::Invalid("lazy work locations require owner-controlled native work".into()));
             }
-            if self.child_task_for_thread(&run.thread_id)?.is_some() {
+            if !workbench_child && self.child_task_for_thread(&run.thread_id)?.is_some() {
                 self.require_lazy_child_launch(run_id, location)?;
             }
         }
@@ -1211,6 +1214,24 @@ impl Catalog {
         tx.commit()?;
         Ok(intent)
     }
+
+    /// A corrupted saved selection cannot be rewritten through the normal Retry
+    /// path. Publish the failure on the Run without loading that selection.
+    pub fn fail_saved_launch(&mut self, run_id: &str, detail: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let run: Run = record(&tx, "runs", run_id)?;
+        if run.state.terminal() { return Ok(()); }
+        if run.cancel_requested {
+            return Err(RuntimeError::Conflict("Saved launch is already being cancelled".into()));
+        }
+        let run = super::transition_run_in(&tx, &self.message_time, run_id, self.epoch, run.revision, RunState::Failed)?;
+        let error = crate::execution::ExecutionError::new("saved_launch_unreadable",
+            "The saved launch could not be read. Start a new Run from this conversation.")
+            .with_details(json!({"savedLaunchError":detail}));
+        event(&tx, run_id, run.revision, "run.failed", serde_json::to_value(error)?)?;
+        tx.commit()?;
+        Ok(())
+    }
     /// Synchronous fixture convenience; production uses capture/prepare, unlocked I/O, then commit.
     pub fn launch_intent(&self, run_id: &str) -> Result<Option<LaunchIntent>> {
         let _synchronous = self.content.begin_synchronous()?;
@@ -1222,9 +1243,9 @@ impl Catalog {
     /// Synchronous fixture convenience; production uses capture/prepare, unlocked I/O, then commit.
     pub fn pending_launches(&self) -> Result<Vec<LaunchIntent>> {
         let _synchronous = self.content.begin_synchronous()?;
-        self.capture_pending_launches()?
+        self.capture_pending_launches(false)?
             .into_iter()
-            .map(LaunchRead::load)
+            .map(|(_, read)| read?.load())
             .collect()
     }
 }

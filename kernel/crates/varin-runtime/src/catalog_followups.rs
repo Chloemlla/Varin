@@ -65,6 +65,36 @@ pub enum FollowupState {
     Cancelled,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FollowupLifecycle {
+    Active,
+    Paused,
+    Ended { reason: FollowupEndReason },
+    Cancelled,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupEndReason {
+    Delivered,
+    SourcesExhausted,
+}
+impl FollowupLifecycle {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Ended { .. } | Self::Cancelled)
+    }
+
+    fn after_control(self, action: FollowupControlAction) -> Self {
+        if self.terminal() {
+            return self;
+        }
+        match action {
+            FollowupControlAction::Pause => Self::Paused,
+            FollowupControlAction::Resume => Self::Active,
+            FollowupControlAction::Cancel => Self::Cancelled,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NextRunWaitState {
     Waiting,
@@ -313,6 +343,7 @@ struct Occurrence {
 #[serde(deny_unknown_fields)]
 pub struct Followup {
     pub id: String,
+    pub lifecycle: FollowupLifecycle,
     pub repeat: FollowupRepeat,
     pub pending_occurrences: u64,
     pub exhausted: bool,
@@ -652,7 +683,6 @@ fn observe_one(tx: &Transaction<'_>, d: &mut Definition, now: u64) -> Result<boo
     if matches!(d.trigger, FollowupTrigger::PluginEvent { .. }) {
         return events::observe_events(tx, d, now, false);
     }
-    let run: Run = record(tx, "runs", d.work_run()?)?;
     let (accepted_cursor, cursor, evidence) = match &d.trigger {
         FollowupTrigger::PluginEvent { .. } => unreachable!(),
         FollowupTrigger::Metric { .. }
@@ -679,6 +709,7 @@ fn observe_one(tx: &Transaction<'_>, d: &mut Definition, now: u64) -> Result<boo
             observed
         }
         FollowupTrigger::RunCompleted { cursor } => {
+            let run: Run = record(tx, "runs", d.work_run()?)?;
             if run.state != RunState::Completed {
                 return Ok(false);
             };
@@ -691,6 +722,7 @@ fn observe_one(tx: &Transaction<'_>, d: &mut Definition, now: u64) -> Result<boo
             )
         }
         FollowupTrigger::GoalRequested { cursor } => {
+            let run: Run = record(tx, "runs", d.work_run()?)?;
             if !run.state.terminal() {
                 return Ok(false);
             };
@@ -870,8 +902,25 @@ fn project(db: &Connection, d: Definition) -> Result<Followup> {
         .transpose()?;
     let pending_occurrences = pending_occurrence_count(db, &d)?;
     let exhausted = sources::exhausted(db, &d)?;
+    let lifecycle = if d.state == FollowupState::Cancelled
+        || d.repeat == FollowupRepeat::Once
+            && occurrence.as_ref().is_some_and(|v| v.state == OccurrenceState::Cancelled)
+    {
+        FollowupLifecycle::Cancelled
+    } else if d.repeat == FollowupRepeat::Once && (d.wait.state == NextRunWaitState::Consumed
+        || occurrence.as_ref().and_then(|v| v.delivery.as_ref()).is_some_and(|v| v.state == InputState::Delivered))
+    {
+        FollowupLifecycle::Ended { reason: FollowupEndReason::Delivered }
+    } else if exhausted && pending_occurrences == 0 && !observation.as_ref().is_some_and(|v| v.delivery_pending) {
+        FollowupLifecycle::Ended { reason: FollowupEndReason::SourcesExhausted }
+    } else if d.state == FollowupState::Paused {
+        FollowupLifecycle::Paused
+    } else {
+        FollowupLifecycle::Active
+    };
     let (pending_events, next_delivery_at_ms, source_status) = events::projection(db, &d)?;
     Ok(Followup {
+        lifecycle,
         first_contact: d.first_contact,
         external_conversation_id: d.external_conversation_id,
         owner: d.owner,
@@ -1096,6 +1145,50 @@ fn definition_for_run(
         scope: active_context(db, &run.branch_id)?.1,
     })
 }
+pub(super) fn register_external_time(
+    tx: &Transaction<'_>, conversation: &str, key: &str, bot_id: &str, thread_id: &str,
+    branch_id: &str, at_ms: u64, instruction: Value,
+) -> Result<Followup> {
+    threads::require_public(tx, thread_id)?;
+    context_jobs::require_regular_branch(tx, branch_id)?;
+    let principal_id = principals::thread(tx, thread_id)?;
+    external::validate_target(tx, principal_id.as_deref(), conversation)?;
+    let available: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads t JOIN branches b ON b.thread_id=t.id WHERE t.id=?1 AND b.id=?2 AND t.archived=0 AND t.deleted_at_ms IS NULL)",
+        params![thread_id, branch_id], |row| row.get(0),
+    )?;
+    if !available || threads::branch_deleted(tx, branch_id)? || bot::direct_bot(tx, thread_id)?.as_deref() != Some(bot_id) {
+        return Err(RuntimeError::Conflict("schedule requires an available session owned by the selected Bot".into()));
+    }
+    let id = format!("external-followup:{conversation}:{key}");
+    let owner = FollowupOwner::Bot { bot_id: bot_id.into() };
+    let trigger = FollowupTrigger::At { at_ms };
+    if let Some(existing) = optional_record::<Definition>(tx, "followups", &id)? {
+        if existing.owner == owner && existing.thread_id == thread_id && existing.branch_id == branch_id
+            && existing.principal_id == principal_id && existing.trigger == trigger
+            && existing.instruction_ref.as_ref() == Some(&instruction) {
+            return project(tx, existing);
+        }
+        return Err(RuntimeError::Conflict("schedule request changed".into()));
+    }
+    let now = observations::wall_time_ms()?;
+    sql_number(at_ms)?;
+    if at_ms <= now { return Err(RuntimeError::Invalid("schedule time must be in the future".into())); }
+    let cursor = tx.query_row("SELECT coalesce(max(cursor),0) FROM events", [], |row| read_number(row, 0))?;
+    let definition = Definition {
+        wait: NextRunWait { id: format!("followup-trigger:{id}"), kind: "at".into(), after_cursor: cursor, trigger_cursor: None, state: NextRunWaitState::Waiting },
+        id, owner, trigger, principal_id, instruction_ref: Some(instruction),
+        thread_id: thread_id.into(), branch_id: branch_id.into(), external_conversation_id: Some(conversation.into()),
+        repeat: FollowupRepeat::Once, revision: 1, generation: 1, source_run_id: None, first_contact: None,
+        name: None, timing: EventTiming::Immediate, event_after: 0, discard_before_ms: 0, calendar_after: 0,
+        goal_id: None, actor: FollowupActor::User, registered_at_ms: now, observation_operation_id: None,
+        sources: vec![FollowupSourceState { source_index: 0, after_cursor: cursor, observed: None, consumed_cursor: 0, file: None, log: None, metric: None }],
+        state: FollowupState::Active, source: None, scope: None,
+    };
+    insert(tx, &definition)?;
+    project(tx, definition)
+}
+
 fn insert(tx: &Transaction<'_>, d: &Definition) -> Result<()> {
     tx.execute(
         "INSERT INTO followups(id,thread_id,source_run_id,body) VALUES(?1,?2,?3,?4)",
@@ -1629,8 +1722,9 @@ fn control_tx(
             "Goal-owned continuation is controlled through its Goal".into(),
         ));
     }
-    if d.wait.state == NextRunWaitState::Consumed || d.state == FollowupState::Cancelled {
-        return project(tx, d);
+    let current = project(tx,d.clone())?;
+    if current.lifecycle.terminal() {
+        return Ok(current);
     }
     if d.revision != revision {
         return Err(RuntimeError::Conflict("follow-up revision changed".into()));
@@ -2051,6 +2145,7 @@ impl Catalog {
             let id = receipt.turn_id.clone();
             tx.execute("INSERT OR IGNORE INTO model_reference_holders(reference_id,holder) SELECT reference_id,?2 FROM model_reference_holders WHERE holder=?1",
                 params![format!("followup-input:{}", v.id), &id])?;
+            super::model_references::publish_holder_scope(&tx, &id, &receipt.conversation_id)?;
             v.external_delivery = Some(receipt);
             put(&tx, "followup_occurrences", &v.id, &v)?;
             tx.commit()?;
@@ -2093,6 +2188,7 @@ impl Catalog {
             },
             &history,
         )?;
+        super::model_references::publish_holder_scope(&tx, &input_id, target_thread)?;
         attachments::publish(
             &tx,
             &attachments::AttachmentDelivery {

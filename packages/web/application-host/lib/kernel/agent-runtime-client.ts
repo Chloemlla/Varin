@@ -105,6 +105,7 @@ export interface McpPreparation {
   child?: import('./protocol.generated.js').DelegatedExecution;
   /** Discover a newly selected project's scope before its first dispatch launch is bound. */
   projectDiscovery?: boolean;
+  toolNames?: string[];
 }
 export interface RunPolicyScope { runId: string; threadId: string; projectId?: string }
 export interface RunPolicyPreparer {
@@ -132,6 +133,9 @@ interface ToolCompositionState {
   publishing?: Promise<void> | undefined;
 }
 /** Explicit authority client. Existing Pi thread routes are not silently redirected. */
+export type RecoveryFailure = { id: string; message: string; deterministic: boolean };
+type RecoveryRows<T> = { items: T[]; failures: RecoveryFailure[] };
+
 export class AgentRuntimeClient {
   /** Explicit Host deployment confinement; desktop installs default to device access. */
   deviceFileAccess = true;
@@ -368,8 +372,11 @@ export class AgentRuntimeClient {
     // extension routing cannot add capabilities or block their original recovery.
     if (launch?.selection.policy.name === 'context_compaction') return [];
     const child = await this.childExecutionForRun(runId, signal);
+    const workbench = child?.selected_profile.workbench;
+    if (workbench && child.selected_profile.work_mode === 'read_only') return [];
     const saved = launch?.selection.extension_bindings ?? [];
-    const required = child ? saved : [];
+    const fixed = !!child && (!workbench || launch?.bound_epoch != null || saved.length > 0);
+    const required = fixed ? saved : [];
     if (!this.prepareExtensionOwner) {
       if (required.length)
         throw new Error(
@@ -377,7 +384,7 @@ export class AgentRuntimeClient {
         );
       return [];
     }
-    if (child && !required.length) return [];
+    if (fixed && !required.length) return [];
     const admittedScope = await this.kernel.agentRuntimeRequest<
       RunContextScope | null,
       'runtime.run.scope'
@@ -386,10 +393,11 @@ export class AgentRuntimeClient {
     const scope = await this.prepareExtensionOwner(
       { runId, threadId: run.thread_id, branchId: run.branch_id, source: launch?.selection.source ?? null,
         workFocus: launch?.selection.agent?.workFocus ?? 'general', ...(projectId ? { projectId } : {}),
-        ...(!child && launch?.selection.lazy_work_location
+        ...(workbench?.tools ? { toolNames: workbench.tools } : {}),
+        ...((!child || workbench) && launch?.selection.lazy_work_location
           ? { lazyWorkLocation: launch.selection.lazy_work_location,
-              deferredProcessAvailable: launch.selection.tools.some(tool => tool.name === 'process_spawn') }
-          : {}), ...(child ? { fixed: true } : {}) },
+              deferredProcessAvailable: !!workbench || launch.selection.tools.some(tool => tool.name === 'process_spawn') }
+          : {}), ...(fixed ? { fixed: true } : {}) },
       required,
       AbortSignal.any([signal, state.controller.signal]),
     );
@@ -413,16 +421,15 @@ export class AgentRuntimeClient {
       }
       // Root assembly commits the complete current directory with the launch.
       // Only delegated capabilities need the separate original-selection admission.
-      if (child && initial.length)
+      if (child && !workbench && initial.length)
         await this.kernel.agentRuntimeRequest(
           'runtime.launch.extensions.prepare',
           { runId, bindings: initial.map((e) => e.binding) },
           signal,
         );
       if (child) {
-        // Original leases still enforce revocation. A frozen child does not subscribe to
-        // later routing candidates or turn them into additional admitted capabilities.
-        scope.start(async (_key, retained) => { retained?.lease.release(); });
+        // Observe the original leases without accepting any new routing candidates.
+        if (fixed) scope.start(async (_key, retained) => { retained?.lease.release(); });
         return initial;
       }
       scope.start(async (key, retained, revoked) => {
@@ -667,15 +674,19 @@ export class AgentRuntimeClient {
       signal,
     );
   }
-  unacceptedChildDependencies(
+  async unacceptedChildDependencies(
     signal?: AbortSignal,
     operationIds?: string[],
+    onFailure?: (failure: RecoveryFailure) => void,
   ): Promise<UnacceptedChildDependencies[]> {
-    return this.kernel.agentRuntimeRequest(
+    const result = await this.kernel.agentRuntimeRequest<RecoveryRows<UnacceptedChildDependencies>, 'runtime.child.dependencies.pending'>(
       'runtime.child.dependencies.pending',
       operationIds ? { operationIds } : {},
       signal,
     );
+    if (onFailure) result.failures.forEach(onFailure);
+    else if (result.failures.length) throw new Error(result.failures.map(row => `${row.id}: ${row.message}`).join('\n'));
+    return result.items;
   }
   releaseUnacceptedChildDependencies(
     operationId: string,
@@ -768,9 +779,11 @@ export class AgentRuntimeClient {
   childExecutionForRun(runId: string, signal?: AbortSignal): Promise<DelegatedExecution | null> {
     return this.kernel.agentRuntimeRequest('runtime.child.execution.for_run', { runId }, signal);
   }
-  childExecutions(childOperationId?: string, signal?: AbortSignal,
-    recovery?: { pendingOnly: true; executionIds?: string[]; branchIds?: string[] }): Promise<DelegatedExecution[]> {
-    return this.kernel.agentRuntimeRequest('runtime.child.execution.list', { ...(childOperationId ? { childOperationId } : {}), ...recovery }, signal);
+  childExecutions(childOperationId?: string, signal?: AbortSignal): Promise<DelegatedExecution[]> {
+    return this.kernel.agentRuntimeRequest('runtime.child.execution.list', childOperationId ? { childOperationId } : {}, signal);
+  }
+  pendingChildExecutions(signal: AbortSignal, selected?: { executionIds: string[]; branchIds: string[] }): Promise<RecoveryRows<DelegatedExecution>> {
+    return this.kernel.agentRuntimeRequest('runtime.child.execution.list', { pendingOnly: true, ...selected }, signal);
   }
   readChildExecutionReport(executionId: string, itemId: string, offset = 0, maxBytes = 65536, signal?: AbortSignal): Promise<ChildReportPage> {
     return this.kernel.agentRuntimeRequest('runtime.child.execution.report.read', { executionId, itemId, offset, maxBytes }, signal);
@@ -1089,8 +1102,8 @@ export class AgentRuntimeClient {
   updateBotMatter(input: import('./protocol.generated.js').BotMatterUpdate, signal?: AbortSignal, principalId?: string | null): Promise<import('./protocol.generated.js').BotMatter> {
     return this.kernel.agentRuntimeRequest('runtime.bot.matters.update', { ...input, ...(principalId === undefined ? {} : { principalId }) }, signal);
   }
-  createBotThread(botId: string, threadId: string, branchId: string, signal?: AbortSignal, organization?: import('@varin/application-client').ConversationOrganizationPlacement, principalId?: string | null, creationDefaults?: import('@varin/application-client').ConversationCreationDefaults, memory?: import('./protocol.generated.js').BotMemorySettings): Promise<{threadId:string;branchId:string}> {
-    return this.kernel.agentRuntimeRequest('runtime.bot.thread.create', {botId,threadId,branchId, ...(organization === undefined ? {} : {organization}), ...(principalId === undefined ? {} : {principalId}), ...(creationDefaults === undefined ? {} : {creationDefaults}), ...(memory === undefined ? {} : {memory})}, signal);
+  createBotThread(botId: string, threadId: string, branchId: string, signal?: AbortSignal, organization?: import('@varin/application-client').ConversationOrganizationPlacement, principalId?: string | null, creationDefaults?: import('@varin/application-client').ConversationCreationDefaults, memory?: import('./protocol.generated.js').BotMemorySettings, group?: boolean): Promise<{threadId:string;branchId:string}> {
+    return this.kernel.agentRuntimeRequest('runtime.bot.thread.create', {botId,threadId,branchId, ...(organization === undefined ? {} : {organization}), ...(principalId === undefined ? {} : {principalId}), ...(creationDefaults === undefined ? {} : {creationDefaults}), ...(memory === undefined ? {} : {memory}), ...(group ? {group} : {})}, signal);
   }
   resolveBotEntry(botId: string, threadId: string, branchId: string, signal?: AbortSignal, principalId?: string | null): Promise<{threadId:string;branchId:string}> {
     return this.kernel.agentRuntimeRequest('runtime.bot.entry.resolve', {botId,threadId,branchId, ...(principalId === undefined ? {} : {principalId})}, signal);
@@ -1411,6 +1424,9 @@ export class AgentRuntimeClient {
       signal,
     );
   }
+  failRecoveredLaunch(runId: string, code: string, detail: string, signal?: AbortSignal): Promise<null> {
+    return this.kernel.agentRuntimeRequest('runtime.launch.fail', { runId, code, detail, recovering: true }, signal);
+  }
   threadUsage(threadId: string, branchId: string, signal?: AbortSignal): Promise<import('./protocol.generated.js').ThreadUsage> {
     return this.kernel.agentRuntimeRequest('runtime.thread.usage', { threadId, branchId }, signal);
   }
@@ -1471,10 +1487,14 @@ export class AgentRuntimeClient {
       const saved = await this.launch(runId, signal);
       const run = await this.run(runId, signal);
       const child = await this.childExecutionForRun(runId, signal);
+      const workbench = child?.selected_profile.workbench;
+      if (workbench && (child.selected_profile.work_mode === 'read_only' ||
+        (saved?.bound_epoch != null && !saved.selection.mcp_binding))) return undefined;
+      const legacyChild = workbench ? undefined : child;
       const projectMcp = child?.selected_profile.project_mcp;
       const projectDiscovery = Boolean(projectMcp && child?.trigger.kind === 'dispatch' && saved?.bound_epoch === null
         && isDeepStrictEqual(saved.selection.mcp_binding, child.launch.mcp_binding));
-      if (child && !saved?.selection.mcp_binding && !projectDiscovery) return undefined;
+      if (legacyChild && !saved?.selection.mcp_binding && !projectDiscovery) return undefined;
       if (!this.prepareMcpOwner) {
         if (saved?.selection.mcp_binding)
           throw new Error(
@@ -1488,7 +1508,8 @@ export class AgentRuntimeClient {
         threadId: run.thread_id,
         source,
         ...(executionCwd ? { executionCwd } : {}),
-        ...(child ? { fixed: true, child } : {}),
+        ...(legacyChild ? { fixed: true, child: legacyChild } : {}),
+        ...(workbench?.tools ? { toolNames: workbench.tools } : {}),
         ...(projectDiscovery ? { projectDiscovery: true } : {}),
       };
       if (!child) this.mcpPreparations.set(runId, input);
@@ -1496,7 +1517,7 @@ export class AgentRuntimeClient {
         {
           ...input,
           ...(saved?.selection.mcp_binding && !projectDiscovery
-            ? child && isDeepStrictEqual(saved.selection.mcp_binding, child.launch.mcp_binding)
+            ? legacyChild && isDeepStrictEqual(saved.selection.mcp_binding, legacyChild.launch.mcp_binding)
               ? { delegatedBinding: saved.selection.mcp_binding }
               : { requiredBinding: saved.selection.mcp_binding }
             : {}),
@@ -1725,7 +1746,10 @@ export class AgentRuntimeClient {
       signal,
     );
   }
-  pendingLaunches(signal?: AbortSignal): Promise<LaunchIntent[]> {
+  pendingLaunches(signal?: AbortSignal): Promise<Array<
+    | { kind: 'launch'; launch: LaunchIntent }
+    | { kind: 'failure'; runId: string; code: string; message: string; deterministic: boolean }
+  >> {
     return this.kernel.agentRuntimeRequest('runtime.launch.list', {}, signal);
   }
   async inspectPolicy(runId: string, signal?: AbortSignal): Promise<ThreadPolicyInspection> {

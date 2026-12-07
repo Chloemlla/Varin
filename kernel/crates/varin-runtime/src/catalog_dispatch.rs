@@ -286,6 +286,8 @@ pub struct ExternalLaunch { pub command: String, pub args: Vec<String> }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ChildDispatchCatalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_default: Option<WorkbenchLocation>,
     #[serde(default, skip_serializing_if="Vec::is_empty")]
     pub executors: Vec<ChildExecutor>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -300,6 +302,20 @@ pub struct ChildDispatchCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ChildProjectSource { #[serde(default,skip_serializing_if="Option::is_none")] pub selection:Option<super::organization::ProjectSourceSelection>, pub id:String, pub name:String, pub path:String, pub resource_owner:launches::SourceResourceOwner }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchLocation {
+    pub resource_owner: launches::SourceResourceOwner,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<super::organization::ProjectSourceSelection>,
+}
+
 impl ChildDispatchCatalog {
     pub fn quick_retrieval_available(&self) -> bool {
         self.presets.iter().any(|preset| preset.id == "code_retrieval" && preset.unavailable.is_none())
@@ -315,6 +331,12 @@ impl ChildDispatchCatalog {
         validate_names(&self.projects.iter().map(|project|project.id.clone()).collect::<Vec<_>>())?;
         if self.projects.iter().any(|project|project.path.trim().is_empty()||project.path.contains('\0')||project.selection.as_ref().is_some_and(|selection| !selection.valid(None))) {
             return Err(RuntimeError::Invalid("Registered project source is malformed".into()));
+        }
+        if self.workbench_default.as_ref().is_some_and(|location| {
+            location.path.trim().is_empty() || location.path.contains('\0')
+                || location.selection.as_ref().is_some_and(|selection| !selection.valid(None))
+        }) {
+            return Err(RuntimeError::Invalid("Workbench default work location is malformed".into()));
         }
         if self.identity.trim().is_empty() {
             return Err(RuntimeError::Invalid(
@@ -415,6 +437,8 @@ pub struct ChildProjectMcp {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ChildSelectedProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench: Option<WorkbenchDispatch>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_selection_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +451,18 @@ pub struct ChildSelectedProfile {
     pub tools: Vec<String>,
     pub instructions: String,
 }
+
+/// The child opens its own directory. A preset can narrow that directory after
+/// it is resolved on the selected Host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchDispatch {
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_location: Option<WorkbenchLocation>,
+}
+
+pub const WORKBENCH_DISPATCH_VERSION: &str = "13";
 
 /// A body reference is copied into the actual ModelStep or policy graph. The catalog itself
 /// is another shared content reference; recursive dispatch never nests profile catalogs.
@@ -469,6 +505,8 @@ pub struct ChildDispatchRead {
     _publication: crate::content::ContentPublication,
 }
 pub struct ChildDispatchSelection {
+    workbench: bool,
+    read_only_parent: bool,
     pub(crate) organization_project_id: Option<String>,
     pub(crate) history: Option<crate::execution::ConversationHistory>,
     pub reference: Value,
@@ -515,7 +553,9 @@ impl ResolvedChildSelection {
         agent_source: None,
             work_mode: self.profile.work_mode,
             process: self.process,
-            configured_preset: self.profile.preset_id.is_some(),
+            // Workbench execution is admitted on its own Run. This handoff
+            // retains the original file view under the caller's read grant.
+            configured_preset: self.profile.preset_id.is_some() || self.profile.workbench.is_some(),
             selection_ref: self.frozen_reference.clone(),
         }
     }
@@ -617,6 +657,11 @@ impl Catalog {
     }
 }
 impl ChildDispatchSelection {
+    pub fn for_dispatch_version(&mut self, version: &str, parent: Option<ChildWorkMode>) {
+        self.workbench = version == WORKBENCH_DISPATCH_VERSION;
+        self.read_only_parent = parent == Some(ChildWorkMode::ReadOnly);
+    }
+
     pub fn resolve_with_attachments(&self,input:&DispatchInput,attachments:&[super::attachments::Attachment])->Result<ResolvedChildSelection> {
         let selected = self.resolve(input)?;
         if attachments.iter().any(|file|file.is_direct_image())
@@ -702,7 +747,7 @@ impl ChildDispatchSelection {
         if input.tools.is_some() { return Err(RuntimeError::Invalid("External Agents use their own tools; omit tools for this dispatch".into())); }
         // A prompt is not a read-only boundary. Only advertise this mode after the adapter
         // implements the harness's actual sandbox/permission capability.
-        if input.work_mode == Some(ChildWorkMode::ReadOnly) { return Err(RuntimeError::Invalid("This external Agent has no configured read-only execution boundary; select shared or isolated_write".into())); }
+        if input.work_mode == Some(ChildWorkMode::ReadOnly) || (self.workbench && self.read_only_parent) { return Err(RuntimeError::Invalid("This external Agent has no configured read-only execution boundary. Choose a Varin Agent for read-only work.".into())); }
         Ok(Some(preset))
     }
     pub fn external_input(&self, input: &DispatchInput, preset: &ChildPreset) -> Result<Value> {
@@ -793,12 +838,11 @@ impl ChildDispatchSelection {
             tools
         }
     }
-    fn lazy_child_location(&self, input: &DispatchInput, tools: &[String]) -> Result<Option<launches::LazyWorkLocation>> {
+    fn lazy_child_location(&self, input: &DispatchInput, mode: ChildWorkMode, tools: &[String]) -> Result<Option<launches::LazyWorkLocation>> {
         let Some(location) = &self.frozen.lazy_work_location else { return Ok(None) };
         if self.frozen.source.is_some() || self.project(input)?.is_some()
             || input.source_agent.is_some() || input.source_path.is_some()
-            || !matches!(input.work_mode, Some(ChildWorkMode::ReadOnly | ChildWorkMode::Shared))
-            || input.tools.is_none()
+            || !matches!(mode, ChildWorkMode::ReadOnly | ChildWorkMode::Shared)
             || input.executor.as_deref().is_some_and(|e| e != "varin")
             || !tools.iter().any(|name| lazy_child_file_tool(name))
         {
@@ -841,6 +885,16 @@ impl ChildDispatchSelection {
     /// are still assembled and checked by their owning tool directory in the kernel.
     pub fn project(&self,input:&DispatchInput)->Result<Option<ChildProjectSource>> {
         input.project_id.as_ref().or_else(||if input.source_agent.is_none(){self.organization_project_id.as_ref()}else{None}).map(|id|self.catalog.projects.iter().find(|p|&p.id==id).cloned().ok_or_else(||RuntimeError::Invalid(format!("Registered project {id} is not in this request; use matters projects to discover available project IDs")))).transpose()
+    }
+    pub(super) fn native_project(&self, input: &DispatchInput) -> Result<Option<ChildProjectSource>> {
+        let project = self.project(input)?;
+        if project.is_some() || !self.workbench || input.source_path.is_some() || input.source_agent.is_some() {
+            return Ok(project);
+        }
+        self.catalog.workbench_default.as_ref().and_then(|location| location.project_id.as_ref()).map(|id| {
+            self.catalog.projects.iter().find(|project| &project.id == id).cloned()
+                .ok_or_else(|| RuntimeError::Invalid("The saved Workbench project is unavailable; choose a project or directory.".into()))
+        }).transpose()
     }
     pub fn work_focus<'a>(&'a self, input: &'a DispatchInput) -> &'a str {
         input.work_focus.as_deref().or(self.frozen.work_focus.as_deref()).unwrap_or("general")
@@ -896,7 +950,7 @@ impl ChildDispatchSelection {
                 ));
             }
             (
-                if input.executor.as_deref() == Some("varin") && preset.external.is_some() { self.catalog.native_capabilities.iter().filter(|cap| cap.default_presets.contains(&ChildPresetDefault::Worker)).map(|cap| cap.name.clone()).collect() } else if self.project(input)?.is_some() { preset.tools.clone() } else { self.preset_tools(preset) },
+                if input.executor.as_deref() == Some("varin") && preset.external.is_some() { self.catalog.native_capabilities.iter().filter(|cap| cap.default_presets.contains(&ChildPresetDefault::Worker)).map(|cap| cap.name.clone()).collect() } else if self.workbench || self.project(input)?.is_some() { preset.tools.clone() } else { self.preset_tools(preset) },
                 // Placement is chosen by this dispatch, independently of the role.
                 input.work_mode.unwrap_or(ChildWorkMode::Shared),
                 preset.instructions.clone(),
@@ -907,7 +961,8 @@ impl ChildDispatchSelection {
                 preset.avatar.clone(),
             )
         } else {
-            if let Some(failure) = &self.catalog.normal_unavailable {
+            if let Some(failure) = self.catalog.normal_unavailable.as_ref()
+                .filter(|failure| !self.workbench || failure.code != "child-roles-disabled") {
                 return Err(RuntimeError::Invalid(format!(
                     "normal child dispatch unavailable: {}",
                     failure.code
@@ -929,6 +984,50 @@ impl ChildDispatchSelection {
             }
             (tools, input.work_mode.unwrap_or(ChildWorkMode::Shared), String::new(), self.frozen.parent_model.clone(), None)
         };
+        if self.workbench {
+            let mode = if self.read_only_parent {
+                if input.work_mode.is_some_and(|mode| mode != ChildWorkMode::ReadOnly) {
+                    return Err(RuntimeError::Invalid("A read-only conversation can only dispatch read-only work.".into()));
+                }
+                ChildWorkMode::ReadOnly
+            } else { mode };
+            if input.tools.is_some() {
+                return Err(RuntimeError::Invalid("Choose a preset to select tools for this dispatch.".into()));
+            }
+            if mode == ChildWorkMode::IsolatedWrite && input.project_id.is_none()
+                && input.source_agent.is_none() && input.source_path.is_none() {
+                return Err(RuntimeError::Invalid("Choose a project, directory or source Agent before dispatching isolated_write work.".into()));
+            }
+            model.connection_identity()?;
+            return Ok(ResolvedChildSelection {
+                lazy_work_location: None,
+                agent: Some(launches::AgentSelection {
+                    profile_id: None, name: None, work_focus: focus.to_owned(), tools: None,
+                }),
+                process: mode != ChildWorkMode::ReadOnly,
+                frozen_reference: self.reference.clone(),
+                catalog_ref: self.frozen.catalog_ref.clone().ok_or_else(|| RuntimeError::Invalid("dispatch configuration is unavailable".into()))?,
+                model,
+                tool_schema_generation: self.frozen.tool_schema_generation,
+                parent_tools_ref: self.frozen.tools_ref.clone(),
+                mcp_binding: None,
+                extension_bindings: Vec::new(),
+                profile: ChildSelectedProfile {
+                    workbench: Some(WorkbenchDispatch {
+                        tools: input.preset.as_ref().map(|_| tools),
+                        default_location: self.catalog.workbench_default.clone(),
+                    }),
+                    model_selection_required,
+                    project_mcp: None,
+                    avatar,
+                    preset_id: input.preset.clone(),
+                    catalog_identity: Some(self.catalog.identity.clone()),
+                    work_mode: mode,
+                    tools: Vec::new(),
+                    instructions,
+                },
+            });
+        }
         // An explicit read-only dispatch narrows a default capability set; an explicit tool list
         // remains exact and is checked below.
         if mode == ChildWorkMode::ReadOnly && input.tools.is_none() {
@@ -955,7 +1054,7 @@ impl ChildDispatchSelection {
                 tools.push(gateway.name);
             }
         }
-        let lazy_work_location = self.lazy_child_location(input, &tools)?;
+        let lazy_work_location = self.lazy_child_location(input, mode, &tools)?;
         if self.frozen.source.is_none() && self.project(input)?.is_none() {
             let mut unavailable = self.unavailable_source_tools(&tools);
             if lazy_work_location.is_some() {
@@ -1028,6 +1127,7 @@ impl ChildDispatchSelection {
                 .cloned()
                 .collect(),
             profile: ChildSelectedProfile {
+                workbench: None,
                 model_selection_required,
                 project_mcp: self.project(input)?.map(|project| ChildProjectMcp { project, tools: input.tools.clone() }),
                 avatar,
@@ -1089,6 +1189,8 @@ impl ChildDispatchRead {
             }
         }
         Ok(ChildDispatchSelection {
+            workbench: false,
+            read_only_parent: false,
             organization_project_id: None,
             history: None,
             reference: self.reference,
@@ -1108,6 +1210,9 @@ enum ChildInvocationBody {
 }
 
 pub struct ChildInvocationRead {
+    dispatch_version: Option<String>,
+    parent_mode: Option<ChildWorkMode>,
+    allow_lazy: bool,
     retrieval_source: Option<launches::SourceSelection>,
     organization_project_id: Option<String>,
     body: ChildInvocationBody,
@@ -1185,10 +1290,16 @@ impl ChildInvocationRead {
             if let Some(source) = self.retrieval_source {
                 selection.frozen.source = Some(source);
                 selection.frozen.lazy_work_location = None;
+            } else if !self.allow_lazy {
+                // Only a model dispatch can later prove ownership of this file-only lease.
+                selection.frozen.lazy_work_location = None;
             }
         }
         selection.history = history;
         selection.organization_project_id = self.organization_project_id;
+        if let Some(version) = self.dispatch_version {
+            selection.for_dispatch_version(&version, self.parent_mode);
+        }
         Ok(selection)
     }
 }
@@ -1304,11 +1415,22 @@ impl Catalog {
     ) -> Result<ChildInvocationRead> {
         use crate::execution::ToolOrigin;
         let organization_project_id:Option<String>=self.db.query_row("SELECT json_extract(target,'$.projectId') FROM model_bound_targets WHERE operation_id=?1 AND purpose='organization-default-project'",[&context.operation_id],|r|r.get(0)).optional()?.flatten();
-        let retrieval_source = match optional_record::<Operation>(&self.db, "operations", &context.operation_id)? {
-            Some(op) if op.run_id == context.run_id && op.resource_source.is_some()
-                && super::tool_content::ToolIntent::from_operation(&op)?.call().name == "code_retrieval" => op.resource_source,
-            _ => None,
+        let (retrieval_source, dispatch_version) = match optional_record::<Operation>(&self.db, "operations", &context.operation_id)? {
+            Some(op) if op.run_id == context.run_id => {
+                let intent = super::tool_content::ToolIntent::from_operation(&op)?;
+                let call = intent.call();
+                match call.name.as_str() {
+                    "code_retrieval" => (op.resource_source, None),
+                    "dispatch" => (None, Some(call.schema_version.clone())),
+                    _ => (None, None),
+                }
+            }
+            _ => (None, None),
         };
+        let parent_mode = if dispatch_version.as_deref() == Some(WORKBENCH_DISPATCH_VERSION) {
+            self.child_profile_for_run(&context.run_id)?.map(|profile| profile.work_mode)
+        } else { None };
+        let allow_lazy = matches!(context.origin, ToolOrigin::ModelStep { .. });
         let context = super::tool_content::root_tool_context(&self.db, context, false)?;
         let (body, live) = match &context.origin {
             ToolOrigin::Driver { invocation_id } => {
@@ -1344,7 +1466,8 @@ impl Catalog {
         };
 
         Ok(ChildInvocationRead {
-            retrieval_source, organization_project_id,
+            dispatch_version, parent_mode,
+            allow_lazy, retrieval_source, organization_project_id,
             body, live,
             run_id: context.run_id,
             content: self.content.clone(),
@@ -1392,6 +1515,7 @@ impl Catalog {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TreeCancelTarget {
     Thread { thread_id: String },
+    Branch { branch_id: String },
     Child { operation_id: String },
     Execution { execution_id: String },
     Run { run_id: String },
@@ -1461,265 +1585,271 @@ impl Catalog {
         target: TreeCancelTarget,
         expected_parent_thread_id: Option<&str>,
     ) -> Result<TreeCancellationCapture> {
-        use super::collaboration::{ChildCodeResult, ChildReport};
-        use std::collections::BTreeSet;
         let tx = self.db.transaction()?;
-        // Exact controls never broaden to the Agent's next admission or other branches.
-        let mut exact_runs = BTreeSet::new();
-        let mut exact_executions = BTreeSet::new();
-        let exact = matches!(target, TreeCancelTarget::Execution { .. } | TreeCancelTarget::Run { .. });
-        let root = match &target {
-            TreeCancelTarget::Execution { execution_id } => {
-                let execution=super::delegated::execution(&tx,execution_id)?;
-                let child=super::delegated::relation(&tx,&execution.child_operation_id)?;
-                if let Some(thread)=expected_parent_thread_id {
-                    let requester=super::bot_reports::requester(&tx,execution_id)?;
-                    if thread!=child.parent_thread_id && thread!=requester.thread_id {
-                        return Err(RuntimeError::Invalid("execution does not belong to the expected requesting Thread".into()));
-                    }
-                }
-                exact_executions.insert(execution_id.clone());
-                if let Some(receipt)=execution.receipt {exact_runs.insert(receipt.run_id);}
-                child.child_thread_id
-            },
-            TreeCancelTarget::Run { run_id } => {
-                let run:Run=record(&tx,"runs",run_id)?;
-                if expected_parent_thread_id.is_some() {return Err(RuntimeError::Invalid("parent scope applies only to delegated executions".into()));}
-                exact_runs.insert(run_id.clone());run.thread_id
-            },
-            TreeCancelTarget::Thread { thread_id } => {
-                if expected_parent_thread_id.is_some() {
-                    return Err(RuntimeError::Invalid(
-                        "parent scope applies only to a child cancellation target".into(),
-                    ));
-                }
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
-                    [thread_id],
-                    |row| row.get(0),
-                )?;
-                if !exists {
-                    return Err(RuntimeError::NotFound(thread_id.clone()));
-                }
-                thread_id.clone()
-            }
-            TreeCancelTarget::Child { operation_id } => {
-                // User dependency retention is already cancellable before there is a child
-                // relation. Resolve this under the same transaction as real child admission,
-                // so a Host status-read race cannot stop only half of an accepted task.
-                let child: Option<super::delegated::ChildRelation> =
-                    optional_record(&tx, "child_tasks", operation_id)?;
-                let Some(child) = child else {
-                    let op: Operation = record(&tx, "operations", operation_id)?;
-                    let run: Run = record(&tx, "runs", &op.run_id)?;
-                    if op.executor.as_deref() != Some("user_dispatch") || op.intent["kind"] != "user_child_dispatch_v1" || op.handed_off {
-                        return Err(RuntimeError::NotFound(operation_id.clone()));
-                    }
-                    if expected_parent_thread_id.is_some_and(|thread|thread != run.thread_id) {
-                        return Err(RuntimeError::Invalid("handoff does not belong to the expected parent Thread".into()));
-                    }
-                    super::request_cancel_operation_in(&tx, operation_id)?;
-                    let cursor = tx.query_row("SELECT coalesce(max(cursor),0) FROM events", [], |row|read_number(row,0))?;
-                    let receipt=TreeCancellationReceipt { target:target.clone(), cursor,run_count:0,child_count:0,process_count:0 };
-                    tx.commit()?;
-                    return Ok(TreeCancellationCapture {receipt,run_ids:Vec::new(),process_ids:Vec::new()});
-                };
-                if expected_parent_thread_id.is_some_and(|thread| thread != child.parent_thread_id)
-                {
-                    return Err(RuntimeError::Invalid(
-                        "child does not belong to the expected parent Thread".into(),
-                    ));
-                }
-                child.child_thread_id
-            }
-        };
-        let mut threads = BTreeSet::from([root]);
-        let children = {
-            let mut statement = tx.prepare("SELECT body FROM child_tasks ORDER BY id")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.map(|row| {
-                Ok(serde_json::from_str::<super::delegated::ChildRelation>(
-                    &row?,
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?
-        };
-        if exact {
-            // Follow the selected Run's actual dispatch edges, not a mutable Thread family.
-            loop {
-                let before=(exact_runs.len(),exact_executions.len());
-                for child in &children {
-                    if exact_runs.contains(&child.parent_run_id) {
-                        exact_executions.insert(child.operation_id.clone());
-                        let execution=super::delegated::execution(&tx,&child.operation_id)?;
-                        if let Some(receipt)=execution.receipt {exact_runs.insert(receipt.run_id);}
-                    }
-                }
-                if before==(exact_runs.len(),exact_executions.len()){break;}
-            }
-        }
-        // Fixed point over the original lineage, with no artificial depth limit. This lock
-        // also fences new descendants until their original parent Run is cancelled below.
-        while !exact {
-            let before = threads.len();
-            for child in &children {
-                if threads.contains(&child.parent_thread_id) {
-                    threads.insert(child.child_thread_id.clone());
-                }
-            }
-            if before == threads.len() {
-                break;
-            }
-        }
-        for thread in threads.iter().filter(|_| !exact) {
-            super::activation::cancel_thread(&tx, thread)?;
-            super::calendar::cancel_thread_pending(&tx, thread)?;
-        }
-        let children = children
-            .into_iter()
-            .filter(|child| if exact {
-                exact_executions.iter().any(|execution| super::delegated::execution(&tx,execution).is_ok_and(|e|e.child_operation_id==child.operation_id))
-            } else {threads.contains(&child.child_thread_id)})
-            .collect::<Vec<_>>();
-        let runs = {
-            let mut statement = tx.prepare("SELECT body FROM runs WHERE branch_id IS NOT NULL ORDER BY id")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.map(|row| Ok(serde_json::from_str::<Run>(&row?)?))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let runs = runs
-            .into_iter()
-            .filter(|run| if exact {exact_runs.contains(&run.id)} else {threads.contains(&run.thread_id)})
-            .collect::<Vec<_>>();
-        let run_ids = runs.iter().map(|run| run.id.clone()).collect::<Vec<_>>();
-        for run in &runs {
-            let stopped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE subject=?1 AND kind='run.tree_stop_requested')", [&run.id], |r| r.get(0))?;
-            if !stopped {
-                event(
-                    &tx,
-                    &run.id,
-                    run.revision,
-                    "run.tree_stop_requested",
-                    Value::Null,
-                )?;
-            }
-            super::request_cancel_run_in(&tx, &run.id)?;
-            let staged = {
-                let mut statement=tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.executor')='user_dispatch' AND json_extract(body,'$.handed_off')=0 AND json_extract(body,'$.phase')!='terminal'")?;
-                let rows=statement.query_map([&run.id],|r|r.get::<_,String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>,_>>()?
-            };
-            for operation in staged {super::request_cancel_operation_in(&tx,&operation)?;}
-            // Terminal source Runs can still own live process-trigger registrations. Cancel
-            // those original registrations without changing the source Run's terminal fact.
-            super::followups::cancel_tree_source_run(&tx, &run.id)?;
-            super::goals::cancel_run(&tx, &run.id)?;
-            super::mcp_resources::cancel_run(&tx, &run.id, false)?;
-            super::mcp_interactions::cancel_run(&tx, &run.id, false)?;
-        }
-        let mut process_ids = Vec::new();
-        for run in &runs {
-            let ids = {
-                let mut statement = tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.managed_process') IS NOT NULL AND coalesce(json_extract(body,'$.external_receipt.executor_stopped'),0)=0 ORDER BY id")?;
-                let rows = statement.query_map([&run.id], |row| row.get::<_, String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for id in ids {
-                super::request_cancel_operation_in(&tx, &id)?;
-                process_ids.push(id);
-            }
-        }
-        for run in &runs {
-            let ids = {
-                let mut statement = tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.execution_owner.kind')='external' AND json_extract(body,'$.lifetime') IN ('thread','environment') AND (json_extract(body,'$.host_job') IS NOT NULL OR json_extract(body,'$.intent.kind')='user_host_job' OR json_extract(body,'$.intent.contract.completion')='job') AND coalesce(json_extract(body,'$.external_receipt.executor_stopped'),0)=0 ORDER BY id")?;
-                let rows = statement.query_map([&run.id], |row| row.get::<_, String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for id in ids {
-                super::request_cancel_operation_in(&tx, &id)?;
-            }
-        }
-        for child in &children {
-            if !exact || exact_executions.contains(&child.operation_id) {
-                super::request_cancel_operation_in(&tx, &child.operation_id)?;
-            }
-            let executions: Vec<super::delegated::DelegatedExecution> = {
-                let mut s = tx
-                    .prepare("SELECT body FROM delegated_executions WHERE child_operation_id=?1")?;
-                let rows = s.query_map([&child.operation_id], |row| row.get::<_, String>(0))?;
-                rows.map(|row| Ok(serde_json::from_str(&row?)?))
-                    .collect::<Result<_>>()?
-            };
-            for mut execution in executions {
-                if exact && !exact_executions.contains(&execution.execution_id) {continue;}
-                let selection: Option<String> = tx.query_row(
-                    "SELECT id FROM operations WHERE json_extract(body,'$.intent.kind')='delegation_model_selection_v1' AND json_extract(body,'$.intent.executionId')=?1",
-                    [&execution.execution_id], |row| row.get(0),
-                ).optional()?;
-                if let Some(selection) = selection {
-                    let mut selection = super::request_cancel_operation_in(&tx, &selection)?;
-                    // This root owns preparation, not transport. End its publication authority
-                    // while original inference receipts retain independent drain/usage duties.
-                    if selection.phase != OperationPhase::Terminal {
-                        selection.phase = OperationPhase::Terminal;
-                        selection.outcome = Some(Outcome::Cancelled);
-                        selection.revision += 1;
-                        put(&tx, "operations", &selection.id, &selection)?;
-                        event(&tx, &selection.id, selection.revision, "child.model_selection_cancelled", Value::Null)?;
-                    }
-                }
-                if execution.cancel_requested {
-                    continue;
-                }
-                execution.cancel_requested = true;
-                let report_created=execution.receipt.is_none() && execution.report.is_none();
-                if execution.receipt.is_none() && execution.report.is_none() {
-                    if !execution.code_result.settled() {
-                        execution.code_result = ChildCodeResult::Unavailable {
-                            code: "cancelled_before_launch".into(),
-                            effect: Effect::None,
-                        };
-                    }
-                    execution.report = Some(ChildReport { attachments: Vec::new(),
-                        error: None,
-                        outcome: Outcome::Cancelled,
-                        sender_thread_id: child.child_thread_id.clone(),
-                        run_id: None,
-                        history_ids: vec![],
-                        detail: Some("Child preparation was cancelled before launch.".into()),
-                    });
-                }
-                execution.revision += 1;
-                super::delegated::write_execution(&tx, &execution)?;
-                event(
-                    &tx,
-                    &execution.execution_id,
-                    execution.revision,
-                    "child.cancel_requested",
-                    Value::Null,
-                )?;
-                if report_created {
-                    event(&tx,&execution.execution_id,execution.revision,"child.report_ready",json!({"outcome":"cancelled","atMs":observations::wall_time_ms()?}))?;
-                    super::bot_reports::publish_pending(&tx, &execution.execution_id, execution.revision)?;
-                }
-            }
-        }
-        let cursor: u64 =
-            tx.query_row("SELECT coalesce(max(cursor),0) FROM events", [], |row| {
-                read_number(row, 0)
-            })?;
-        let receipt = TreeCancellationReceipt {
-            target,
-            cursor,
-            run_count: run_ids.len(),
-            child_count: children.len(),
-            process_count: process_ids.len(),
-        };
+        let capture = cancel_tree_in(&tx, target, expected_parent_thread_id)?;
         tx.commit()?;
-        Ok(TreeCancellationCapture {
-            receipt,
-            run_ids,
-            process_ids,
-        })
+        Ok(capture)
     }
+}
+
+pub(super) fn conversation_tree(db: &Connection, root: &str) -> Result<std::collections::BTreeSet<String>> {
+    let mut query = db.prepare_cached("WITH RECURSIVE tree(id) AS (
+        VALUES(?1)
+        UNION SELECT c.child_thread_id FROM tree t JOIN child_tasks c ON json_extract(c.body,'$.parent_thread_id')=t.id
+        UNION SELECT helper.thread_id FROM tree t JOIN branches source ON source.thread_id=t.id
+            JOIN context_jobs j ON j.branch_id=source.id JOIN runs r ON r.id=j.run_id JOIN branches helper ON helper.id=r.branch_id
+    ) SELECT id FROM tree")?;
+    let rows = query.query_map([root], |r|r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_,_>>()?)
+}
+
+pub(super) fn cancel_tree_in(
+    tx: &Transaction<'_>,
+    target: TreeCancelTarget,
+    expected_parent_thread_id: Option<&str>,
+) -> Result<TreeCancellationCapture> {
+    use super::collaboration::{ChildCodeResult, ChildReport};
+    use std::collections::BTreeSet;
+    // Exact controls never broaden to the Agent's next admission or other branches.
+    let mut exact_runs = BTreeSet::new();
+    let mut exact_executions = BTreeSet::new();
+    let exact = matches!(target, TreeCancelTarget::Execution { .. } | TreeCancelTarget::Run { .. } | TreeCancelTarget::Branch { .. });
+    let root = match &target {
+        TreeCancelTarget::Execution { execution_id } => {
+            let execution=super::delegated::execution(tx,execution_id)?;
+            let child=super::delegated::relation(tx,&execution.child_operation_id)?;
+            if let Some(thread)=expected_parent_thread_id {
+                let requester=super::bot_reports::requester(tx,execution_id)?;
+                if thread!=child.parent_thread_id && thread!=requester.thread_id {
+                    return Err(RuntimeError::Invalid("execution does not belong to the expected requesting Thread".into()));
+                }
+            }
+            exact_executions.insert(execution_id.clone());
+            if let Some(receipt)=execution.receipt {exact_runs.insert(receipt.run_id);}
+            child.child_thread_id
+        },
+        TreeCancelTarget::Run { run_id } => {
+            let run:Run=record(tx,"runs",run_id)?;
+            if expected_parent_thread_id.is_some() {return Err(RuntimeError::Invalid("parent scope applies only to delegated executions".into()));}
+            exact_runs.insert(run_id.clone());run.thread_id
+        },
+        TreeCancelTarget::Branch { branch_id } => {
+            if expected_parent_thread_id.is_some() {
+                return Err(RuntimeError::Invalid("parent scope applies only to delegated executions".into()));
+            }
+            let mut query = tx.prepare("SELECT id FROM runs WHERE branch_id=?1")?;
+            for id in query.query_map([branch_id], |r| r.get::<_,String>(0))? {
+                exact_runs.insert(id?);
+            }
+            tx.query_row("SELECT thread_id FROM branches WHERE id=?1", [branch_id], |r|r.get(0))?
+        }
+        TreeCancelTarget::Thread { thread_id } => {
+            if expected_parent_thread_id.is_some() {
+                return Err(RuntimeError::Invalid(
+                    "parent scope applies only to a child cancellation target".into(),
+                ));
+            }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(RuntimeError::NotFound(thread_id.clone()));
+            }
+            thread_id.clone()
+        }
+        TreeCancelTarget::Child { operation_id } => {
+            // User dependency retention is already cancellable before there is a child
+            // relation. Resolve this under the same transaction as real child admission,
+            // so a Host status-read race cannot stop only half of an accepted task.
+            let child: Option<super::delegated::ChildRelation> =
+                optional_record(tx, "child_tasks", operation_id)?;
+            let Some(child) = child else {
+                let op: Operation = record(tx, "operations", operation_id)?;
+                let run: Run = record(tx, "runs", &op.run_id)?;
+                if op.executor.as_deref() != Some("user_dispatch") || op.intent["kind"] != "user_child_dispatch_v1" || op.handed_off {
+                    return Err(RuntimeError::NotFound(operation_id.clone()));
+                }
+                if expected_parent_thread_id.is_some_and(|thread|thread != run.thread_id) {
+                    return Err(RuntimeError::Invalid("handoff does not belong to the expected parent Thread".into()));
+                }
+                super::request_cancel_operation_in(tx, operation_id)?;
+                let cursor = tx.query_row("SELECT coalesce(max(cursor),0) FROM events", [], |row|read_number(row,0))?;
+                let receipt=TreeCancellationReceipt { target:target.clone(), cursor,run_count:0,child_count:0,process_count:0 };
+                return Ok(TreeCancellationCapture {receipt,run_ids:Vec::new(),process_ids:Vec::new()});
+            };
+            if expected_parent_thread_id.is_some_and(|thread| thread != child.parent_thread_id)
+            {
+                return Err(RuntimeError::Invalid(
+                    "child does not belong to the expected parent Thread".into(),
+                ));
+            }
+            child.child_thread_id
+        }
+    };
+    let threads = if exact {
+        // Follow the selected Run's immutable dispatch edges, keeping
+        // continuations of sibling executions out of the cancellation.
+        loop {
+            let before = (exact_runs.len(), exact_executions.len());
+            let mut query = tx.prepare_cached("SELECT c.id FROM child_tasks c
+                WHERE json_extract(c.body,'$.parent_run_id') IN (SELECT value FROM json_each(?1))")?;
+            let ids = query.query_map([encode(&exact_runs)?], |row|row.get::<_,String>(0))?;
+            for id in ids {
+                let execution = super::delegated::execution(tx, &id?)?;
+                exact_executions.insert(execution.execution_id);
+                if let Some(receipt) = execution.receipt { exact_runs.insert(receipt.run_id); }
+            }
+            if before == (exact_runs.len(), exact_executions.len()) { break; }
+        }
+        BTreeSet::new()
+    } else {
+        conversation_tree(tx, &root)?
+    };
+    for thread in &threads {
+        super::activation::cancel_thread(tx, thread)?;
+        super::calendar::cancel_thread_pending(tx, thread)?;
+    }
+    let children = {
+        let mut query = tx.prepare_cached("SELECT body FROM child_tasks WHERE child_thread_id IN (SELECT value FROM json_each(?1))
+            OR id IN (SELECT child_operation_id FROM delegated_executions WHERE id IN (SELECT value FROM json_each(?2))) ORDER BY id")?;
+        let rows = query.query_map(params![encode(&threads)?, encode(&exact_executions)?], |row| row.get::<_,String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str::<super::delegated::ChildRelation>(&row?)?)).collect::<Result<Vec<_>>>()?
+    };
+    let runs = {
+        let mut query = tx.prepare_cached("SELECT r.body FROM runs r JOIN branches b ON b.id=r.branch_id
+            WHERE b.thread_id IN (SELECT value FROM json_each(?1)) OR r.id IN (SELECT value FROM json_each(?2)) ORDER BY r.id")?;
+        let rows = query.query_map(params![encode(&threads)?, encode(&exact_runs)?], |row| row.get::<_,String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str::<Run>(&row?)?)).collect::<Result<Vec<_>>>()?
+    };
+    let run_ids = runs.iter().map(|run| run.id.clone()).collect::<Vec<_>>();
+    for run in &runs {
+        let stopped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE subject=?1 AND kind='run.tree_stop_requested')", [&run.id], |r| r.get(0))?;
+        if !stopped {
+            event(
+                tx,
+                &run.id,
+                run.revision,
+                "run.tree_stop_requested",
+                Value::Null,
+            )?;
+        }
+        super::request_cancel_run_in(tx, &run.id)?;
+        let staged = {
+            let mut statement=tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.executor')='user_dispatch' AND json_extract(body,'$.handed_off')=0 AND json_extract(body,'$.phase')!='terminal'")?;
+            let rows=statement.query_map([&run.id],|r|r.get::<_,String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>,_>>()?
+        };
+        for operation in staged {super::request_cancel_operation_in(tx,&operation)?;}
+        // Terminal source Runs can still own live process-trigger registrations. Cancel
+        // those original registrations without changing the source Run's terminal fact.
+        super::followups::cancel_tree_source_run(tx, &run.id)?;
+        super::goals::cancel_run(tx, &run.id)?;
+        super::mcp_resources::cancel_run(tx, &run.id, false)?;
+        super::mcp_interactions::cancel_run(tx, &run.id, false)?;
+    }
+    let mut process_ids = Vec::new();
+    for run in &runs {
+        let ids = {
+            let mut statement = tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.managed_process') IS NOT NULL AND coalesce(json_extract(body,'$.external_receipt.executor_stopped'),0)=0 ORDER BY id")?;
+            let rows = statement.query_map([&run.id], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            super::request_cancel_operation_in(tx, &id)?;
+            process_ids.push(id);
+        }
+    }
+    for run in &runs {
+        let ids = {
+            let mut statement = tx.prepare("SELECT id FROM operations WHERE run_id=?1 AND json_extract(body,'$.execution_owner.kind')='external' AND json_extract(body,'$.lifetime') IN ('thread','environment') AND (json_extract(body,'$.host_job') IS NOT NULL OR json_extract(body,'$.intent.kind')='user_host_job' OR json_extract(body,'$.intent.contract.completion')='job') AND coalesce(json_extract(body,'$.external_receipt.executor_stopped'),0)=0 ORDER BY id")?;
+            let rows = statement.query_map([&run.id], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            super::request_cancel_operation_in(tx, &id)?;
+        }
+    }
+    for child in &children {
+        if !exact || exact_executions.contains(&child.operation_id) {
+            super::request_cancel_operation_in(tx, &child.operation_id)?;
+        }
+        let executions: Vec<super::delegated::DelegatedExecution> = {
+            let mut s = tx
+                .prepare("SELECT body FROM delegated_executions WHERE child_operation_id=?1")?;
+            let rows = s.query_map([&child.operation_id], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<_>>()?
+        };
+        for mut execution in executions {
+            if exact && !exact_executions.contains(&execution.execution_id) {continue;}
+            let selection: Option<String> = tx.query_row(
+                "SELECT id FROM operations WHERE json_extract(body,'$.intent.kind')='delegation_model_selection_v1' AND json_extract(body,'$.intent.executionId')=?1",
+                [&execution.execution_id], |row| row.get(0),
+            ).optional()?;
+            if let Some(selection) = selection {
+                let mut selection = super::request_cancel_operation_in(tx, &selection)?;
+                // This root owns preparation, not transport. End its publication authority
+                // while original inference receipts retain independent drain/usage duties.
+                if selection.phase != OperationPhase::Terminal {
+                    selection.phase = OperationPhase::Terminal;
+                    selection.outcome = Some(Outcome::Cancelled);
+                    selection.revision += 1;
+                    put(tx, "operations", &selection.id, &selection)?;
+                    event(tx, &selection.id, selection.revision, "child.model_selection_cancelled", Value::Null)?;
+                }
+            }
+            if execution.cancel_requested {
+                continue;
+            }
+            execution.cancel_requested = true;
+            let report_created=execution.receipt.is_none() && execution.report.is_none();
+            if execution.receipt.is_none() && execution.report.is_none() {
+                if !execution.code_result.settled() {
+                    execution.code_result = ChildCodeResult::Unavailable {
+                        code: "cancelled_before_launch".into(),
+                        effect: Effect::None,
+                    };
+                }
+                execution.report = Some(ChildReport { attachments: Vec::new(),
+                    error: None,
+                    outcome: Outcome::Cancelled,
+                    sender_thread_id: child.child_thread_id.clone(),
+                    run_id: None,
+                    history_ids: vec![],
+                    detail: Some("Child preparation was cancelled before launch.".into()),
+                });
+            }
+            execution.revision += 1;
+            super::delegated::write_execution(tx, &execution)?;
+            event(
+                tx,
+                &execution.execution_id,
+                execution.revision,
+                "child.cancel_requested",
+                Value::Null,
+            )?;
+            if report_created {
+                event(tx,&execution.execution_id,execution.revision,"child.report_ready",json!({"outcome":"cancelled","atMs":observations::wall_time_ms()?}))?;
+                super::bot_reports::publish_pending(tx, &execution.execution_id, execution.revision)?;
+            }
+        }
+    }
+    let cursor: u64 =
+        tx.query_row("SELECT coalesce(max(cursor),0) FROM events", [], |row| {
+            read_number(row, 0)
+        })?;
+    let receipt = TreeCancellationReceipt {
+        target,
+        cursor,
+        run_count: run_ids.len(),
+        child_count: children.len(),
+        process_count: process_ids.len(),
+    };
+    Ok(TreeCancellationCapture {
+        receipt,
+        run_ids,
+        process_ids,
+    })
 }

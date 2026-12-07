@@ -200,7 +200,7 @@ const storedImage: StoredMedia = { media_type: 'image/png', content_ref: { conte
 const identity: ThreadIdentity = { runtime: 'agent', threadId: 'thread:ui-fixture', branchId: 'branch:ui-fixture' };
 function initialSnapshot(active = false): ThreadSnapshot {
   const run = { id: 'ui-run', thread_id: identity.threadId, branch_id: identity.branchId, state: 'generating' as const, revision: 1, epoch: 1, configuration: { providerId: 'fixture-provider', model: 'fixture-model' }, cancel_requested: false, waiting_on: null };
-  return { identity, eventCursor: 0, thread: { thread_id: identity.threadId, main_branch_id: identity.branchId, title: '', revision: 1, created_at_ms: 0, updated_at_ms: 0, pinned: false, archived: false, deleted_at_ms: null, activity_cursor: 0, read_cursor: 0, unread: false, bot_id: null, parent_thread_id: null, observer_project_ids: [null], branches: [{ branch_id: identity.branchId, head: null, active_run_id: active ? run.id : null, latest_run: active ? run : null }] }, activeRun: active ? run : null,
+  return { identity, eventCursor: 0, thread: { kind: 'conversation', thread_id: identity.threadId, main_branch_id: identity.branchId, title: '', revision: 1, created_at_ms: 0, updated_at_ms: 0, pinned: false, archived: false, deleted_at_ms: null, activity_cursor: 0, read_cursor: 0, unread: false, bot_id: null, parent_thread_id: null, observer_project_ids: [null], branches: [{ branch_id: identity.branchId, head: null, active_run_id: active ? run.id : null, latest_run: active ? run : null }] }, activeRun: active ? run : null,
     history: [], historyPage: { head: null, previous: null }, inputs: [], operations: [], followups: [], goals: [], launch: null, modelSelection: {desired:null,active:null,exchange_closed:true}, policySelection: null, context: { checkpoint: null, jobs: [] } };
 }
 function fixture(active = false) {
@@ -889,7 +889,7 @@ it('registers a process follow-up through an uncertain reply and preserves the a
     intent: {}, result: null, external_receipt: null, call_completion: {
       kind: 'job_accepted', operation_id: 'process:original', phase: 'running', effect: 'dispatched', lifetime: 'environment',
     }, execution_owner: { kind: 'kernel' } }];
-  const followup: ThreadSnapshot['followups'][number] = { owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:one', revision: 1, generation: 1,
+  const followup: ThreadSnapshot['followups'][number] = { lifecycle: { state: 'active' }, owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:one', revision: 1, generation: 1,
     thread_id: identity.threadId, branch_id: identity.branchId, source_run_id: 'ui-run', sources: [{ consumed_cursor: 0, source_index: 0, after_cursor: 1, observed: null, file: null, log: null, metric: null }], state: 'active', goal_id: null,
     actor: { kind: 'user' }, has_instruction: true, registered_at_ms: 1_700_000_000_000, observation: null,
     trigger: { kind: 'process_stopped', operation_id: 'process:original' },
@@ -898,7 +898,7 @@ it('registers a process follow-up through an uncertain reply and preserves the a
     .mockImplementation(async () => { f.view.followups = [followup]; return followup; });
   const control = vi.fn<ThreadsAPI['followups']['control']>(async input => {
     expect(input.expectedRevision).toBe(followup.revision); followup.revision += 1;
-    followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled';
+    followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled'; followup.lifecycle = { state: followup.state };
     return structuredClone(followup);
   });
   const get = vi.fn<ThreadsAPI['followups']['get']>(async () => ({ followup, instruction: 'Read the original output.', registration_trigger: { kind: 'process_stopped', operationId: 'process:original' } }));
@@ -929,7 +929,7 @@ it('registers a process follow-up through an uncertain reply and preserves the a
   await act(async () => f.emit({ cursor: 5, subject: followup.id, revision: 4, kind: 'ingress.run_ready', data: { run_id: 'continuation:run' } }));
   expect(container.textContent).toContain('Waiting for a user answer'); expect(button('Cancel follow-up')).toBeDefined();
   followup.occurrence.delivery!.state = 'delivered'; followup.occurrence.delivery!.delivered_cursor = 6; followup.occurrence.hold_reason = null;
-  followup.wait.state = 'consumed';
+  followup.wait.state = 'consumed'; followup.lifecycle = { state: 'ended', reason: 'delivered' };
   await act(async () => f.emit({ cursor: 6, subject: followup.id, revision: 5, kind: 'followup.changed', data: {} }));
   expect(container.querySelector('[aria-label="Pending follow-up"]')).toBeNull(); expect(button('Cancel follow-up')).toBeUndefined();
   expect(container.querySelector('[aria-label="Past follow-up"]')).toBeNull();
@@ -944,10 +944,10 @@ it('keeps consumed timed follow-ups out of the composer and cancels pending work
   translations.dictionary = zhCN;
   useUIStore.setState({ chatRenderMode: 'dialogue' });
   const f = fixture(true);
-  const completed = { ...logFollowup(), id: 'timer:delivered', repeat: 'once' as const, sources: [],
+  const completed = { ...logFollowup(), id: 'timer:delivered', repeat: 'once' as const, sources: [], lifecycle: { state: 'ended', reason: 'delivered' } as const,
     trigger: { kind: 'at' as const, at_ms: 1_700_000_000_000 },
     wait: { id: 'wait:delivered', kind: 'at' as const, after_cursor: 1, trigger_cursor: 2, state: 'consumed' as const } };
-  const waiting = { ...completed, id: 'timer:pending', trigger: { kind: 'at' as const, at_ms: 1_900_000_000_000 },
+  const waiting = { ...completed, id: 'timer:pending', lifecycle: { state: 'active' } as const, trigger: { kind: 'at' as const, at_ms: 1_900_000_000_000 },
     wait: { ...completed.wait, id: 'wait:pending', state: 'waiting' as const, trigger_cursor: null } };
   f.view.followups = [completed, waiting];
   f.api.followups.get = async (_identity, id) => ({ followup: f.view.followups.find(item => item.id === id)!, instruction: '检查构建结果并总结失败原因。', registration_trigger: null });
@@ -965,7 +965,7 @@ it('keeps consumed timed follow-ups out of the composer and cancels pending work
   expect(button('正在取消…').disabled).toBe(true);
   expect(control).toHaveBeenCalledExactlyOnceWith({ ...identity, followupId: waiting.id, expectedRevision: waiting.revision, action: 'cancel' });
   await act(async () => {
-    const cancelled = { ...waiting, state: 'cancelled' as const, revision: waiting.revision + 1 };
+    const cancelled = { ...waiting, lifecycle: { state: 'cancelled' } as const, state: 'cancelled' as const, revision: waiting.revision + 1 };
     f.view.followups = [completed, cancelled]; finish(cancelled);
   });
   expect(button('取消')).toBeUndefined(); expect(button('取消接续')).toBeUndefined();
@@ -981,7 +981,7 @@ it('shows failed follow-up cancellation beside the composer and leaves the task 
     trigger: { kind: 'at' as const, at_ms: 1_900_000_000_000 }, wait: { ...logFollowup().wait, kind: 'at' as const } };
   f.view.followups = [waiting];
   const control = vi.fn<ThreadsAPI['followups']['control']>().mockRejectedValueOnce(new Error('Host temporarily unavailable'))
-    .mockImplementation(async () => { const cancelled = { ...waiting, state: 'cancelled' as const, revision: waiting.revision + 1 }; f.view.followups = [cancelled]; return cancelled; });
+    .mockImplementation(async () => { const cancelled = { ...waiting, lifecycle: { state: 'cancelled' } as const, state: 'cancelled' as const, revision: waiting.revision + 1 }; f.view.followups = [cancelled]; return cancelled; });
   f.api.followups.control = control;
   await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
   await act(async () => button('chat.followup.action.cancel').click());
@@ -994,7 +994,7 @@ it('shows failed follow-up cancellation beside the composer and leaves the task 
 it('retains an exact absolute time across an uncertain retry and exposes explicit Goal follow-ups without reviving the stopped Run', async () => {
   const f = fixture(true); const source = { ...f.view.activeRun!, state: 'cancelled' as const, cancel_requested: true };
   f.view.activeRun = null; f.view.thread.branches[0]!.active_run_id = null; f.view.thread.branches[0]!.latest_run = source;
-  const followup: ThreadSnapshot['followups'][number] = { owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:time', revision: 1, generation: 1, thread_id: identity.threadId,
+  const followup: ThreadSnapshot['followups'][number] = { lifecycle: { state: 'active' }, owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:time', revision: 1, generation: 1, thread_id: identity.threadId,
     branch_id: identity.branchId, source_run_id: source.id, sources: [{ consumed_cursor: 0, source_index: 0, after_cursor: 0, observed: null, file: null, log: null, metric: null }], state: 'active', goal_id: 'goal:original',
     actor: { kind: 'user' }, has_instruction: true, registered_at_ms: 1_700_000_000_000, observation: null,
     trigger: { kind: 'at', at_ms: 0 }, wait: { id: 'time-wait', kind: 'at', after_cursor: 0, trigger_cursor: null, state: 'waiting' }, occurrence: null };
@@ -1023,7 +1023,7 @@ it.each(['any', 'all'] as const)('registers %s conditions as one retained intent
     intent: {}, result: null, external_receipt: null, call_completion: { kind: 'job_accepted', operation_id: 'process:original',
       phase: 'running', effect: 'dispatched', lifetime: 'environment' }, execution_owner: { kind: 'kernel' } }];
   const chosen = '2030-02-03T04:05:06'; const atMs = new Date(chosen).getTime();
-  const followup: ThreadSnapshot['followups'][number] = { owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: `followup:${kind}`, revision: 1, generation: 1,
+  const followup: ThreadSnapshot['followups'][number] = { lifecycle: { state: 'active' }, owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: `followup:${kind}`, revision: 1, generation: 1,
     thread_id: identity.threadId, branch_id: identity.branchId, source_run_id: 'ui-run', state: 'active', goal_id: null,
     actor: { kind: 'user' }, has_instruction: true, registered_at_ms: 1_700_000_000_000, observation: null,
     trigger: { kind, sources: [{ kind: 'at', at_ms: atMs }, { kind: 'process_stopped', operation_id: 'process:original' }] },
@@ -1108,6 +1108,45 @@ it('opens a local draft and creates its canonical Thread only when the first mes
     expect(container.querySelector('[aria-label="Thread conversation"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Conversation runtime"]')).toBeNull();
   } finally { await act(async () => unbind?.()); }
+});
+
+it.each([true, false])('shows a follow-up before its receipt and follows only a visible tail (%s)', async tailVisible => {
+  const f = fixture();
+  const earlier = { id: 'earlier', thread_id: identity.threadId, run_id: 'earlier-run', parent: null, source: 'user' as const, provider: null, content: { text: 'An earlier message' } };
+  f.view.history = [earlier];
+  f.view.historyPage.head = earlier.id;
+  f.view.thread.branches[0]!.head = earlier.id;
+  const receipt = { thread_id: identity.threadId, branch_id: identity.branchId, run_id: 'ui-run', input_id: 'sent', cursor: 1 };
+  let accept!: (value: typeof receipt) => void;
+  f.submit.mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }));
+  await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
+  const spacer = container.querySelector<HTMLElement>('[data-conversation-timeline-end-space]')!;
+  vi.spyOn(spacer, 'getBoundingClientRect').mockReturnValue({ top: tailVisible ? 500 : 900 } as DOMRect);
+  vi.spyOn(spacer.parentElement!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 600, height: 600 } as DOMRect);
+  const key = threadComposerKey(threadHostKey(), identity);
+  await act(async () => useTimelineViewStore.getState().cancelTimelineAutomation(key));
+
+  const text = 'The new message has its own bubble';
+  await edit('[aria-label="Registered model"]', JSON.stringify(['fixture-provider', 'fixture-model']), 'change');
+  await edit('[aria-label="Message thread"]', text);
+  await submitForm(composerForm());
+  const sentBubbles = () => [...container.querySelectorAll('[data-conversation-user-message]')].filter(bubble => bubble.textContent?.includes(text));
+  expect(f.submit).toHaveBeenCalledOnce();
+  expect(sentBubbles()).toHaveLength(1);
+  expect(sentBubbles()[0]?.querySelector('[data-conversation-submission-status]')?.getAttribute('data-conversation-submission-status')).toBe('dispatching');
+  const expectedMode = tailVisible ? 'following-end' : 'free-scrolling';
+  expect(useTimelineViewStore.getState().views[key]?.scrollMode).toBe(expectedMode);
+
+  f.view.history = [earlier, { ...earlier, id: receipt.input_id, run_id: receipt.run_id, parent: earlier.id, content: { text } }];
+  f.view.historyPage.head = receipt.input_id;
+  f.view.thread.branches[0]!.head = receipt.input_id;
+  await act(async () => f.emit({ cursor: 1, subject: 'ui-run', revision: 1, kind: 'run.accepted', data: {} }));
+  expect(sentBubbles()).toHaveLength(1);
+  expect(sentBubbles()[0]?.getAttribute('data-conversation-entry-id')).toBe(receipt.input_id);
+  await act(async () => accept(receipt));
+  expect(sentBubbles()).toHaveLength(1);
+  expect(useTimelineViewStore.getState().views[key]?.scrollMode).toBe(expectedMode);
+  expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Message thread"]')?.value).toBe('');
 });
 
 it('observes first-send streaming and queues a follow-up while the sidebar catalog is still loading', async () => {
@@ -2117,7 +2156,7 @@ it('restores a cached question before its fresh snapshot and preserves both unse
   // history cache before the new snapshot restores its Operation projection.
   await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
   expect(f.api.snapshot).toHaveBeenCalledOnce();
-  expect(container.querySelector('.conversation-question summary')?.textContent).toContain('Which approach should survive reopening?');
+  expect(container.querySelector('.work-card .work-card-title')?.textContent).toContain('Which approach should survive reopening?');
   expect(container.querySelector('form.thread-question-form')).toBeNull();
   expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Message thread"]')?.value).toBe('Keep my separate composer draft');
   expect(useQuestionDraftStore.getState().drafts[questionKey]).toBe(questionDraft);
@@ -2284,7 +2323,7 @@ it.each(['fixed_branch', 'materialized'] as const)('reprepares %s and submits th
 
 function pauseView(view: ThreadSnapshot, waitId = 'wait:policy-one') {
   view.activeRun!.state = 'waiting'; view.activeRun!.waiting_on = waitId;
-  view.launch = { run_id: view.activeRun!.id, revision: 1, policy_generation: 0, policy_preparable: false, driver_preparable: false, policy_target: { kind: 'default' }, startable: false, requires_rebind: true, bound_epoch: null, preparation_failure: null,
+  view.launch = { thread_kind: 'conversation', run_id: view.activeRun!.id, revision: 1, policy_generation: 0, policy_preparable: false, driver_preparable: false, policy_target: { kind: 'default' }, startable: false, requires_rebind: true, bound_epoch: null, preparation_failure: null,
     pause: { action_id: `action:${waitId}`, wait_id: waitId, reason: 'Review the first delivered result.' },
     selection: { extension_bindings: [], child_dispatch: null, driver: { kind: 'builtin', name: 'varin.default', version: '1' }, driver_models: [], policy_models: [], mcp_binding: null, credential_scope: null, connection_identity: 'fixture', provider_family: 'fixture', model: 'fixture',
       configuration_generation: 1, tool_schema_generation: 1, tools: [], policy: { name: 'fixture', version: '1' }, source: null } };
@@ -2549,7 +2588,7 @@ it.each(['file-backed', 'source-free'] as const)('continues a completed %s child
 
 it('retains an original file condition after a lost reply and displays unavailable and immutable evidence without evaluating it', async () => {
   const f = fixture(true);
-  const followup: ThreadSnapshot['followups'][number] = { owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:file', revision: 1, generation: 1,
+  const followup: ThreadSnapshot['followups'][number] = { lifecycle: { state: 'active' }, owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, repeat: 'once', exhausted: false, pending_occurrences: 0, id: 'followup:file', revision: 1, generation: 1,
     thread_id: identity.threadId, branch_id: identity.branchId, source_run_id: 'ui-run', state: 'active', goal_id: null,
     actor: { kind: 'user' }, has_instruction: true, registered_at_ms: 1, observation: null,
     trigger: { kind: 'file', path: 'results/output.txt', condition: 'changed' },
@@ -2664,7 +2703,7 @@ it('discards a late accepted-job query from the previous work Run and keeps a fa
 });
 
 function repeatedFollowup(): ThreadSnapshot['followups'][number] {
-  return { owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, id: 'followup:each', repeat: 'each', exhausted: false, pending_occurrences: 0, revision: 1, generation: 1,
+  return { lifecycle: { state: 'active' }, owner: { kind: 'work' }, name: null, timing: { kind: 'immediate' }, pending_events: 0, next_delivery_at_ms: null, source_status: null, id: 'followup:each', repeat: 'each', exhausted: false, pending_occurrences: 0, revision: 1, generation: 1,
     thread_id: identity.threadId, branch_id: identity.branchId, source_run_id: 'ui-run', state: 'active', goal_id: null,
     actor: { kind: 'user' }, has_instruction: true, registered_at_ms: 1, observation: null,
     trigger: { kind: 'file', path: 'results/output.txt', condition: 'changed' },
@@ -2730,7 +2769,7 @@ it('keeps repeating controls after delivery and reads each historical occurrence
     ? { occurrences: [structuredClone(first)], nextCursor: 10 } : { occurrences: [structuredClone(second)], nextCursor: null });
   f.api.followups.occurrences = occurrences;
   const control = vi.fn<ThreadsAPI['followups']['control']>(async input => {
-    followup.revision++; followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled';
+    followup.revision++; followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled'; followup.lifecycle = { state: followup.state };
     if (input.action === 'cancel') followup.pending_occurrences = 0;
     return structuredClone(followup);
   }); f.api.followups.control = control;
@@ -3095,7 +3134,7 @@ it('keeps frozen log occurrence evidence while the source advances and controls 
   const history = vi.fn<ThreadsAPI['followups']['occurrences']>(async () => ({ occurrences: [structuredClone(first)], nextCursor: null }));
   const details = vi.fn(f.api.followups.occurrence); const get = vi.fn(f.api.followups.get);
   const control = vi.fn<ThreadsAPI['followups']['control']>(async input => {
-    followup.revision++; followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled';
+    followup.revision++; followup.state = input.action === 'pause' ? 'paused' : input.action === 'resume' ? 'active' : 'cancelled'; followup.lifecycle = { state: followup.state };
     if (input.action === 'resume') followup.sources[0]!.log!.failure_code = null;
     return structuredClone(followup);
   }); f.api.followups = { ...f.api.followups, occurrences: history, occurrence: details, get, control };
@@ -3167,6 +3206,7 @@ it('moves exhausted logs into history only after pending deliveries finish, with
   expect(container.querySelector('[aria-label="Latest follow-up occurrence"]')).toBeNull();
   expect(container.textContent).not.toContain('Waiting for the condition');
   followup.observation.delivered = true; followup.observation.delivery_pending = false;
+  followup.lifecycle = { state: 'ended', reason: 'sources_exhausted' };
   await act(async () => f.emit({ cursor: 12, subject: followup.id, revision: 2, kind: 'followup.changed', data: {} }));
   expect(container.querySelector('[aria-label="Pending follow-up"]')).toBeNull();
   expect(button('Past follow-ups (1)')).toBeDefined();
@@ -3186,6 +3226,7 @@ it('moves exhausted logs into history only after pending deliveries finish, with
   expect(container.querySelector('[aria-label="Latest follow-up occurrence"]')).toBeNull();
   expect(button('End follow-up observation')).toBeUndefined(); expect(button('Cancel follow-up')).toBeUndefined();
   followup.repeat = 'each'; followup.observation = null; followup.pending_occurrences = 1;
+  followup.lifecycle = { state: 'active' };
   followup.occurrence = { ...logOccurrence('log:pending', 15), state: 'held', hold_reason: 'manual_pause', delivery: null };
   followup.sources[0]!.observed = { accepted_cursor: 15, trigger_cursor: 15, evidence: followup.occurrence.evidence as Extract<typeof followup.occurrence.evidence, { kind: 'log_literal' }> };
   await act(async () => f.emit({ cursor: 16, subject: followup.id, revision: 4, kind: 'followup.changed', data: {} }));
@@ -3199,7 +3240,7 @@ it('registers a single stream end and shows its fixed empty-stream evidence sepa
   const f = fixture(true); const job = logJob(); f.api.followups.jobSources = async () => [job];
   const followup = logFollowup(); followup.repeat = 'once'; followup.exhausted = true;
   followup.trigger = { kind: 'log_end', operation_id: job.binding.operationId, stream: 'stdout' };
-  followup.wait.kind = 'log_end'; followup.wait.state = 'consumed';
+  followup.wait.kind = 'log_end'; followup.wait.state = 'consumed'; followup.lifecycle = { state: 'ended', reason: 'delivered' };
   const occurrence = { ...logOccurrence('log:end', 10), evidence: { kind: 'log_end' as const, binding: job.binding, stream: 'stdout' as const,
     published_bytes: 0, job_revision: null, attempt_revision: 5 } };
   followup.occurrence = occurrence;
@@ -3353,7 +3394,7 @@ it('shows original metric evidence and unknown holding without inventing occurre
     gpu_uuid: null, predicate: 'above' as const, threshold: 75, value: 80, gap: true } } };
   followup.occurrence = occurrence; f.view.followups = [followup];
   const control = vi.fn<ThreadsAPI['followups']['control']>(async input => {
-    followup.revision += 1; followup.state = input.action === 'cancel' ? 'cancelled' : input.action === 'pause' ? 'paused' : 'active'; return followup;
+    followup.revision += 1; followup.state = input.action === 'cancel' ? 'cancelled' : input.action === 'pause' ? 'paused' : 'active'; followup.lifecycle = { state: followup.state }; return followup;
   }); f.api.followups.control = control;
   const details = vi.fn(f.api.followups.occurrence); f.api.followups.occurrence = details;
   const resources = withMetricResources(f);
@@ -3991,10 +4032,12 @@ function combinedFixture(f: ReturnType<typeof navigationFixture>, patch: Partial
   return { plan, operation, fileReview, applyCombinedRecovery, getCombinedOperation, cancelCombinedOperation, prepareCombinedUndo };
 }
 
-it('thread recovery restores the owner-selected head and original image draft, then undoes the same branch without running work', async () => {
+it.each(['workbench', 'bot'] as const)('thread recovery stays in %s and restores the original image draft, then undoes in place', async surface => {
   const f = navigationFixture();
-  await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} onBranchCreated={vi.fn()} />));
-  await openOverview('recovery');
+  const onBranchCreated = vi.fn();
+  await act(async () => root.render(<ConversationToolsContext.Provider value={{ identity, target: null, bots: [] }}>
+    <ThreadConversation surface={surface} api={f.api} identity={identity} onBranchCreated={onBranchCreated} />
+  </ConversationToolsContext.Provider>));
   await edit('[aria-label="Message thread"]', 'Current draft');
   await act(async () => button('Restore before this message').click());
   expect(f.prepareNavigation).toHaveBeenCalledWith({ ...identity, entryId: f.user.id });
@@ -4002,6 +4045,9 @@ it('thread recovery restores the owner-selected head and original image draft, t
   expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Message thread"]')!.value).toBe('Original user instruction');
   expect(container.querySelector('img')).not.toBeNull();
   expect(container.querySelectorAll('article')).toHaveLength(1);
+  expect(container.querySelector('[data-harness-overview-panel]:not([hidden])')).toBeNull();
+  expect(useUIStore.getState().contextPanelByDirectory).toEqual({});
+  expect(onBranchCreated).not.toHaveBeenCalled();
   const original = f.navigate.mock.calls[0]![0];
   await act(async () => button('Undo conversation recovery').click());
   expect(f.navigate.mock.calls[1]![0]).toMatchObject({ ...identity, expectedHeadId: f.assistant.id, targetHeadId: f.user.id, undoOf: original.key });
@@ -4013,7 +4059,6 @@ it('thread recovery restores the owner-selected head and original image draft, t
 it('conversation tree recovery retains assistant content and the current draft at the owner-selected boundary', async () => {
   const f = navigationFixture();
   await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
-  await openOverview('recovery');
   await edit('[aria-label="Message thread"]', 'Keep this draft');
   await act(async () => button('Open conversation history').click());
   const panel = Object.values(useUIStore.getState().contextPanelByDirectory).find(panel => panel.tabs.some(tab => tab.mode === 'tree'));
@@ -4026,6 +4071,7 @@ it('conversation tree recovery retains assistant content and the current draft a
     kind: 'recover', entryId: f.assistant.id, runId: f.assistant.run_id,
   }));
   expect(f.prepareNavigation).toHaveBeenCalledWith({ ...identity, entryId: f.assistant.id });
+  expect(container.querySelector('[data-harness-overview-panel]:not([hidden])')).toBeNull();
   expect(container.querySelectorAll('article')).toHaveLength(1);
   expect(container.textContent).toContain('Retained assistant answer');
   expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Message thread"]')!.value).toBe('Keep this draft');
@@ -4120,8 +4166,8 @@ it('thread recovery previews the exact dirty buffer and cancels the unused file 
   const f = navigationFixture(); const recovery = combinedFixture(f, { conflicts: [{ kind: 'dirty-buffer', path: 'result.txt', message: 'Unsaved editor', fingerprint: 'dirty-revision' }] });
   useUIStore.setState({ recoveryPreference: 'both' });
   await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
-  await openOverview('recovery');
   await act(async () => button('Restore before this message').click());
+  expect(container.querySelector('[data-harness-overview-panel]:not([hidden])')).toBeNull();
   expect(container.textContent).toContain('result.txt: Unsaved editor');
   expect(container.textContent).toContain('They are preserved for undo');
   const combined = [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes('settings.varin.recovery.preference.both.label'))!;
@@ -4429,6 +4475,7 @@ it('keeps an uncertain queued input through an unrelated 409 and a later pre-adm
 
 it('localizes known terminal failures, preserves unknown owner messages, and distinguishes cancellation from a requested stop', async () => {
   translations.dictionary = zhCN;
+  const failureCard = () => container.querySelector(`[aria-label="${zhCN['chat.workProcess.failed']}"]`);
   const f = fixture(true);
   const run = f.view.activeRun!;
   run.state = 'failed';
@@ -4437,31 +4484,34 @@ it('localizes known terminal failures, preserves unknown owner messages, and dis
   f.view.thread.branches[0]!.latest_run = run;
   f.view.runFailure = { runId: run.id, cursor: 7, code: 'context_candidate_capacity', message: 'The context summary does not fit. The original history remains unchanged.' };
   await act(async () => root.render(<ThreadConversation api={f.api} identity={identity} />));
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toContain('上下文摘要和保留的历史超出模型的上下文预算。原始历史未改变。');
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).not.toContain(f.view.runFailure.message);
+  expect(failureCard()?.textContent).toContain('上下文摘要和保留的历史超出模型的上下文预算。原始历史未改变。');
+  expect(failureCard()?.textContent).not.toContain(f.view.runFailure.message);
   expect(container.querySelector('[aria-label="Run cancelled"]')).toBeNull();
   f.view.runFailure = { ...f.view.runFailure, code: 'tool_not_declared', toolName: 'computer_browser', message: 'Safe owner diagnostic.' };
   await act(async () => f.emit({ cursor: 8, subject: run.id, revision: 2, kind: 'run.changed', data: {} }));
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toContain('computer_browser');
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toContain('tool_invoke');
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toContain('未注册');
-  f.view.runFailure = { ...f.view.runFailure, code: 'future_owner_failure', message: 'Safe failure from a newer owner.' };
+  expect(failureCard()?.textContent).toContain('computer_browser');
+  expect(failureCard()?.textContent).toContain('tool_invoke');
+  expect(failureCard()?.textContent).toContain('未注册');
+  f.view.runFailure = { ...f.view.runFailure, code: 'tool_call_rejection_limit', toolName: 'file_read', message: 'Send one JSON object.' };
   await act(async () => f.emit({ cursor: 9, subject: run.id, revision: 3, kind: 'run.changed', data: {} }));
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toContain('Safe failure from a newer owner.');
-  f.view.runFailure = { ...f.view.runFailure, runId: 'another-run', message: 'Another Run failure' };
+  expect(failureCard()?.textContent).toContain('连续 3 次回复中的工具调用均被拒绝。 · file_read · Send one JSON object.');
+  f.view.runFailure = { ...f.view.runFailure, code: 'future_owner_failure', message: 'Safe failure from a newer owner.' };
   await act(async () => f.emit({ cursor: 10, subject: run.id, revision: 4, kind: 'run.changed', data: {} }));
-  expect(container.querySelector('[aria-label="Run failed"]')?.textContent).toBe('失败');
+  expect(failureCard()?.textContent).toContain('Safe failure from a newer owner.');
+  f.view.runFailure = { ...f.view.runFailure, runId: 'another-run', message: 'Another Run failure' };
+  await act(async () => f.emit({ cursor: 11, subject: run.id, revision: 5, kind: 'run.changed', data: {} }));
+  expect(failureCard()?.querySelector('[role="alert"]')?.textContent).toBe('失败');
   run.state = 'generating'; run.cancel_requested = true;
   f.view.activeRun = run;
   f.view.thread.branches[0]!.active_run_id = run.id;
-  await act(async () => f.emit({ cursor: 11, subject: run.id, revision: 5, kind: 'run.changed', data: {} }));
-  expect(container.querySelector('[aria-label="Run failed"]')).toBeNull();
+  await act(async () => f.emit({ cursor: 12, subject: run.id, revision: 6, kind: 'run.changed', data: {} }));
+  expect(failureCard()).toBeNull();
   expect(container.querySelector('[aria-label="Run cancelled"]')).toBeNull();
   run.state = 'cancelled'; f.view.activeRun = null;
   f.view.thread.branches[0]!.active_run_id = null;
-  await act(async () => f.emit({ cursor: 12, subject: run.id, revision: 6, kind: 'run.changed', data: {} }));
+  await act(async () => f.emit({ cursor: 13, subject: run.id, revision: 7, kind: 'run.changed', data: {} }));
   expect(container.querySelector('[aria-label="Run cancelled"]')?.textContent).toBe('已取消');
-  expect(container.querySelector('[aria-label="Run failed"]')).toBeNull();
+  expect(failureCard()).toBeNull();
   expect(f.cancelRun).not.toHaveBeenCalled();
 });
 

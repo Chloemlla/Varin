@@ -1,17 +1,17 @@
+import { ToolStep } from './WorkProcessParts';
 import { Icon } from '@/components/icon/Icon';
 import { useI18n } from '@/lib/i18n';
 import { browserDeviceLabel, browserResourceLabel } from '@/lib/browser-presentation';
 import { useUIStore } from '@/stores/useUIStore';
 import { restoreBrowserResourceBinding, browserResourceBindingKey } from '@/lib/browser-resource-binding';
 import { isDesktopLocalOriginActive } from '@/lib/desktop';
-import { ToolDisclosure, ToolStatus } from './ToolDisclosure';
 import { ToolFileLink, ToolResultNotice } from './ChatResourceTools';
 import { ToolHeadingText } from './ToolHeadingText';
 import { toolRecord, toolText } from './toolInvocation';
 import { subjectJoin, toolActionLabel, toolSubject } from './toolSubject';
 import type { ToolViewProps } from './toolViewTypes';
 
-export function ChatBrowserTool({ call, cwd, execution, result, status, generating, output, details }: ToolViewProps) {
+export function ChatBrowserTool({ call, cwd, execution, result, status, output, details }: ToolViewProps) {
   const { t } = useI18n();
   const args = toolRecord(call.arguments), data = toolRecord(result?.details ?? execution?.result), page = toolRecord(data.page);
   const binding = restoreBrowserResourceBinding(data.binding);
@@ -23,10 +23,8 @@ export function ChatBrowserTool({ call, cwd, execution, result, status, generati
     : call.name === 'browser_tabs' || call.name === 'browser_resources' ? 'list' : args.action, t);
   const pages = Array.isArray(data.pages) ? data.pages.map(toolRecord) : page.pageId ? [page] : [];
   const elements = Array.isArray(data.elements) ? data.elements.map(toolRecord) : [];
-  return <ToolDisclosure id={'tool:' + call.id} className="tool-file-activity group">
-    <summary className="tool-resource-summary"><Icon name="global" className="size-3.5 shrink-0" />
-      <ToolHeadingText label={label} subject={toolSubject(call, data, t)} /><ToolStatus status={status} generating={generating} />
-      <Icon name="arrow-right-s" className="tool-disclosure-chevron size-3.5" /></summary>
+  return <ToolStep id={'tool:' + call.id} className="tool-file-activity" icon={'global'} status={status} raw={details}
+      title={<ToolHeadingText label={label} subject={toolSubject(call, data, t)} />}>
     <div className="tool-file-results min-w-0">
       {resources.map(resource => {
         const label = browserResourceLabel({ label: toolText(resource.label), source: toolText(resource.source) }, t);
@@ -48,7 +46,7 @@ export function ChatBrowserTool({ call, cwd, execution, result, status, generati
           <span className="mr-2 typography-micro text-muted-foreground">{toolText(element.role)}</span>{subjectJoin(element.name, element.value)}
         </div>)}
       </div>}
-      {output}{details}
+      {output}
     </div>
-  </ToolDisclosure>;
+  </ToolStep>;
 }

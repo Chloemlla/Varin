@@ -12,8 +12,10 @@ import {
   type ExternalAgentSettings,
   type ExternalInput,
   type ExternalSendOptions,
+  type ExternalExportSelection,
 } from '@varin/application-client';
 import type { ExternalAgentsService } from './service.js';
+import { exportExternalConversation } from './conversation-export.js';
 
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -102,16 +104,38 @@ export function registerExternalAgentRoutes(
   };
   app.get('/api/external-agents/attachments/read', requireAuth, attachmentContent(false));
   app.get('/api/external-agents/attachments/preview', requireAuth, attachmentContent(true));
+  app.post('/api/external-agents/export', requireAuth, async (req, res) => {
+    const controller = new AbortController();
+    const close = () => { if (!res.writableEnded) controller.abort(); };
+    res.once('close', close);
+    try {
+      const input = object(req.body);
+      const id = string(input.id);
+      await authorize(id, await principal(req, res), controller.signal);
+      const stream = exportExternalConversation(service, input as unknown as ExternalExportSelection, controller.signal);
+      const first = await stream.next();
+      try {
+        if (controller.signal.aborted) return;
+        res.set({ 'Cache-Control': 'no-store', 'Content-Type': input.format === 'json' ? 'application/json' : 'text/markdown; charset=utf-8' });
+        await pipeline(Readable.from((async function* () { if (!first.done) yield first.value; yield* stream; })()), res, { signal: controller.signal });
+      } finally { await stream.return(undefined); }
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) res.status(error instanceof ExternalAgentError ? error.status : 400).json({ error: error instanceof Error ? error.message : 'Conversation export failed' });
+      else if (!res.destroyed) res.destroy();
+    } finally { res.off('close', close); }
+  });
   const fields: Record<string, string[]> = {
     settings: ['resourceOwner', 'discover'],
     configure: ['value', 'expectedRevision', 'key', 'resourceOwner'],
     installations: ['input', 'resourceOwner'],
     'installation-log': ['id', 'resourceOwner'],
     detect: ['id', 'resourceOwner'],
+    'inspect-executor': ['id', 'resourceOwner'],
     list: [],
     'native-sessions': ['configurationId', 'resourceOwner', 'cwd', 'search', 'cursor'],
+    'scan-native-sessions': ['configurationId', 'resourceOwner'],
     'native-history': ['configurationId', 'resourceOwner', 'reference', 'cursor'],
-    'adopt-native-session': ['configurationId', 'resourceOwner', 'reference', 'key'],
+    'adopt-native-session': ['configurationId', 'resourceOwner', 'reference', 'key', 'rejoinDeleted'],
     'fork-native-session': ['configurationId', 'resourceOwner', 'reference', 'key', 'checkpoint'],
     'rename-native-session': ['configurationId', 'resourceOwner', 'reference', 'title'],
     'fork-conversation': ['id', 'turnId', 'key'],
@@ -122,6 +146,8 @@ export function registerExternalAgentRoutes(
     'child-presentation': ['operationId'],
     create: ['key', 'configurationId', 'cwd', 'title', 'organization', 'source'],
     read: ['id', 'before'],
+    'mark-read': ['id', 'throughCursor'],
+    schedule: ['id', 'key', 'botId', 'threadId', 'branchId', 'atMs', 'instruction'],
     connect: ['id'],
     authenticate: ['id', 'methodId'],
     continue: ['id'],
@@ -153,11 +179,20 @@ export function registerExternalAgentRoutes(
             !hasHostConnectionAccess(auth, action === 'configure' ? 'configuration' : 'execution'))
           throw new ExternalAgentError('forbidden', 'External program management requires Host configuration access', 403);
         if (['read', 'connect', 'authenticate', 'continue', 'disconnect', 'discard-draft', 'send', 'stop', 'respond', 'update',
-          'queued-input', 'edit-queued-input', 'withdraw-queued-input', 'fork-conversation', 'compact', 'session-goal', 'open-native-terminal'].includes(action)) await authorize(string(body.id), owner, controller.signal);
+          'queued-input', 'edit-queued-input', 'withdraw-queued-input', 'fork-conversation', 'compact', 'session-goal', 'open-native-terminal', 'mark-read', 'schedule'].includes(action)) await authorize(string(body.id), owner, controller.signal);
         const resourceOwner = () => body.resourceOwner === undefined
           ? service.defaultResourceOwner(owner) : parseSourceResourceOwner(body.resourceOwner);
         let result: unknown;
         switch (action) {
+          case 'schedule':
+            result = await service.schedule(string(body.id), {
+              key: string(body.key), botId: string(body.botId), threadId: string(body.threadId), branchId: string(body.branchId),
+              atMs: number(body.atMs), instruction: string(body.instruction),
+            }, controller.signal);
+            break;
+          case 'inspect-executor':
+            result = await service.inspectExecutor(string(body.id), false, controller.signal, await resourceOwner());
+            break;
           case 'settings':
             result = await service.settings(controller.signal,
               await resourceOwner(), body.discover === true);
@@ -185,6 +220,7 @@ export function registerExternalAgentRoutes(
             result = (await service.list(controller.signal)).filter(conversation => (conversation.principalId ?? null) === owner);
             break;
           case 'native-sessions':
+          case 'scan-native-sessions':
           case 'native-history':
           case 'rename-native-session':
           case 'fork-native-session':
@@ -194,7 +230,9 @@ export function registerExternalAgentRoutes(
             const placement = await resourceOwner();
             const selection = { configurationId: string(body.configurationId), ...(placement ? { resourceOwner: placement } : {}) };
             const cursor = body.cursor === undefined ? {} : { cursor: string(body.cursor) };
-            if (action === 'native-sessions') {
+            if (action === 'scan-native-sessions') {
+              result = await service.scanNativeSessions(selection, owner, controller.signal);
+            } else if (action === 'native-sessions') {
               result = await service.nativeSessions({
                 ...selection, ...cursor,
                 ...(body.cwd === undefined ? {} : { cwd: string(body.cwd) }),
@@ -207,7 +245,11 @@ export function registerExternalAgentRoutes(
               else if (action === 'fork-native-session') result = await service.forkNativeSession({
                 ...selected, key: string(body.key), ...(body.checkpoint === undefined ? {} : { checkpoint: string(body.checkpoint) }),
               }, owner, controller.signal);
-              else result = await service.adoptNativeSession({ ...selected, key: string(body.key) }, owner, controller.signal);
+              else {
+                if (body.rejoinDeleted !== undefined && body.rejoinDeleted !== true)
+                  throw new ExternalAgentError('invalid_request', 'Confirm adding the deleted session again');
+                result = await service.adoptNativeSession({ ...selected, key: string(body.key), ...(body.rejoinDeleted === true ? { rejoinDeleted: true } : {}) }, owner, controller.signal);
+              }
             }
             break;
           }
@@ -275,6 +317,9 @@ export function registerExternalAgentRoutes(
             }, owner);
             break;
           }
+          case 'mark-read':
+            result = await service.markRead(string(body.id), number(body.throughCursor), controller.signal);
+            break;
           case 'read':
             result = await service.read(
               string(body.id),

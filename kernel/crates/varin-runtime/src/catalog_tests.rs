@@ -4520,7 +4520,7 @@ fn generation_phase_attention_is_current_fenced_content_free_and_observed() {
     db.commit_execution(&receipt.run_id, epoch, &ExecutionRecord::ModelFinished {
         request_id: "model-1".into(), outcome: ModelOutcome::Failed, finish_reason: None, items: vec![],
         interrupted_deltas: vec![], usage: UsageReceipt::default(), failure: Some(ModelFailure {
-            code: "transport_error".into(), message: "fixture".into(), tool_name: None, retry_after_ms: None, transport_cause: None, provider_request_id: None,
+            response_issue: None, code: "transport_error".into(), message: "fixture".into(), tool_name: None, retry_after_ms: None, transport_cause: None, provider_request_id: None,
         }),
     }).unwrap();
     assert!(generation(&db).is_null());
@@ -4565,7 +4565,7 @@ fn retry_attention_requires_original_scheduled_wait_and_never_infers_resume_from
     assert!(db.record_retry_schedule(&receipt.run_id, epoch, "model-1", Some((1, 0))).is_err()); // still dispatched
     db.commit_execution(&receipt.run_id, epoch, &ExecutionRecord::ModelFinished {
         request_id: "model-1".into(), outcome: ModelOutcome::Failed, finish_reason: None, items: vec![], interrupted_deltas: vec![],
-        usage: UsageReceipt::default(), failure: Some(ModelFailure { code: "transport_error".into(), message: "private failure body".into(), tool_name: None, retry_after_ms: None, transport_cause: Some("connection refused".into()), provider_request_id: None }),
+        usage: UsageReceipt::default(), failure: Some(ModelFailure { response_issue: None, code: "transport_error".into(), message: "private failure body".into(), tool_name: None, retry_after_ms: None, transport_cause: Some("connection refused".into()), provider_request_id: None }),
     }).unwrap();
     let retry = |db: &Catalog| {
         let snapshot = serde_json::to_value(db.capture_attention_read().load(&|| false).unwrap()).unwrap();
@@ -4634,7 +4634,7 @@ fn reopened_summary_preserves_internal_creation_domain() {
         instruction_sources: vec![], memory_checkpoint: None,
     }, launch, json!({})).unwrap();
     drop(db); let mut db = f.open();
-    assert_eq!(db.db.query_row("SELECT domain FROM thread_creations WHERE thread_id=?1",[&job.receipt.thread_id],|r|r.get::<_,String>(0)).unwrap(),"summary");
+    assert_eq!(db.db.query_row("SELECT kind FROM thread_creations WHERE thread_id=?1",[&job.receipt.thread_id],|r|r.get::<_,String>(0)).unwrap(),"summary");
     assert!(matches!(db.create_thread(&job.receipt.thread_id,&job.receipt.branch_id),Err(RuntimeError::Conflict(_))));
     assert!(db.run(&job.receipt.run_id).is_ok());
 }

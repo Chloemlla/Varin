@@ -6,6 +6,7 @@ import { CODEX_PERMISSION_PROFILE_OPTION, ExternalAgentError, type ExternalAgent
 import { ThreadDraftConversation } from './ThreadDraftConversation';
 import { ExternalConversationView } from './ExternalConversation';
 import { ExternalInteractionForm } from './ExternalInteractionForm';
+import ExternalSessionBrowser from './ExternalSessionBrowser';
 import { ExternalModelControls, ExternalModeControls, ExternalChoiceValidation, ExternalOptionMenu, type ExternalComposerOptions } from './ExternalComposerControls';
 import type { ExternalSessionChoice } from './externalSessionChoice';
 import { MessageHandoff } from '@/components/conversation/messageHandoff';
@@ -44,7 +45,7 @@ vi.mock('@/hooks/usePrefersReducedMotion', () => ({ usePrefersReducedMotion: () 
 vi.mock('@/components/motion/Departure', () => ({ Departure: ({ children }: React.PropsWithChildren) => <div>{children}</div> }));
 vi.mock('@/lib/motion/haptics', () => ({ tapHaptic: () => {} }));
 vi.mock('./useThreadWorkFocus', () => ({ useThreadWorkFocus: () => 'general' }));
-vi.mock('./useFirstMessagePreview', () => ({ useFirstMessagePreview: () => ({ message: null }) }));
+vi.mock('./useThreadMessagePreview', () => ({ useThreadMessagePreview: () => ({ message: null }) }));
 vi.mock('./ThreadAgentControls', () => ({ ThreadAgentControls: () => null }));
 vi.mock('./HarnessSelector', () => ({ HarnessSelector: ({ disabled, onChange }: { disabled?: boolean; onChange?(id: string): void }) => onChange
   ? <><button type="button" disabled={disabled} onClick={() => onChange('other')}>Choose another Agent</button><button type="button" disabled={disabled} onClick={() => onChange('third')}>Choose third Agent</button></> : <span>Harness</span> }));
@@ -61,6 +62,10 @@ vi.mock('./ThreadSourcePicker', () => ({ ThreadSourcePicker: ({ onDraftSelection
 vi.mock('./WorkOverviewControl', () => ({ WorkOverviewControl: ({ children }: React.PropsWithChildren) => <div>{children}</div> }));
 vi.mock('./ExternalOverview', () => ({ ExternalOverview: () => null }));
 vi.mock('@/components/conversation/ConversationScrollbar', () => ({ ConversationScrollbar: () => null }));
+// This fixture has no layout. Exercise row content and pagination here; the list owns viewport measurement.
+vi.mock('@legendapp/list/react', () => ({ LegendList: ({ data, renderItem, ListHeaderComponent }: {
+  data: { id?: string; key?: string }[]; renderItem(props: { item: { id?: string; key?: string }; index: number }): React.ReactNode; ListHeaderComponent?: React.ReactNode;
+}) => <div>{ListHeaderComponent}{data.map((item, index) => <React.Fragment key={item.id ?? item.key}>{renderItem({ item, index })}</React.Fragment>)}</div> }));
 vi.mock('@/components/chat/DraftPresetChips', () => ({ DraftPresetChips: () => null }));
 vi.mock('@/components/ui/VarinLogo', () => ({ VarinLogo: () => null }));
 vi.mock('@/components/ui/button', () => ({ Button: ({ variant: _variant, size: _size, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: string; size?: string }) => <button {...props} /> }));
@@ -82,7 +87,8 @@ vi.mock('@/components/ui/dropdown-menu', () => ({ DropdownMenu: ({ children }: R
   DropdownMenuContent: ({ children }: React.PropsWithChildren) => <div role="menu">{children}</div>,
 }));
 vi.mock('@/components/ui/dialog', () => ({ Dialog: ({ open, children }: React.PropsWithChildren<{ open: boolean }>) => open ? <div>{children}</div> : null,
-  DialogContent: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogHeader: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogTitle: ({ children }: React.PropsWithChildren) => <div>{children}</div> }));
+  DialogContent: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogHeader: ({ children }: React.PropsWithChildren) => <div>{children}</div>,
+  DialogTitle: ({ children }: React.PropsWithChildren) => <div>{children}</div>, DialogDescription: ({ children }: React.PropsWithChildren) => <p>{children}</p> }));
 vi.mock('@/components/chat/MarkdownRenderer', () => ({ MarkdownRenderer: ({ content }: { content: string }) => <div>{content}</div> }));
 vi.mock('@/components/conversation/ChatThinkingBlock', () => ({ ChatThinkingBlock: () => null }));
 vi.mock('@/components/conversation/ChatFileChangePreview', () => ({ ChatFileChangePreview: () => null }));
@@ -158,6 +164,34 @@ const choose = (label: string, value: string) => act(async () => {
   [...menu.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.toLowerCase() === text.toLowerCase() || node.textContent === 'settings.agents.thinking.' + value)!.click();
 });
 const submit = () => act(async () => container.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+
+it('adds a batch without opening it and retries only the failed item with the original key', async () => {
+  vi.stubGlobal('Element', window.Element);
+  vi.stubGlobal('HTMLElement', window.HTMLElement);
+  const { api, views } = fixture();
+  const scan = vi.fn<ExternalAgentsAPI['scanNativeSessions']>(async ({ configurationId }) => ({ unavailableCount: configurationId === 'agent' ? 1 : 0,
+    sessions: [{ reference: configurationId, title: configurationId === 'agent' ? 'First session' : 'Second session', cwd: '/project', state: 'idle',
+      ...(configurationId === 'agent' ? {} : { previouslyDeleted: true }) }],
+  }));
+  const adopt = vi.fn<ExternalAgentsAPI['adoptNativeSession']>(async ({ reference }) => ({ ...views.get('prepared')!.conversation, id: reference, adoptionStatus: 'added' }));
+  adopt.mockImplementationOnce(async () => { throw new Error('Native read failed'); });
+  Object.assign(api, { scanNativeSessions: scan, adoptNativeSession: adopt });
+  await act(async () => root.render(<ExternalSessionBrowser open onOpenChange={() => {}} />));
+  expect(scan.mock.calls.map(([selection]) => selection.configurationId)).toEqual(['agent', 'other']);
+  for (const title of ['First session', 'Second session']) {
+    const checkbox = container.querySelector<HTMLInputElement>(`[aria-label="Select ${title}"]`)!;
+    await act(async () => { checkbox.checked = true; checkbox.dispatchEvent(new window.Event('click', { bubbles: true })); });
+  }
+  await click('Add selected');
+  expect(adopt).not.toHaveBeenCalled();
+  await click('Add again');
+  expect(adopt.mock.calls.map(([request]) => [request.reference, request.rejoinDeleted])).toEqual([['agent', undefined], ['other', true]]);
+  expect(container.textContent).toContain('Native read failed');
+  await click('Add selected');
+  expect(adopt.mock.calls[2]![0]).toEqual(adopt.mock.calls[0]![0]);
+  expect(api.connect).not.toHaveBeenCalled();
+  expect(f.select).not.toHaveBeenCalled();
+});
 
 it('prepares a chat-only draft once and sends its selected options with the first request', async () => {
   const { api, views, emit } = fixture(); let finish!: () => void;

@@ -18,6 +18,9 @@ import { createThreadSourceDirectory, createThreadSourcePreparer } from './threa
 import { createDocumentAuthority } from '../documents/authority.js';
 import { createDocumentRootGuard } from '../documents/allowed-roots.js';
 import { createWorkspaceConfig } from '../workspace/workspace-config.js';
+import { createResourceFileTransfer } from '../workspace/resource-file-routes.js';
+import { createResourceFilesOwner } from '../workspace/resource-files.js';
+import { KernelFileResourceBackend } from './file-resource-backend.js';
 import { bindDocumentTextCodec } from '../documents/inspect.js';
 import { KernelStorageAdapter, createKernelWorkspaceWorkingStateAccess } from './storage-adapter.js';
 import express from 'express';
@@ -380,6 +383,93 @@ it('reads same-named files in one request and writes through the original locati
   expect((await f.runtime.launch(receipt.run_id))?.selection.source?.workspace_id).toBe(prepared.source.workspaceId);
   expect(await fs.readFile(path.join(other,'same.txt'),'utf8')).toBe('UPDATED-TEST-CONTENT');
   expect(await fs.readFile(path.join(f.workspace,'same.txt'),'utf8')).toBe('ORIGINAL-DEV-CONTENT');
+}, 45_000);
+
+it('copies with two saved location references on the next turn and rejects their use in another conversation', async () => {
+  let step = 0;
+  let locations: { name: string; location: string }[] = [];
+  let device: string;
+  const f = await fixture((body, response) => {
+    const selected = (name: string) => locations.find(row => row.name === name)!.location;
+    const copy = (filename: string, target = selected('Transfer destination')) => ({ from: { location: selected('Transfer source'), path: 'payload.txt' },
+      to: { location: target, path: filename } });
+    const transfer = (args: ReturnType<typeof copy>) => tool(response, 'tool_invoke', { name: 'work_location_transfer', arguments: args }, step);
+    const receipt = () => responsesToolResult(body, 'work_location_transfer');
+    switch (++step) {
+      case 1: return tool(response, 'work_locations', { query: 'Transfer' }, step);
+      case 2: {
+        const directory = responsesToolResult(body, 'work_locations')?.content as { locations: typeof locations; devices: { device: string }[] };
+        locations = directory.locations;
+        device = directory.devices[0]!.device;
+        expect(locations).toHaveLength(2);
+        return done(response);
+      }
+      case 3: return transfer(copy('copied.txt'));
+      case 4:
+        expect(receipt()).toMatchObject({ outcome: 'succeeded', content: { copied: 1, removed: 0 } });
+        return transfer(copy('same-root.txt', selected('Transfer source')));
+      case 5:
+        expect(receipt()).toMatchObject({ outcome: 'succeeded', content: { copied: 1, removed: 0 } });
+        return transfer(copy('invalid-device.txt', device));
+      case 6:
+        expect(receipt()).toMatchObject({ kind: 'not_dispatched' });
+        expect(JSON.stringify(receipt())).toContain('to.location refers to a device');
+        return transfer(copy('../outside.txt'));
+      case 7:
+        expect(receipt()).toMatchObject({ kind: 'not_dispatched' });
+        expect(JSON.stringify(receipt())).toContain('to.path must be relative');
+        return transfer(copy('.'));
+      case 8:
+        expect(receipt()).toMatchObject({ kind: 'not_dispatched' });
+        return tool(response, 'work_locations', { device, path: destination }, step);
+      case 9: {
+        const directory = responsesToolResult(body, 'work_locations')?.content as { locations: typeof locations };
+        return transfer(copy('resolved.txt', directory.locations[0]!.location));
+      }
+      case 10:
+        expect(receipt()).toMatchObject({ outcome: 'succeeded', content: { copied: 1, removed: 0 } });
+        return done(response);
+      case 11: return transfer(copy('unrelated.txt'));
+      default:
+        expect(receipt()).toMatchObject({ kind: 'not_dispatched' });
+        expect(JSON.stringify(receipt())).toContain('different conversation');
+        return done(response);
+    }
+  });
+  const local = { kind: 'local' as const };
+  const destination = path.join(f.root, 'transfer-destination');
+  await fs.mkdir(destination);
+  const payload = 'Original bytes remain at the source.\n';
+  await fs.writeFile(path.join(f.workspace, 'payload.txt'), payload);
+  const project = await f.documents.resolveWorkspace({ path: f.workspace });
+  const other = await f.documents.resolveWorkspace({ path: destination });
+  const directory = createThreadSourceDirectory({ documents: f.documents, workspace: async () => ({
+    servicePath: f.workspace, defaultId: null, locations: [
+      { id: 'source', name: 'Transfer source', resourceOwner: local, path: f.workspace, workspaceId: project.workspaceId },
+      { id: 'destination', name: 'Transfer destination', resourceOwner: local, path: destination, workspaceId: other.workspaceId },
+    ],
+  }) });
+  const files = new KernelFileResourceBackend(f.storage, { authorityPurpose: 'recovery-maintenance', authorityCapabilities: ['recovery.maintenance'] });
+  const transfer = createResourceFileTransfer({ local: createResourceFilesOwner(f.documents, files),
+    remote: async () => { throw new Error('Unexpected remote source'); }, runtime: f.runtime });
+  f.runtime.principalCanUseHostResources = async () => true;
+  f.kernel.setModelWorkLocationOwner(createModelWorkLocations({ kernel: f.kernel, runtime: f.runtime,
+    references: createHostModelReferences(f.kernel), directory, prepare: f.prepare, transfer }).query);
+  f.adapter.bindDefaultDeviceSource(async () => ({ lazyWorkLocation: { resourceOwner: local, path: f.workspace } }));
+  const identity = await f.api.create('transfer-scope');
+  const first = await f.api.submit({ ...identity, key: 'discover', expectedHead: null, text: 'Find both locations', model });
+  await expectCompletion(f, first.run_id);
+  const head = (await f.api.snapshot(identity)).historyPage.head;
+  const next = await f.api.submit({ ...identity, key: 'copy', expectedHead: head, text: 'Copy the file between those locations', model });
+  await expectCompletion(f, next.run_id);
+  expect(await fs.readFile(path.join(destination, 'copied.txt'), 'utf8')).toBe(payload);
+  expect(await fs.readFile(path.join(destination, 'resolved.txt'), 'utf8')).toBe(payload);
+  expect(await fs.readFile(path.join(f.workspace, 'same-root.txt'), 'utf8')).toBe(payload);
+  expect(await fs.readFile(path.join(f.workspace, 'payload.txt'), 'utf8')).toBe(payload);
+  const unrelated = await f.api.create('unrelated-transfer-scope');
+  const rejected = await f.api.submit({ ...unrelated, key: 'unrelated', expectedHead: null, text: 'Try the other conversation locations', model });
+  await expectCompletion(f, rejected.run_id);
+  await expect(fs.access(path.join(destination, 'unrelated.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
 }, 45_000);
 
 it('rejects forged host, root, path and execution owner before durable input or context admission', async () => {
