@@ -6,20 +6,21 @@ import { ChildState } from '@/components/conversation/childPresentation';
 import { AgentAvatar } from '@/components/ui/AgentAvatar';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/lib/i18n';
-import type { ComposerRecipient } from './composerWorkflowState';
+import type { ComposerWorkflowRecipient } from './composerWorkflowState';
 
 /** Real family directory, not agent presets. Branch identity remains separate from the display name. */
-export function ComposerRecipientPicker({ api, identity, onSelect }: { api: ThreadsAPI; identity: ThreadIdentity; onSelect(target: ComposerRecipient): void }) {
+export function ComposerRecipientPicker({ api, identity, onSelect }: { api: ThreadsAPI; identity: ThreadIdentity; onSelect(target: ComposerWorkflowRecipient): void }) {
   const { t } = useI18n();
   const [host] = React.useState(getRuntimeEndpointGeneration), [query, setQuery] = React.useState('');
   const [members, setMembers] = React.useState<FamilyMember[]>([]), [cursor, setCursor] = React.useState<string | null>();
   const [busy, setBusy] = React.useState(false), [error, setError] = React.useState<string>();
   const pending = React.useRef<AbortController | null>(null);
   const load = React.useCallback(async (next?: string) => {
-    if (!api.family || host !== getRuntimeEndpointGeneration()) return;
+    if (host !== getRuntimeEndpointGeneration()) return;
     pending.current?.abort(); const controller = new AbortController(); pending.current = controller; setBusy(true); setError(undefined);
     try {
-      const page = await api.family.list({ runtime: 'agent', threadId: identity.threadId, branchId: identity.branchId }, { includeSelf: false, query, ...(next ? { cursor: next } : {}) }, controller.signal);
+      if (!api.family) return;
+      const page = await api.family.list(identity, { includeSelf: false, query, ...(next ? { cursor: next } : {}) }, controller.signal);
       if (controller.signal.aborted || host !== getRuntimeEndpointGeneration()) return;
       setMembers(old => next ? [...old.filter(member => !page.members.some(value => value.threadId === member.threadId)), ...page.members] : page.members); setCursor(page.nextCursor ?? null);
     } catch (cause) { if (!controller.signal.aborted && host === getRuntimeEndpointGeneration()) setError(composerWorkflowFailure(cause)); }
@@ -36,7 +37,8 @@ export function ComposerRecipientPicker({ api, identity, onSelect }: { api: Thre
         onClick={() => { if (host === getRuntimeEndpointGeneration()) onSelect({ identity: { runtime: 'agent', threadId: member.threadId, branchId: branch.branchId }, name: `${name}${member.branches.length > 1 ? ` · ${index + 1}` : ''}`, avatar: member.avatar }); }}>
         <AgentAvatar identity={member.threadId} avatar={member.avatar} size={24} /><span className="min-w-0 flex-1"><span className="block truncate">{name}</span><span className="block truncate typography-micro text-muted-foreground"><ChildState state={member.state} /> · {member.threadId} · {branch.branchId}</span></span>
       </button>;
-    }))}</div>
+    }))}
+    </div>
     {busy && <p role="status">{t('common.loading')}</p>}{!busy && !members.length && !error && <p>{t('composer.workflow.noRecipients')}</p>}
     {cursor && <Button type="button" variant="ghost" disabled={busy} onClick={() => void load(cursor)}>{t('composer.menu.more')}</Button>}
   </div>;

@@ -41,7 +41,7 @@ export function CollaborationComposer({
   memberError,
 }: {
   api: ThreadsAPI;
-  identity: ThreadIdentity;
+  identity?: ThreadIdentity;
   draftKey: string;
   referenceScope?: string;
   members: CollaborationMember[];
@@ -59,9 +59,9 @@ export function CollaborationComposer({
   const collaboration = draft.collaboration;
   const afterCurrent = collaboration?.afterCurrent ?? false;
   const targets = direct ? [direct] : (collaboration?.targets ?? (defaultTarget ? [defaultTarget] : []));
-  const pending = collaboration?.attempts?.some((attempt) => !attempt.receipt) ?? false;
+  const pending = Boolean(draft.externalInput || collaboration?.attempts?.some((attempt) => !attempt.receipt));
   const busy = collaboration?.sending ?? false;
-  const retained = Boolean(collaboration?.attempts);
+  const retained = Boolean(draft.externalInput || collaboration?.attempts);
   const memberName = (id: string) =>
     members.find((member) => member.threadId === id)?.name ||
     members.find((member) => member.threadId === id)?.agentId ||
@@ -85,17 +85,18 @@ export function CollaborationComposer({
   const latestSource = React.useRef(referenceScope); latestSource.current = referenceScope;
   const addFiles = (files: File[]) => {
     const current = useThreadDraftStore.getState().drafts[draftKey]?.collaboration;
-    if (!current?.attempts && !current?.sending) selectThreadFiles(draftKey, files);
+    if (!current?.attempts && !current?.sending && !useThreadDraftStore.getState().drafts[draftKey]?.externalInput) selectThreadFiles(draftKey, files);
   };
   const selected = (target: CollaborationTarget) =>
     targets.some((current) => current.threadId === target.threadId && current.branchId === target.branchId);
   const [recipientsOpen, setRecipientsOpen] = React.useState(false);
   const recipients = members
     .flatMap(member => (member.detail?.branches ?? []).map((branch, index) => ({ member, branch, index })))
-    .sort((a, b) => Number(a.member.threadId === identity.threadId) - Number(b.member.threadId === identity.threadId));
+    .sort((a, b) => Number(a.member.threadId === identity?.threadId) - Number(b.member.threadId === identity?.threadId));
   const send = async () => {
     const current = useThreadDraftStore.getState().drafts[draftKey] ?? draft;
-    if (current.collaboration?.sending || !api.messages || (!current.text.trim() && !current.files?.length && !current.selectedAttachments?.length && !current.markerObjects?.length && !current.images.length) || !targets.length) return;
+    if (current.externalInput || current.collaboration?.sending || (!current.text.trim() && !current.files?.length && !current.selectedAttachments?.length && !current.markerObjects?.length && !current.images.length)) return;
+    if (!api.messages || !identity || !targets.length) return;
     const snapshot = current.collaboration?.snapshot ?? { editorText: current.text, markerObjectIds: current.markerObjects?.map(object => object.id),
       markerOccurrenceIds: current.references?.map(reference => reference.id), images: current.images, fileIds: current.files?.map(file => file.id), selectedAttachmentIds: current.selectedAttachments?.map(file => file.id) };
     patch({ collaboration: { ...current.collaboration, targets, sending: true } }); setPreparationError(undefined);
@@ -145,7 +146,9 @@ export function CollaborationComposer({
       attempts.map(async (attempt) => {
         if ('receipt' in attempt && attempt.receipt) return attempt;
         try {
-          return { request: attempt.request, receipt: await api.messages!.send(identity, attempt.request) };
+          const messages = api.messages!;
+          const receipt = await messages.send(identity, attempt.request);
+          return { request: attempt.request, receipt };
         } catch (failure) {
           return {
             request: attempt.request,
@@ -282,7 +285,7 @@ export function CollaborationComposer({
               type="button"
               disabled={busy}
               className="typography-micro text-muted-foreground"
-              onClick={() => patch({ text: '', images: [], files: [], selectedAttachments: [], markerObjects: [], references: [], interactions: [], editorState: undefined, retainedContentReferences: [], collaboration: { targets } })}
+              onClick={() => patch({ text: '', images: [], files: [], selectedAttachments: [], markerObjects: [], references: [], interactions: [], editorState: undefined, retainedContentReferences: [], externalInput: undefined, externalInputSnapshot: undefined, collaboration: { targets } })}
             >
               {t('chat.messages.newDraft')}
             </button>
@@ -308,7 +311,7 @@ export function CollaborationComposer({
             type="button"
             size="icon"
             className="size-7 rounded-lg"
-            disabled={busy || (!draft.text.trim() && !draft.files?.length && !draft.selectedAttachments?.length && !draft.markerObjects?.length && !draft.images.length) || !targets.length}
+            disabled={busy || (!draft.text.trim() && !draft.files?.length && !draft.selectedAttachments?.length && !draft.markerObjects?.length && !draft.images.length) || !targets.length || !!draft.externalInput}
             onClick={() => void send()}
             aria-label={t(pending ? 'chat.messages.retry' : 'collaboration.send')}
           >

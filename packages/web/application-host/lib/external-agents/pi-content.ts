@@ -1,5 +1,6 @@
-import { presentExternalTool, type ExternalItem, type ExternalTurn } from '@varin/application-client';
+import type { ExternalItem, ExternalTurn } from '@varin/application-client';
 import { record, text, type RecordValue } from './transport.js';
+import { observedBlockImages } from './observed-images.js';
 type Item = Omit<ExternalItem, 'turnId'>;
 
 /** Pi >=1.5 wire updates carry deltas, not SDK cumulative message snapshots. */
@@ -54,16 +55,19 @@ export class PiContent {
         tool: { name: text(event.toolName), input: event.args, status: 'running' },
       };
       this.tools.set(nativeId, item);
-      this.publish(presentExternalTool(item));
+      this.publish(item);
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const id = text(event.toolCallId),
         previous = this.tools.get(id);
       if (!previous?.tool) return;
+      const output = event.result ?? event.partialResult;
+      const images = observedBlockImages(record(output).content);
       const item: Item = {
         ...previous,
+        ...(images.length ? { images } : {}),
         tool: {
           ...previous.tool,
-          output: event.result ?? event.partialResult,
+          output,
           status:
             event.type === 'tool_execution_update'
               ? 'running'
@@ -73,7 +77,7 @@ export class PiContent {
         },
       };
       this.tools.set(id, item);
-      this.publish(presentExternalTool(item));
+      this.publish(item);
     } else if (event.type === 'agent_end') {
       const messages = (Array.isArray(event.messages) ? event.messages : []).map(record);
       const last = messages.findLast((value) => value.role === 'assistant');

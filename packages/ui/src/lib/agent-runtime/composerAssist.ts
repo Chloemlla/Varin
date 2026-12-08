@@ -1,4 +1,4 @@
-import type { ThreadDispatchReceipt, ThreadIdentity, ThreadsAPI } from '@varin/application-client';
+import { type ThreadDispatchReceipt, type ThreadIdentity, type ThreadsAPI } from '@varin/application-client';
 
 /** Reads only the report owned by this exact accepted execution, never the newest child Run. */
 export async function readComposerAssistResult(api: ThreadsAPI, identity: ThreadIdentity, receipt: ThreadDispatchReceipt, signal?: AbortSignal): Promise<{ status: 'pending' } | { status: 'ready'; text: string } | { status: 'failed'; message: string }> {

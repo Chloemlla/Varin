@@ -1,6 +1,7 @@
-import { presentExternalTool, type ExternalItem } from '@varin/application-client';
+import type { ExternalItem } from '@varin/application-client';
 import { record, text, type RecordValue } from './transport.js';
 import { observedPlan } from './plan-content.js';
+import { observedBlockImages } from './observed-images.js';
 
 type Item = Omit<ExternalItem, 'turnId'>;
 interface Block {
@@ -120,8 +121,10 @@ export class ClaudeContent {
           id = this.toolId(scope, text(block.tool_use_id)),
           previous = this.tools.get(id);
         if (block.type !== 'tool_result' || !previous?.tool) continue;
+        const images = observedBlockImages(block.content);
         const item: Item = {
           ...previous,
+          ...(images.length ? { images } : {}),
           tool: {
             ...previous.tool,
             output: block.content,
@@ -129,7 +132,7 @@ export class ClaudeContent {
           },
         };
         this.tools.set(id, item);
-        this.publish(presentExternalTool(item));
+        this.publish(item);
       }
     }
   }
@@ -177,6 +180,6 @@ export class ClaudeContent {
   }
   private emit(_scope: string, block: Block) {
     if (block.item.tool) this.tools.set(block.item.id, block.item);
-    this.publish(presentExternalTool(block.item));
+    this.publish(block.item);
   }
 }

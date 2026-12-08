@@ -2,8 +2,9 @@ import { createReadStream } from 'node:fs';
 import { open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { ExternalAgentError, presentExternalTool, type ExternalItem, type ExternalNativeHistoryTurn } from '@varin/application-client';
+import { ExternalAgentError, type ExternalItem, type ExternalNativeHistoryTurn } from '@varin/application-client';
 import { nativeHistoryPage, nativeListOffset, nativeUserItem, type NativeSessionMetadata, type NativeSessionQuery, type NativeSessionResult } from './native-sessions.js';
+import { observedBlockImages } from './observed-images.js';
 import { record, text } from './transport.js';
 
 async function* entries(filename: string, signal?: AbortSignal) {
@@ -173,13 +174,15 @@ async function readIndexedTurn(file: FileHandle, indexed: IndexedTurn, signal?: 
     } else if (message.role === 'toolResult') {
       const item = tools.get(text(message.toolCallId));
       if (item?.tool) {
+        const images = observedBlockImages(content);
+        if (images.length) item.images = images;
         item.tool.output = message.content;
         item.tool.status = message.isError === true ? 'failed' : 'completed';
         item.complete = true;
       }
     }
   }
-  return { ...turn, items: turn.items.map(presentExternalTool) };
+  return turn;
 }
 
 function piHistoryChanged() {

@@ -46,7 +46,10 @@ function CapturedMarkdown({ text, offset = 0 }: { text: string; offset?: number 
   return <div ref={node => { if (node) bindRenderedMarkdownSource(node, text, offset); }} dangerouslySetInnerHTML={{ __html: renderMarkdownSync(text) }} />;
 }
 function references(identity: ConversationPresentation['identity']) {
-  return useThreadDraftStore.getState().drafts[threadComposerKey(threadHostKey(), identity)]?.markerObjects?.flatMap(object => {
+  return draftReferences(threadComposerKey(threadHostKey(), identity));
+}
+function draftReferences(key: string) {
+  return useThreadDraftStore.getState().drafts[key]?.markerObjects?.flatMap(object => {
     const reference = object.payload.kind === 'quote' ? object.payload.reference : object.payload.contentReference;
     return reference ? [{ reference }] : [];
   }) ?? [];
@@ -61,6 +64,21 @@ beforeEach(() => {
   window.getSelection = () => ({ isCollapsed: true, rangeCount: 0 }) as Selection;
   vi.spyOn(window.HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 100, left: 0, right: 100, height: 100, width: 100, x: 0, y: 0, toJSON() {} });
   container = document.createElement('div'); document.body.append(container); root = createRoot(container);
+});
+
+it('opens the image actions from a read-only thumbnail button', async () => {
+  const openImage = vi.fn();
+  await act(async () => root.render(<ChatContextMenu sessionId="preview" entries={entries} projection={projection} onRevealEntry={() => {}}>
+    <article data-turn-id="turn-a" data-conversation-entry-id="image-a">
+      <button data-chat-image onClick={openImage}><img src="data:image/png;base64,aW1hZ2U=" alt="" /><span>1</span></button>
+    </article>
+  </ChatContextMenu>));
+  await act(async () => container.querySelector('span')!.dispatchEvent(new window.Event('contextmenu', { bubbles: true, cancelable: true })));
+  const menu = container.querySelector('[role="menu"]')!;
+  expect(menu.textContent).toContain('chat.context.copyImage');
+  expect(menu.textContent).not.toContain('chat.context.quoteImage');
+  await act(async () => [...menu.querySelectorAll('button')].find(button => button.textContent === 'chat.context.openImage')!.click());
+  expect(openImage).toHaveBeenCalledOnce();
 });
 afterEach(() => { act(() => root.unmount()); container.remove(); resetEditorContextAttachments(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 

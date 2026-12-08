@@ -18,15 +18,38 @@ import { ThreadIntegrationPanel } from '../thread/ThreadIntegrationPanel';
 import { canCancelOperation } from '../thread/threadOperations';
 import { invocationOperationId, toolRecord, toolText } from './toolInvocation';
 import type { ToolViewProps } from './toolViewTypes';
-import { useExternalAgents, useExternalAgentStore } from '@/stores/useExternalAgentStore';
-import { ExternalDelegationMessage } from '../thread/ExternalDelegates';
 import { ChildNavigationContext } from './childNavigation';
+import { CollaborationAvatar } from '../thread/CollaborationAvatar';
+import { ConversationToolsContext } from '@/lib/conversationTools';
+import { directThreadBotId, isLeadThread } from '@/lib/agent-runtime/threadRole';
+
+export function ChatDelegationCard({ callId, execution, count, children }: React.PropsWithChildren<{
+  callId: string; execution?: ToolViewProps['execution']; count: number;
+}>) {
+  const { t } = useI18n();
+  const conversation = useOptionalConversationPresentation();
+  const shell = React.useContext(ConversationToolsContext);
+  const threadId = execution?.child?.execution?.parent_thread_id ?? execution?.child?.task?.parent_thread_id ?? conversation?.identity.threadId;
+  const current = conversation?.snapshot?.thread;
+  const thread = useThreadStore(state => current && current.thread_id === threadId ? current
+    : threadId ? state.threads.find(thread => thread.thread_id === threadId) : undefined);
+  const parent = useThreadStore(state => thread?.parent_thread_id
+    ? state.threads.find(candidate => candidate.thread_id === thread.parent_thread_id) : undefined);
+  const activeBot = threadId && shell?.identity?.threadId === threadId ? shell.bot : undefined;
+  const botId = thread ? directThreadBotId(thread) : activeBot?.id;
+  const bot = botId ? activeBot?.id === botId ? activeBot : shell?.bots.find(bot => bot.id === botId) : undefined;
+  const lead = thread ? isLeadThread(thread, new Map(parent ? [[parent.thread_id, parent]] : [])) : false;
+  const icon = threadId ? <CollaborationAvatar identity={threadId} member={{ avatar: thread?.avatar, botId, bot, lead }} size={22} /> : 'ai-agent';
+  return <WorkCard id={workCardId(callId)} icon={icon} title={t('chat.workProcess.delegated', { count })}>
+    <div className="work-card-body">{children}</div>
+  </WorkCard>;
+}
 
 export function ChatDelegation(props: ToolViewProps) {
   const batched = React.useContext(DelegationBatchContext);
-  const { t } = useI18n();
-  return batched ? <DelegationMember {...props} /> : <WorkCard id={workCardId(props.call.id)} icon="ai-agent"
-    title={t('chat.workProcess.delegated', { count: 1 })}><div className="work-card-body"><DelegationMember {...props} /></div></WorkCard>;
+  return batched ? <DelegationMember {...props} /> : <ChatDelegationCard callId={props.call.id} execution={props.execution} count={1}>
+    <DelegationMember {...props} />
+  </ChatDelegationCard>;
 }
 
 function DelegationMember({ call, execution, result, status, generating, output, details }: ToolViewProps) {
@@ -34,9 +57,6 @@ function DelegationMember({ call, execution, result, status, generating, output,
   const conversation = useOptionalConversationPresentation();
   const args = toolRecord(call.arguments), receipt = toolRecord(result?.details ?? execution?.result);
   const operationId = invocationOperationId(call, execution);
-  useExternalAgents();
-  const externalChildren = useExternalAgentStore(state => state.children);
-  const external = externalChildren.find(child => child.operationId === operationId);
   const original = execution?.child?.execution;
   const [expanded, setExpanded] = React.useState(false);
   const [loaded, setLoaded] = React.useState<{ id: string; execution?: DelegatedExecution }>();
@@ -66,7 +86,7 @@ function DelegationMember({ call, execution, result, status, generating, output,
   const [arrives] = React.useState(() => Boolean(generating) || (status === 'running' || status === 'stopping')
     || ['queued', 'preparing', 'starting', 'running'].includes(childState ?? ''));
   React.useEffect(() => {
-    if (external || !expanded || !operationId || !conversation?.api.collaboration || original || result?.notDispatched
+    if (!expanded || !operationId || !conversation?.api.collaboration || original || result?.notDispatched
       || generating || result?.status !== 'background' && !execution?.child) return;
     const controller = new AbortController(); setError(undefined);
     void conversation.api.collaboration.executions(conversation.identity, operationId, controller.signal).then(rows => {
@@ -74,7 +94,7 @@ function DelegationMember({ call, execution, result, status, generating, output,
         setLoaded({ id: owner, execution: rows.find(row => row.execution_id === operationId) });
     }, failure => { if (!controller.signal.aborted) setError(String(failure)); });
     return () => controller.abort();
-  }, [expanded, conversation?.api, conversation?.identity, operationId, original, owner, host, retry, result?.notDispatched, result?.status, generating, execution?.child, external]);
+  }, [expanded, conversation?.api, conversation?.identity, operationId, original, owner, host, retry, result?.notDispatched, result?.status, generating, execution?.child]);
   const childNavigation = React.useContext(ChildNavigationContext);
   const open = () => {
     if (!conversation || !threadId || !branchId) return;
@@ -88,7 +108,6 @@ function DelegationMember({ call, execution, result, status, generating, output,
     try { await conversation.api.cancelOperation(operationId); }
     catch (failure) { if (host === getRuntimeEndpointGeneration()) { setStopping(false); setError(String(failure)); } }
   };
-  if (external) return <ExternalDelegationMessage child={external} />;
   const memberState = childState ? <ChildState state={(stopping || exact?.cancel_requested || execution?.operation?.cancel_requested) && active ? 'stopping' : childState} />
     : <ToolStatus status={status} generating={generating} stopped={stopping && Boolean(active)} />;
   const activity = execution?.child?.activity?.reason;

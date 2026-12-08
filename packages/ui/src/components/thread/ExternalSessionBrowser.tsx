@@ -1,7 +1,7 @@
 import React from 'react';
 import { LegendList } from '@legendapp/list/react';
-import { createExternalAgentsHttpAPI, getRuntimeEndpointGeneration, projectPathKey, subscribeRuntimeEndpointChanged,
-  type ExternalNativeHistorySelection, type ExternalNativeHistoryPage, type ExternalNativeSession, type ThreadSourceTargets } from '@varin/application-client';
+import { createExternalAgentsHttpAPI, getRuntimeEndpointGeneration, presentExternalTool, projectPathKey, subscribeRuntimeEndpointChanged,
+  harnessReplyText, type ExternalNativeHistorySelection, type ExternalNativeHistoryPage, type ExternalNativeSession, type ThreadSourceTargets } from '@varin/application-client';
 import type { SourceResourceOwner } from '@varin/protocol';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -15,7 +15,7 @@ import { openExternalConversationFromNavigation } from '@/lib/agent-runtime/thre
 import { useExternalAgentStore } from '@/stores/useExternalAgentStore';
 import { HarnessIcon } from './HarnessIcon';
 import { ExternalObservedContent } from './ExternalObservedContent';
-import { externalObservedText } from './externalObservedText';
+import { ExternalObservedImages } from './ExternalObservedImages';
 import { useExternalSessionScan, type ScannedAgent } from './useExternalSessionScan';
 
 type Row = { agent: ScannedAgent; session: ExternalNativeSession };
@@ -157,7 +157,7 @@ function SessionBrowserBody({ generation, owner, preferred, cwd, device, open, c
     const ref = row.session.reference;
     const key = adoptionKeys.current.get(ref) ?? crypto.randomUUID();
     adoptionKeys.current.set(ref, key);
-    const result = await api.adoptNativeSession({ ...request(row), key, ...(rejoinDeleted && row.session.previouslyDeleted ? { rejoinDeleted: true } : {}) }, signal);
+    const result = await api.joinNativeSession({ ...request(row), key, ...(rejoinDeleted && row.session.previouslyDeleted ? { rejoinDeleted: true } : {}) }, signal);
     if (!signal.aborted && sameHost()) {
       adoptionKeys.current.delete(ref);
       updateSession(row.agent.id, ref, { conversationId: result.id, previouslyDeleted: undefined });
@@ -192,7 +192,7 @@ function SessionBrowserBody({ generation, owner, preferred, cwd, device, open, c
     const id = JSON.stringify([row.session.reference, checkpoint]);
     const key = copyKeys.current.get(id) ?? crypto.randomUUID();
     copyKeys.current.set(id, key);
-    const result = await api.forkNativeSession({ ...request(row), key, ...(checkpoint ? { checkpoint } : {}) }, signal);
+    const result = await api.copyNativeSession({ ...request(row), key, ...(checkpoint ? { checkpoint } : {}) }, signal);
     copyKeys.current.delete(id);
     if (!signal.aborted && sameHost()) { await openExternalConversationFromNavigation(result.id); close(); }
   });
@@ -286,14 +286,14 @@ function SessionBrowserBody({ generation, owner, preferred, cwd, device, open, c
           {turn.items.map(item => {
             const key = JSON.stringify([turn.nativeId, item.id]);
             if (item.kind === 'tool') return <div key={key} className="space-y-1">
-              <p className="typography-meta text-muted-foreground">{item.tool?.name}</p><ExternalObservedContent blocks={item.blocks} />
+              <p className="typography-meta text-muted-foreground">{item.tool?.name}</p><ExternalObservedContent blocks={presentExternalTool(viewed.agent.harness, item).blocks} />
+              {item.images?.length ? <ExternalObservedImages item={{ id: key, images: item.images }} /> : null}
             </div>;
             if (item.kind === 'reasoning' || !(item.text || item.images?.length || item.blocks?.length)) return null;
             return <div key={key} className={item.kind === 'user' ? 'whitespace-pre-wrap rounded-lg bg-muted px-3 py-2' : ''}>
-              {item.kind === 'user' ? externalObservedText(item) : <MarkdownRenderer content={externalObservedText(item)} messageId={key} variant="assistant" />}
+              {item.images?.length ? <ExternalObservedImages item={{ id: key, images: item.images }} /> : null}
+              {item.kind === 'user' ? harnessReplyText(item) : <MarkdownRenderer content={harnessReplyText(item)} messageId={key} variant="assistant" />}
               <ExternalObservedContent blocks={item.blocks} />
-              {item.images?.map((image, index) => <img key={index} loading="lazy" alt="" className="mt-1 max-h-40 max-w-full rounded object-contain"
-                src={`data:${image.mimeType};base64,${image.data}`} />)}
             </div>;
           })}
           {canCopy && turn.forkCheckpoint && <Button size="sm" variant="ghost" disabled={loading}

@@ -17,7 +17,6 @@ import { createPiSessionReader } from './pi-history.js';
 import { requirePiRpcVersion } from './pi-version.js';
 import { queryAcpSessions } from './acp-history.js';
 import { nativeSessionStore, requireNativeSessionReader, scanNativeSessionPages, type NativeSessionQuery, type NativeSessionResult } from './native-sessions.js';
-import { openCodeSessionDatabase, readOpenCodeSessionDirectory } from './opencode-session-directory.js';
 
 const defaults: ExternalAgentConfiguration[] = [
   { id: 'codex', name: 'Codex', harness: 'codex', command: 'codex', args: [], enabled: false },
@@ -71,7 +70,7 @@ export function createExternalPrograms(options: {
   const probeDirectory = path.join(options.directory, 'probe');
   const readPiSessions = createPiSessionReader();
   async function nativeSessions(config: ExternalAgentConfiguration, query: NativeSessionQuery, hostId: string,
-    canRead: (cwd: string) => Promise<boolean>, signal?: AbortSignal, programDirectory?: string, allowLocalStore = false): Promise<NativeSessionResult> {
+    canRead: (cwd: string) => Promise<boolean>, signal?: AbortSignal, programDirectory?: string): Promise<NativeSessionResult> {
     const harness = requireNativeSessionReader(config);
     const launch = harness === 'codex' || harness === 'acp' ? await executable(config) : undefined;
     const env = launch?.env ?? options.environment.getLaunchEnvironment();
@@ -95,16 +94,6 @@ export function createExternalPrograms(options: {
         return result;
       } catch {
         return { ...result, sessions: result.sessions.map(session => ({ ...session, canResume: false })) };
-      }
-    }
-    if (allowLocalStore && launch && query.action === 'list' && query.scan && !query.cwd && !query.search && !query.cursor &&
-        (config.profileId ?? config.id) === 'opencode' && config.args.length === 1 && config.args[0] === 'acp') {
-      const database = openCodeSessionDatabase(env);
-      if (database && (await stat(database).catch(() => null))?.isFile()) {
-        const version = await probeVersion(launch, signal, getExternalAgentProfile('opencode'));
-        signal?.throwIfAborted();
-        const sessions = readOpenCodeSessionDirectory(database, version);
-        if (sessions) return { action: 'list', namespace, sessions };
       }
     }
     await mkdir(probeDirectory, { recursive: true });
@@ -142,12 +131,14 @@ export function createExternalPrograms(options: {
   async function resolveExecutable(config: ExternalAgentConfiguration, env: NodeJS.ProcessEnv) {
     const profile = getExternalAgentProfile(config.profileId ?? config.id);
     assertProfilePlatform(profile, process.platform, process.arch);
-    const executable = path.isAbsolute(config.command)
+    const configured = path.isAbsolute(config.command)
       ? config.command
-      : options.environment.searchPathFor(config.command, env.PATH ?? env.Path) ?? await findInstalledExternalExecutable(config);
-    if (!executable || !(await stat(executable).catch(() => null))?.isFile())
+      : options.environment.searchPathFor(config.command, env.PATH ?? env.Path);
+    const target = configured ? { executable: configured }
+      : await findInstalledExternalExecutable(config, profile, env, options.environment);
+    if (!target || !(await stat(target.executable).catch(() => null))?.isFile())
       throw new ExternalAgentError('program_missing', `Cannot find ${config.command} on this Host`);
-    return executable;
+    return target;
   }
   async function discoverPrograms(agents: ExternalAgentConfiguration[], signal?: AbortSignal) {
     const candidates = agents.filter(agent => agent.enabled && agent.availability === 'auto');
@@ -169,20 +160,30 @@ export function createExternalPrograms(options: {
   async function executable(
     config: ExternalAgentConfiguration,
   ): Promise<{ executable: string; command: string; args: string[]; env: NodeJS.ProcessEnv }> {
-    const env = options.environment.getLaunchEnvironment();
-    const executable = await resolveExecutable(config, env);
-    if (process.platform === 'win32' && /\.cmd$/i.test(executable)) {
+    const env = { ...options.environment.getLaunchEnvironment() };
+    if (process.platform === 'win32' && config.harness === 'codex') {
+      // This is a standalone CLI launch. The desktop flag requests an OS package
+      // identity that Windows does not grant to Varin's standalone child.
+      for (const name of Object.keys(env)) {
+        if (name.toUpperCase() === 'CODEX_WINDOWS_REGISTERED_CORE') delete env[name];
+      }
+    }
+    const { executable, nodeEntry } = await resolveExecutable(config, env);
+    let entry = nodeEntry ? executable : undefined;
+    if (!entry && process.platform === 'win32' && /\.cmd$/i.test(executable)) {
       // npm shims invoke a JS entry point; run that entry directly without a shell quoting layer.
       const shim = await readFile(executable, 'utf8');
-      const entry = /"(?:%dp0%[\\/]|%~dp0)([^"\r\n]+\.(?:c?js|mjs))"/i.exec(shim)?.[1];
-      if (!entry) return { executable, command: executable, args: config.args, env };
+      const script = /"(?:%dp0%[\\/]|%~dp0)([^"\r\n]+\.(?:c?js|mjs))"/i.exec(shim)?.[1];
+      if (script) entry = path.resolve(path.dirname(executable), script);
+    }
+    if (entry) {
       const bundledNode = path.join(path.dirname(executable), 'node.exe');
-      const node = (await stat(bundledNode).catch(() => null))?.isFile() ? bundledNode
+      const node = !nodeEntry && (await stat(bundledNode).catch(() => null))?.isFile() ? bundledNode
         : options.environment.searchPathFor('node', env.PATH ?? env.Path) ?? process.execPath;
-  return {
+      return {
         executable,
         command: node,
-        args: [path.resolve(path.dirname(executable), entry), ...config.args],
+        args: [entry, ...config.args],
         env: { ...env, ...(node === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
       };
     }

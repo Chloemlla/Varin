@@ -70,6 +70,27 @@ it('existing Agent preparation changes only its own draft and does not send or d
   expect(useThreadDraftStore.getState().drafts.ordinary?.text).toBe('Ordinary draft stays');
 });
 
+it('sends from a harness-bound Thread using the native directed draft and branch identity', async () => {
+  const { api } = fixture();
+  const select = vi.fn();
+  const send = vi.fn().mockResolvedValue({ messageId: 'accepted' });
+  const harnessThread = { runtime: 'agent' as const, threadId: 'thread:harness:source', branchId: 'harness-main' };
+  const threads = { ...api, messages: { send } } as unknown as ThreadsAPI;
+  await act(async () => root.render(<ThreadHandoffForm api={threads} identity={harnessThread} draftKey="ordinary" initialText="Review the change" onRecipient={select} onDone={() => {}} />));
+  const recipientButton = [...container.querySelectorAll('button')].find(button => button.textContent?.includes('Existing Agent'))!;
+  await act(async () => recipientButton.click());
+  await click('composer.workflow.prepareMessage');
+  expect(api.family!.list).toHaveBeenCalledWith(harnessThread, expect.any(Object), expect.any(AbortSignal));
+  expect(send).not.toHaveBeenCalled();
+  const recipient = select.mock.calls[0]![0];
+  await act(async () => root.render(<ComposerDirectedInput api={threads} identity={harnessThread} draftKey="ordinary" recipient={recipient} select={() => {}} onSent={() => {}} />));
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="collaboration.send"]')!.click());
+  expect(send).toHaveBeenCalledExactlyOnceWith(harnessThread, expect.objectContaining({
+    text: 'Review the change', targetThreadId: 'recipient', targetBranchId: 'target-branch',
+  }));
+  expect(useThreadDraftStore.getState().drafts.ordinary?.text).toBe('Ordinary draft stays');
+});
+
 it('hands off selected source paths and fixed references without uploads, and rejects stale source selections before dispatch', async () => {
   const { api, dispatch, upload } = fixture();
   useThreadDraftStore.getState().patch('ordinary', { files: [], selectedAttachments: [

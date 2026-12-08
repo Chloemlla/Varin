@@ -3,6 +3,13 @@ import type { ThreadIdentity, ThreadObjectReference, ThreadSource } from '@varin
 import type { AgentRuntimeClient } from './agent-runtime-client.js';
 import { resourceSource, resourceThreadSource } from './thread-context.js';
 
+export async function readHarnessReference(runtime: Pick<AgentRuntimeClient, 'thread'>, id: string, signal?: AbortSignal) {
+  const thread = await runtime.thread(id, signal);
+  if (!thread.harness || thread.deleted_at_ms != null)
+    throw Object.assign(new Error('The referenced external conversation is unavailable'), { code: 'reference-denied' });
+  return thread;
+}
+
 const fail = (message: string): never => { throw Object.assign(new Error(message), { code: 'reference-invalid' }); };
 export function parseThreadObjectReferences(value: unknown, text: string): ThreadObjectReference[] | undefined {
   if (value === undefined) return undefined;
@@ -17,6 +24,11 @@ export function parseThreadObjectReferences(value: unknown, text: string): Threa
       if (typeof item.threadId !== 'string' || !item.threadId || typeof item.branchId !== 'string' || !item.branchId
         || Object.keys(item).some(key => !['kind', 'threadId', 'branchId', 'start', 'end'].includes(key))) return fail('Invalid task reference');
       return { kind, start, end, threadId: item.threadId, branchId: item.branchId };
+    }
+    if (kind === 'external') {
+      if (typeof item.conversationId !== 'string' || !item.conversationId.trim() ||
+          Object.keys(item).some(key => !['kind', 'conversationId', 'start', 'end'].includes(key))) return fail('Invalid external conversation reference');
+      return { kind, start, end, conversationId: item.conversationId };
     }
     if (kind === 'directory') {
       if (typeof item.path !== 'string' || !item.path.trim() || item.path.includes('\0') || Object.keys(item).some(key => !['kind', 'path', 'start', 'end'].includes(key))) return fail('Invalid directory reference');
@@ -48,6 +60,15 @@ export function createThreadObjectInputPreparer(owners: {
         seen.add(page.nextCursor); cursor = page.nextCursor;
       }
     }
+    const external = new Set(references.flatMap(item => item.kind === 'external' ? [item.conversationId] : []));
+    if (external.size) {
+      const thread = await owners.runtime.thread(input.threadId, signal);
+      for (const id of external) {
+        const conversation = await readHarnessReference(owners.runtime, id, signal);
+        if ((conversation.principal_id ?? null) !== (thread.principal_id ?? null))
+          throw Object.assign(new Error('The referenced external conversation is unavailable to the receiving Agent'), { code: 'reference-denied' });
+      }
+    }
     let source = input.source;
     let runId: string | undefined;
     if (references.some(item => item.kind === 'directory')) {
@@ -70,6 +91,8 @@ export function createThreadObjectInputPreparer(owners: {
     }
     const locators = references.map(reference => {
       if (reference.kind === 'thread') return { kind: reference.kind, label: input.text.slice(reference.start, reference.end), threadId: reference.threadId, branchId: reference.branchId };
+      if (reference.kind === 'external') return { kind: reference.kind, label: input.text.slice(reference.start, reference.end),
+        nextRead: { tool: 'read_thread', arguments: { threadId: reference.conversationId, query: { kind: 'recent' } } } };
       const directory = reference.path;
       // The picker only supplies current-source paths. References never grant access outside it.
       const root = source?.mode === 'live_root' ? source.liveRoot.canonicalRoot : undefined;

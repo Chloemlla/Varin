@@ -174,7 +174,7 @@ export function createModelWorkLocations(options: {
       if (!child || child.trigger.kind !== 'dispatch' || child.cancel_requested || child.report || child.resources_released
         || child.receipt?.run_id !== run.id || child.child_thread_id !== run.thread_id || child.child_branch_id !== run.branch_id
         || child.parent_thread_id !== thread.parent_thread_id || child.source?.kind !== 'absent'
-        || child.launch.source !== null || !isDeepStrictEqual(child.launch.lazy_work_location, lazy)
+        || !child.launch || child.launch.source !== null || !isDeepStrictEqual(child.launch.lazy_work_location, lazy)
         || !child.launch.tools.some(matchesDispatchTool)) throw denied();
       const [dispatch, parent, parentLaunch] = await Promise.all([
         runtime.operation(child.child_operation_id, signal),runtime.run(child.parent_run_id, signal),runtime.launch(child.parent_run_id, signal),
@@ -463,7 +463,6 @@ export function createModelWorkLocations(options: {
     };
     const {run,lazy} = await original();
     const prepared = await prepareDefault(run,lazy,signal);
-    if (prepared.liveRoot.canonicalRoot !== lazy.path) throw changed();
     if (!prepared.tools.includes('process_spawn')) throw denied();
     const source = resourceSource(prepared);
     if (!source || source.mode !== 'live_root') throw changed();
