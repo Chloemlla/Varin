@@ -139,11 +139,22 @@ export class ThreadAdapter {
   bindHarnessSteering(steer: NonNullable<ThreadAdapter['harnessSteering']>): void { this.harnessSteering = steer; }
   private harnessRecovery?: (threadId: string, runId: string, signal?: AbortSignal) => Promise<boolean>;
   bindHarnessRecovery(recover: NonNullable<ThreadAdapter['harnessRecovery']>): void { this.harnessRecovery = recover; }
+  private harnessMessageEdit?: (input: import('@varin/application-client').ThreadMessageEdit, principal: string | null, signal?: AbortSignal) => Promise<import('./protocol.generated.js').NavigationReceipt>;
+  bindHarnessMessageEdit(edit: NonNullable<ThreadAdapter['harnessMessageEdit']>): void { this.harnessMessageEdit = edit; }
   private harnessTerminal?: (identity: ThreadIdentity, key: string, mode: 'resume' | 'copy', principal: string | null, signal?: AbortSignal) =>
     Promise<{ threadId: string; branchId: string; cwd: string; sessionId: string }>;
   bindHarnessTerminal(open: NonNullable<ThreadAdapter['harnessTerminal']>): void { this.harnessTerminal = open; }
   private refreshHarnessHistory?: (identity: ThreadIdentity, principal: string | null, signal?: AbortSignal) => Promise<void>;
   bindHarnessHistory(refresh: NonNullable<ThreadAdapter['refreshHarnessHistory']>): void { this.refreshHarnessHistory = refresh; }
+  private harnessOptions?: (threadId: string, refresh: boolean, canResume: boolean, signal?: AbortSignal) => ReturnType<import('@varin/application-client').ThreadsAPI['harnessOptions']>;
+  bindHarnessOptions(read: NonNullable<ThreadAdapter['harnessOptions']>): void { this.harnessOptions = read; }
+
+  async readHarnessOptions(identity: ThreadIdentity, refresh: boolean, signal?: AbortSignal) {
+    const thread = await this.requireIdentity(identity, signal);
+    if (!thread.harness?.hasSession || !this.harnessOptions)
+      throw Object.assign(new Error('This Thread has no external Agent session'), { code: 'harness-session-unavailable' });
+    return this.harnessOptions(thread.thread_id, refresh, !thread.branches.some(branch => branch.active_run_id), signal);
+  }
 
   async synchronizeHarnessHistory(identity: ThreadIdentity, signal?: AbortSignal) {
     const thread = await this.requireIdentity(identity, signal);
@@ -1074,6 +1085,19 @@ export class ThreadAdapter {
     const { runtime: _, ...command } = input;
     return this.runtime.navigate(command, signal);
   }
+  private async editMessage(input: import('@varin/application-client').ThreadMessageEdit, thread: import('@varin/protocol').ThreadSummary) {
+    if (thread.harness) {
+      if (!this.harnessMessageEdit) throw new Error('The external Agent history editor is unavailable');
+      return this.harnessMessageEdit(input, thread.principal_id ?? null);
+    }
+    const { threadId, branchId, key, entryId, expectedHeadId } = input;
+    const previous = await this.runtime.navigationReceipt({ threadId, branchId, key });
+    if (previous) return previous;
+    const selected = await this.runtime.prepareNavigation({ threadId, branchId, entryId });
+    if (!selected.editorEntry || selected.expectedHeadId !== expectedHeadId)
+      throw new Error('The conversation changed. Open the message again to edit it.');
+    return this.runtime.navigate({ threadId, branchId, key, expectedHeadId, targetHeadId: selected.targetHeadId });
+  }
   async navigationReceipt(input: ThreadIdentity & { key: string }, signal?: AbortSignal) {
     await this.requireIdentity(input);
     return this.runtime.navigationReceipt({ threadId: input.threadId, branchId: input.branchId, key: input.key }, signal);
@@ -1278,6 +1302,9 @@ export class ThreadAdapter {
     let admissionStarted = false;
     try {
       const thread = await this.requireIdentity(input);
+      const navigationKey = input.editEntryId === undefined ? undefined : `edit:${input.key}`;
+      const edit = async () => navigationKey ? this.editMessage({ runtime: input.runtime, threadId: input.threadId, branchId: input.branchId,
+        key: navigationKey, entryId: input.editEntryId!, expectedHeadId: input.expectedHead }, thread) : undefined;
       if (thread.harness) {
         const branch = thread.branches.find(candidate => candidate.branch_id === input.branchId)!;
         const previous = branch.latest_run?.configuration;
@@ -1286,8 +1313,9 @@ export class ThreadAdapter {
         });
         const original = previous && typeof previous === 'object' ? previous : {};
         const configuration = input.harnessOptions ?? original;
+        await edit();
         const command: InputEnqueueParams = { key: input.key, threadId: input.threadId, branchId: input.branchId,
-          mode: 'next_run', input: prepared, configuration };
+          mode: 'next_run', input: prepared, configuration, ...(navigationKey ? { navigationKey } : {}) };
         admissionStarted = true;
         const accepted = await admitThreadInput('runtime.input.enqueue', () => this.runtime.enqueue(command), () => this.runtime.enqueueReceipt(command));
         void this.continueLaunch(accepted.run_id).catch(() => undefined);
@@ -1300,6 +1328,8 @@ export class ThreadAdapter {
         this.assertImagesSupported(input.images, model.configuration);
         const preparedInput = await this.prepareInput(input, undefined, { rawReferences: Boolean(input.references?.length || input.contentReferences?.length || input.contentReferenceOccurrences?.length), acceptsImages: model.configuration.acceptsImages !== false });
         const credentialScope = await model.credentialOwner.scope();
+        const edited = await edit();
+        if (edited) input = { ...input, expectedHead: edited.headId ?? null };
         if (input.source === undefined && this.runtime.inheritedInputReceipt) {
           // Resolve only the original Host-derived fallback before consulting mutable project,
           // device or source owners. Rust still compares the complete original input intent.

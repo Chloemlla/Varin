@@ -15,8 +15,10 @@ import {
   type ExternalConversationSnapshot,
   type ExternalItem,
   type ExternalNativeHistoryPage,
-  type ExternalNativeHistoryTurn,
   type ExternalNativeHistorySelection,
+  type ExternalNativeJoinInput,
+  type ExternalNativeJoinReceipt,
+  type ExternalNativeJoinStage,
   type ExternalNativeSessionPage,
   type ExternalNativeSessionScan,
   type ProjectEntry,
@@ -38,7 +40,8 @@ import { createExternalPrograms, externalProgramConfigurations, validateExternal
 import { removePrivateExternalWorkspace } from './private-workspace.js';
 import { cacheableCapabilities, capabilityConfiguration } from './capability-cache.js';
 import { connectCodex } from './codex.js';
-import { NATIVE_SESSION_READERS, nativeSessionStore, requireNativeSessionReader, type NativeSessionMetadata, type NativeSessionQuery, type NativeSessionReader, type NativeTerminalSession } from './native-sessions.js';
+import { NATIVE_SESSION_READERS, nativeSessionStore, requireNativeSessionReader, type NativeHistoryBatchReader, type NativeHistoryRead,
+  type NativeHistoryResult, type NativeSessionMetadata, type NativeSessionQuery, type NativeSessionReader, type NativeSessionResult, type NativeTerminalSession } from './native-sessions.js';
 import { managedTerminalSessionId } from '../terminal/managed-owner.js';
 import { connectPi } from './pi.js';
 import { connectAcp } from './acp.js';
@@ -49,14 +52,25 @@ import type { ExternalAgentDeploymentPolicy } from '../deployment/policy.js';
 import type { SourceResourceOwner } from '@varin/protocol';
 import { ExternalConversationLifecycle } from './conversation-lifecycle.js';
 import { nativeSessionProject } from './native-session-projects.js';
-import { askHarnessQuestion, prepareHarnessImport, type HarnessRunInput, type HarnessThreadBinding } from './thread-owner.js';
+import { askHarnessQuestion, prepareHarnessImportTurn, type HarnessRunInput, type HarnessThreadBinding, type HarnessMessageEdit } from './thread-owner.js';
 import type { DriverRunOutcome } from '../kernel/protocol.generated.js';
 import type { ThreadAttachmentOwner } from '../kernel/thread-attachments.js';
 import { permissionService } from '../kernel/permission-service.js';
 
 type HarnessDraftInput = { key: string; configurationId: string; source?: {resourceOwner:import("@varin/protocol").SourceResourceOwner;path:string;expectedWorkspaceId?:string}; cwd?: string; title?: string; organization?: import('@varin/application-client').ConversationOrganizationPlacement };
+function claudeReportsSuggestions(version?: string): boolean {
+  // Agent SDK 0.2.49 documents the prompt_suggestion message for Claude Code 2.1.49.
+  const match = version?.match(/\b(\d+)\.(\d+)\.(\d+)\b/u);
+  if (!match) return true;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  return major! > 2 || major === 2 && (minor! > 1 || minor === 1 && patch! >= 49);
+}
 type Spawn = ReturnType<typeof createKernelProcessService>['spawn'];
-type OriginalHistoryPage = Pick<ExternalNativeHistoryPage, 'turns' | 'nextCursor'>;
+type SelectedNativeSession = Pick<NativeHistoryRead, 'namespace' | 'nativeId' | 'cwd'> & { projectId?: string };
+type HarnessImportReceipt = { threadId: string; branchId: string; head: string | null; created: boolean };
+type HarnessImportTarget = { threadId: string; branchId: string; principalId: string | null; binding: HarnessThreadBinding;
+  organization?: import('@varin/application-client').ConversationOrganizationPlacement; rejoinDeleted?: true };
+type HarnessImportAnchor = { anchor: string | null; restoreImages?: boolean };
 function boundConversation(id: string, binding: HarnessThreadBinding): ExternalConversation {
   return {
     id, revision: 0, configurationId: binding.configurationId, profileId: binding.profileId, harness: binding.harness,
@@ -67,10 +81,15 @@ function boundConversation(id: string, binding: HarnessThreadBinding): ExternalC
 }
 interface ThreadConnection {
   conversation: ExternalConversation;
+  optionsOnly?: true;
+  promptSuggestions?: boolean;
   bind(sessionId: string, namespace: string, capabilities: import('@varin/application-client').ExternalAgentCapabilities, cwd: string): Promise<void>;
 }
 interface Live {
   cwd: string;
+  namespace: string;
+  optionsOnly?: boolean;
+  promptSuggestions?: boolean;
   attachments?: ExternalAttachmentOwner;
   remoteAttachments?: <T extends Pick<ExternalAttachmentOwner, 'readExternal' | 'externalPath'>>(owner: T) => T;
   configuration: ExternalAgentConfiguration;
@@ -98,6 +117,8 @@ interface ExternalTerminalOwner {
 }
 
 export class ExternalAgentsService {
+  private nextSteps?: Pick<import('../model-text/next-step.js').NextStepService, 'nativeEnabled' | 'trackNative' | 'cancelNative'>;
+  bindNextSteps(owner: NonNullable<ExternalAgentsService['nextSteps']>): void { this.nextSteps = owner; }
   private readonly historyReferenceKey = randomBytes(32);
   private readonly installer: ExternalAgentInstaller;
   private readonly programs: ReturnType<typeof createExternalPrograms>;
@@ -116,6 +137,7 @@ export class ExternalAgentsService {
     return this.programs.connectProgramGateway(configuration, launch, signal);
   }
   private readonly connections = new Map<string, Live>();
+  private readonly messageEdits = new Set<string>();
   private readonly threadSteering = new Map<string, (input: QueuedInput, signal?: AbortSignal) => Promise<void>>();
   private readonly connecting = new Map<string, Promise<Live>>();
   private readonly terminalObservers = new Map<string, AbortController>();
@@ -452,19 +474,20 @@ export class ExternalAgentsService {
       ...(instructions ? { authenticationInstructions: instructions } : {}),
       ...(live ? {capabilities:live.connection.capabilities,capabilitySource:'connection'} : capabilityCache ? {capabilities:capabilityCache.capabilities,capabilitySource:'cache',capabilitiesCheckedAt:capabilityCache.cachedAt} : {capabilitySource:'unknown'}) };
   }
-  private nativeReference(namespace: string, configurationId: string, principal: string | null, nativeId: string, cwd?: string) {
-    const payload = Buffer.from(JSON.stringify([namespace, configurationId, principal, nativeId, cwd])).toString('base64url');
+  private nativeReference(namespace: string, configurationId: string, principal: string | null, nativeId: string, cwd?: string, projectId?: string) {
+    const payload = Buffer.from(JSON.stringify([namespace, configurationId, principal, nativeId, cwd, projectId])).toString('base64url');
     return `${payload}.${createHmac('sha256', this.historyReferenceKey).update(payload).digest('base64url')}`;
   }
-  private resolveNativeReference(reference: string, configurationId: string, principal: string | null) {
+  private resolveNativeReference(reference: string, configurationId: string, principal: string | null): SelectedNativeSession {
     const [payload, signature, extra] = reference.split('.');
     if (payload && signature && extra === undefined) {
       const expected = createHmac('sha256', this.historyReferenceKey).update(payload).digest();
       const received = Buffer.from(signature, 'base64url');
       if (received.length === expected.length && timingSafeEqual(expected, received)) {
-        const [store, configuration, owner, nativeId, cwd] = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        const [store, configuration, owner, nativeId, cwd, projectId] = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
         if (typeof store === 'string' && configuration === configurationId && owner === principal && typeof nativeId === 'string')
-          return { namespace: store, nativeId, ...(typeof cwd === 'string' ? { cwd } : {}) };
+          return { namespace: store, nativeId, ...(typeof cwd === 'string' ? { cwd } : {}),
+            ...(typeof projectId === 'string' ? { projectId } : {}) };
       }
     }
     throw new ExternalAgentError('native_reference_expired', 'Refresh the session list to get its current reference', 409);
@@ -474,31 +497,49 @@ export class ExternalAgentsService {
     const managed = await this.installer.inspect(config);
     return this.programs.nativeSessions(config, query, hostId, canRead, signal, managed?.directory);
   };
-  private async queryNativeSessions(selection: ExternalNativeHistorySelection, query: NativeSessionQuery, signal?: AbortSignal) {
-    if (selection.resourceOwner?.kind === 'managed_host') {
-      if (!this.deps.managed) throw new ExternalAgentError('native_history_unsupported', 'Native session browsing is unavailable on this execution Host');
-      const owner = this.deps.managed(), resource = selection.resourceOwner;
-      // Apply coordinator profile policy as well as the target's own program policy.
-      if (this.deps.deployment?.profiles) await this.configuration(selection.configurationId, resource);
-      const read = async () => (await owner.source(resource, signal)).externalNativeSessions({
-        configurationId: selection.configurationId, coordinatorHostId: owner.coordinatorHostId, query,
-      }, signal);
-      return owner.withSourceUse ? owner.withSourceUse(resource, read, signal) : read();
-    }
+  managedNativeHistoryBatch: NativeHistoryBatchReader = async (id, reads, hostId, canRead, report, signal) => {
+    const config = await this.configuration(id);
+    const managed = await this.installer.inspect(config);
+    return this.programs.nativeHistoryBatch(config, reads, hostId, canRead, report, signal, managed?.directory);
+  };
+  private async nativeSessionHostId() {
     await this.deps.kernel.start();
     const hostId = this.deps.kernel.handshake?.hostId;
     if (!hostId) throw new Error('The native session Host identity is unavailable');
-    return this.managedNativeSessions(selection.configurationId, query, hostId, async () => true, signal);
+    return hostId;
   }
-  private async projectNativeSessions(sessions: NativeSessionMetadata[], namespace: string, configurationId: string, principal: string | null, signal?: AbortSignal) {
+  private async withManagedNativeSessions<T>(resource: Extract<SourceResourceOwner, { kind: 'managed_host' }>,
+    work: (client: Awaited<ReturnType<ManagedExternalOwner['source']>>, coordinatorHostId: string) => Promise<T>, signal?: AbortSignal) {
+    if (!this.deps.managed) throw new ExternalAgentError('native_history_unsupported', 'Native session browsing is unavailable on this execution Host');
+    const owner = this.deps.managed();
+    const read = async () => work(await owner.source(resource, signal), owner.coordinatorHostId);
+    return owner.withSourceUse ? owner.withSourceUse(resource, read, signal) : read();
+  }
+  private async queryNativeSessions(selection: ExternalNativeHistorySelection, query: NativeSessionQuery, signal?: AbortSignal, config?: ExternalAgentConfiguration) {
+    if (selection.resourceOwner?.kind === 'managed_host') {
+      // Apply coordinator profile policy as well as the target's own program policy.
+      if (this.deps.deployment?.profiles && !config) await this.configuration(selection.configurationId, selection.resourceOwner);
+      return this.withManagedNativeSessions(selection.resourceOwner, (client, coordinatorHostId) =>
+        client.externalNativeSessions({ configurationId: selection.configurationId, coordinatorHostId, query }, signal), signal);
+    }
+    const hostId = await this.nativeSessionHostId();
+    if (!config) return this.managedNativeSessions(selection.configurationId, query, hostId, async () => true, signal);
+    const managed = await this.installer.inspect(config);
+    return this.programs.nativeSessions(config, query, hostId, async () => true, signal, managed?.directory);
+  }
+  private async projectNativeSessions(sessions: NativeSessionMetadata[], namespace: string, configurationId: string,
+    principal: string | null, signal?: AbortSignal, projectFor?: (cwd: string) => ProjectEntry | undefined) {
     if (!sessions.length) return [];
     type Bindings = Record<string, { conversationId?: string; previouslyDeleted?: true }>;
     const requested = { namespace, sessionIds: sessions.map(v => v.nativeId), principalId: principal };
     const bound = await this.command<Bindings>({ action: 'harness_thread_lookup', ...requested }, signal);
-    return sessions.map(({ nativeId, ...session }) => ({
-      ...session, reference: this.nativeReference(namespace, configurationId, principal, nativeId, session.cwd),
-      ...(Object.hasOwn(bound, nativeId) ? bound[nativeId] : {}),
-    }));
+    return sessions.map(({ nativeId, createdAt: _createdAt, ...session }) => {
+      const project = projectFor?.(session.cwd);
+      return { ...session, reference: this.nativeReference(namespace, configurationId, principal, nativeId, session.cwd, project?.id),
+        ...(Object.hasOwn(bound, nativeId) ? bound[nativeId] : {}),
+        ...(project ? { project: { id: project.id, label: project.label || project.path } } : {}),
+      };
+    });
   }
   async nativeSessions(input: ExternalNativeHistorySelection & { cwd?: string; search?: string; cursor?: string }, principal: string | null, signal?: AbortSignal): Promise<ExternalNativeSessionPage> {
     const { configurationId, resourceOwner: _owner, ...filters } = input;
@@ -510,51 +551,193 @@ export class ExternalAgentsService {
     const page = await this.queryNativeSessions(selection, { action: 'list', scan: true }, signal);
     if (page.action !== 'list') throw new Error('Invalid native session list');
     const resumable = page.sessions.filter(session => session.canResume !== false);
-    const [sessions, projects] = await Promise.all([
-      this.projectNativeSessions(resumable, page.namespace, selection.configurationId, principal, signal),
-      this.nativeOrganization?.projects() ?? [],
-    ]);
-    return { unavailableCount: page.sessions.length - resumable.length, sessions: sessions.map(session => {
-      const project = nativeSessionProject(projects, session.cwd, selection.resourceOwner);
-      return project ? { ...session, project: { id: project.id, label: project.label || project.path } } : session;
-    }) };
+    const projects = await this.nativeOrganization?.projects() ?? [];
+    const byDirectory = new Map<string, ProjectEntry | undefined>();
+    const sessions = await this.projectNativeSessions(resumable, page.namespace, selection.configurationId, principal, signal, cwd => {
+      if (!byDirectory.has(cwd)) byDirectory.set(cwd, nativeSessionProject(projects, cwd, selection.resourceOwner));
+      return byDirectory.get(cwd);
+    });
+    return { unavailableCount: page.sessions.length - resumable.length, sessions };
   }
-  private async readNativeSelection(input: ExternalNativeHistorySelection & { reference: string; cursor?: string }, principal: string | null, signal?: AbortSignal) {
-    const selected = this.resolveNativeReference(input.reference, input.configurationId, principal);
-    const page = await this.queryNativeSessions(input, { action: 'read', ...selected, ...(input.cursor ? { cursor: input.cursor } : {}) }, signal);
-    if (page.action !== 'read' || page.namespace !== selected.namespace || page.session.nativeId !== selected.nativeId)
-      throw new Error('The native session history belongs to another binding');
-    return page;
+  private async readNativeHistory(selection: ExternalNativeHistorySelection, query: NativeHistoryRead, signal?: AbortSignal, config?: ExternalAgentConfiguration) {
+    const result = await this.queryNativeSessions(selection, query, signal, config);
+    return this.validateNativeHistory(query, result);
   }
-  private async readOriginalHistory(c: ExternalConversation, namespace: string, sessionId: string, cursor?: string, signal?: AbortSignal) {
-    const resourceOwner = c.executionSource?.resource_owner;
-    const page = await this.queryNativeSessions({
-      configurationId: c.configurationId, ...(resourceOwner ? { resourceOwner } : {}),
-    }, { action: 'read', namespace, nativeId: sessionId, cwd: c.cwd, ...(cursor ? { cursor } : {}) }, signal);
-    if (page.action !== 'read' || page.namespace !== namespace || page.session.nativeId !== sessionId)
-      throw new Error('The original Agent history binding changed');
-    return page;
+  private validateNativeHistory(query: NativeHistoryRead, result: NativeSessionResult): NativeHistoryResult {
+    if (result.action !== 'read' || result.session.nativeId !== query.nativeId)
+      throw new Error('The native history belongs to another session');
+    if (query.complete && result.nextCursor !== undefined)
+      throw new ExternalAgentError('native_history_incomplete', 'Update the execution device to read the complete session history', 409);
+    return result;
+  }
+  private readBoundHistory(binding: HarnessThreadBinding, session: NonNullable<HarnessThreadBinding['session']>, through?: string, signal?: AbortSignal) {
+    const resourceOwner = binding.source?.resource_owner;
+    return this.readNativeHistory({ configurationId: binding.configurationId, ...(resourceOwner ? { resourceOwner } : {}) },
+      { action: 'read', namespace: session.namespace, nativeId: session.sessionId, cwd: binding.cwd, complete: true,
+        ...(through ? { through } : {}) }, signal);
   }
   async nativeHistory(input: ExternalNativeHistorySelection & { reference: string; cursor?: string }, principal: string | null, signal?: AbortSignal): Promise<ExternalNativeHistoryPage> {
-    const { session, namespace, turns, nextCursor } = await this.readNativeSelection(input, principal, signal);
+    const { projectId: _project, ...selected } = this.resolveNativeReference(input.reference, input.configurationId, principal);
+    const { session, namespace, turns, nextCursor } = await this.readNativeHistory(input, { action: 'read', ...selected,
+      ...(input.cursor ? { cursor: input.cursor } : {}) }, signal);
     return { turns, nextCursor, session: (await this.projectNativeSessions([session], namespace, input.configurationId, principal, signal))[0]! };
   }
-  async renameNativeSession(input: ExternalNativeHistorySelection & { reference: string; title: string }, principal: string | null, signal?: AbortSignal) {
-    const { namespace, nativeId } = this.resolveNativeReference(input.reference, input.configurationId, principal);
-    const title = input.title.trim();
-    if (!title) throw new ExternalAgentError('invalid_request', 'An Agent session title is required');
-    signal?.throwIfAborted();
-    const result = await this.queryNativeSessions(input, { action: 'rename', namespace, nativeId, title });
-    if (result.action !== 'rename' || result.namespace !== namespace || result.session.nativeId !== nativeId || result.session.title !== title)
-      throw new ExternalAgentError('native_rename_unconfirmed', 'Refresh the original Agent session to verify its title', 409);
-    return (await this.projectNativeSessions([result.session], namespace, input.configurationId, principal))[0]!;
+  async importNativeThread(input: ExternalNativeJoinInput & Pick<ExternalNativeHistorySelection, 'resourceOwner'>, principal: string | null, signal?: AbortSignal) {
+    const selected = this.resolveNativeReference(input.reference, input.configurationId, principal);
+    const config = await this.configuration(input.configurationId, input.resourceOwner);
+    const place = this.nativeAdoptionPlacement(principal, input.resourceOwner, signal);
+    return (await this.importOneNativeHistory(config, input.resourceOwner, this.fullNativeRead(selected), history =>
+      this.nativeAdoptionTarget(input, config, history, principal, () => place(selected, history.session.cwd), signal), signal))!;
   }
-  async importNativeThread(input: ExternalNativeHistorySelection & { reference: string; key: string; rejoinDeleted?: true }, principal: string | null, signal?: AbortSignal) {
-    const history = await this.readNativeSelection(input, principal, signal);
+  private fullNativeRead({ namespace, nativeId, cwd }: SelectedNativeSession): NativeHistoryRead {
+    return { action: 'read', namespace, nativeId, complete: true, stream: true, ...(cwd ? { cwd } : {}) };
+  }
+  private async readNativeHistoryBatch(config: ExternalAgentConfiguration, resourceOwner: SourceResourceOwner | undefined,
+    reads: NativeHistoryRead[], report: Parameters<NativeHistoryBatchReader>[4], signal?: AbortSignal, stopped = () => false) {
+    if (resourceOwner?.kind === 'managed_host') {
+      return this.withManagedNativeSessions(resourceOwner, async (client, coordinatorHostId) => {
+        if (!stopped()) await client.externalNativeHistoryBatch({ configurationId: config.id, coordinatorHostId, reads, batchId: randomUUID() }, report, signal);
+      }, signal);
+    }
+    const managed = await this.installer.inspect(config);
+    const hostId = await this.nativeSessionHostId();
+    if (!stopped()) await this.programs.nativeHistoryBatch(config, reads, hostId, async () => true, report, signal, managed?.directory);
+  }
+  private async importOneNativeHistory(config: ExternalAgentConfiguration, resourceOwner: SourceResourceOwner | undefined,
+    query: NativeHistoryRead, target: (history: NativeHistoryResult) => Promise<HarnessImportTarget | undefined>,
+    signal?: AbortSignal, known?: HarnessImportAnchor) {
+    const writer = this.nativeHistoryWriter(query, target, signal, known);
+    let result: (HarnessImportReceipt & { title: string }) | undefined;
+    let finished = false;
+    try {
+      await this.readNativeHistoryBatch(config, resourceOwner, [query], async receipt => {
+        if ('page' in receipt) await writer.append(receipt.page);
+        else if ('history' in receipt) {
+          result = await writer.commit(receipt.history);
+          finished = true;
+        } else if ('error' in receipt) {
+          throw receipt.code ? new ExternalAgentError(receipt.code, receipt.error, receipt.status) : new Error(receipt.error);
+        }
+      }, signal);
+      if (!finished) throw new Error('The Agent did not return the requested session');
+      return result;
+    } finally {
+      await writer.abort();
+    }
+  }
+  async importNativeThreads(sessions: ExternalNativeJoinInput[], resourceOwner: SourceResourceOwner | undefined, principal: string | null,
+    report: (receipt: ExternalNativeJoinReceipt) => Promise<void>, signal?: AbortSignal,
+    { stopped = () => false, progress }: { stopped?(): boolean; progress?(key: string, stage: ExternalNativeJoinStage): Promise<void> } = {}) {
+    type Selection = { input: ExternalNativeJoinInput; selected: SelectedNativeSession };
+    const groups = new Map<string, Selection[]>();
+    const failure = (key: string, error: unknown) => report({ key, error: error instanceof Error ? error.message : String(error) });
+    const place = this.nativeAdoptionPlacement(principal, resourceOwner, signal);
+    for (const input of sessions) {
+      signal?.throwIfAborted();
+      if (stopped()) return;
+      try {
+        const selected = this.resolveNativeReference(input.reference, input.configurationId, principal);
+        const group = groups.get(input.configurationId) ?? [];
+        group.push({ input, selected });
+        groups.set(input.configurationId, group);
+      } catch (error) { await failure(input.key, error); }
+    }
+    for (const [configurationId, group] of groups) {
+      if (stopped()) break;
+      const pending = new Set(group.keys());
+      let current: number | undefined;
+      let writer: ReturnType<ExternalAgentsService['nativeHistoryWriter']> | undefined;
+      let writeError: string | undefined;
+      try {
+        const config = await this.configuration(configurationId, resourceOwner);
+        if (stopped()) break;
+        const reads = group.map(({ selected }) => this.fullNativeRead(selected));
+        const onRead: Parameters<NativeHistoryBatchReader>[4] = async receipt => {
+          const row = group[receipt.index];
+          if (!row || !pending.has(receipt.index)) throw new Error('Invalid native history receipt');
+          const { input, selected } = row;
+          if ('stage' in receipt) {
+            current = receipt.index;
+            await progress?.(input.key, receipt.stage);
+            return;
+          }
+          writer ??= this.nativeHistoryWriter(reads[receipt.index]!, history =>
+            this.nativeAdoptionTarget({ ...input, ...(resourceOwner ? { resourceOwner } : {}) },
+              config, history, principal, () => place(selected, history.session.cwd), signal), signal);
+          if ('page' in receipt) {
+            if (writeError === undefined) {
+              try { await writer.append(receipt.page); }
+              catch (error) {
+                signal?.throwIfAborted();
+                writeError = error instanceof Error ? error.message : String(error);
+                await writer.abort();
+              }
+            }
+            return;
+          }
+          pending.delete(receipt.index);
+          current = undefined;
+          let outcome: ExternalNativeJoinReceipt;
+          try {
+            if ('error' in receipt) {
+              outcome = { key: input.key, error: writeError ?? receipt.error };
+            } else if (writeError !== undefined) {
+              outcome = { key: input.key, error: writeError };
+            } else {
+              await progress?.(input.key, { step: 'write' });
+              const imported = (await writer.commit(receipt.history))!;
+              outcome = { key: input.key, id: imported.threadId, adoptionStatus: imported.created ? 'added' : 'existing' };
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            outcome = { key: input.key, error: error instanceof Error ? error.message : String(error) };
+          } finally {
+            await writer.abort();
+            writer = undefined;
+            writeError = undefined;
+          }
+          await report(outcome);
+          return !stopped();
+        };
+        await this.readNativeHistoryBatch(config, resourceOwner, reads, onRead, signal, stopped);
+        if (!stopped() && pending.size) throw new Error('The Agent did not return all requested sessions');
+      } catch (error) {
+        signal?.throwIfAborted();
+        for (const index of pending) {
+          if (stopped() && index !== current) continue;
+          await failure(group[index]!.input.key, error);
+        }
+      } finally {
+        await writer?.abort();
+      }
+    }
+  }
+  private nativeAdoptionPlacement(principal: string | null, resourceOwner?: SourceResourceOwner, signal?: AbortSignal) {
+    const organization = this.nativeOrganization;
+    let projects: Promise<Map<string, ProjectEntry>> | undefined;
+    const byDirectory = new Map<string, string | undefined>();
+    const placements = new Map<string, ReturnType<NonNullable<ExternalAgentsService['nativeOrganization']>['placement']>>();
+    return async (selected: SelectedNativeSession, cwd: string) => {
+      if (!organization) return undefined;
+      const registered = await (projects ??= organization.projects().then(entries => new Map(entries.map(project => [project.id, project]))));
+      const hint = selected.cwd === cwd && selected.projectId ? registered.get(selected.projectId) : undefined;
+      if (!byDirectory.has(cwd)) {
+        const project = hint && nativeSessionProject([hint], cwd, resourceOwner) || nativeSessionProject([...registered.values()], cwd, resourceOwner);
+        byDirectory.set(cwd, project?.id);
+      }
+      const projectId = byDirectory.get(cwd);
+      if (!projectId) return undefined;
+      let placement = placements.get(projectId);
+      if (!placement) { placement = organization.placement(principal, projectId, signal); placements.set(projectId, placement); }
+      return placement;
+    };
+  }
+  private async nativeAdoptionTarget(input: Pick<ExternalNativeJoinInput, 'key' | 'rejoinDeleted'> & Pick<ExternalNativeHistorySelection, 'resourceOwner'>,
+    config: ExternalAgentConfiguration, history: NativeHistoryResult, principal: string | null,
+    place: () => ReturnType<NonNullable<ExternalAgentsService['nativeOrganization']>['placement']>, signal?: AbortSignal) {
     const { session, namespace } = history;
     if (session.state === 'active' || session.canResume === false)
       throw new ExternalAgentError('native_session_unavailable', 'Stop the original Agent and choose a session it can resume', 409);
-    const config = await this.configuration(input.configurationId, input.resourceOwner);
     const harness = requireNativeSessionReader(config);
     const digest = createHash('sha256').update(JSON.stringify(['harness-thread', principal, input.key])).digest('hex');
     const threadId = 'thread:' + digest;
@@ -566,19 +749,64 @@ export class ExternalAgentsService {
       configurationId: config.id, profileId: config.profileId ?? config.id, harness, cwd: session.cwd, source,
       session: { namespace, sessionId: session.nativeId }, capabilities: null,
     };
-    const turns = await prepareHarnessImport(binding, history,
-      cursor => this.readNativeSelection({ ...input, cursor }, principal, signal), signal);
-    const project = this.nativeOrganization && nativeSessionProject(await this.nativeOrganization.projects(), session.cwd, input.resourceOwner);
-    const organization = project && await this.nativeOrganization?.placement(principal, project.id, signal);
-    const imported = await this.command<{ threadId: string; branchId: string; head: string | null; created: boolean }>({
-      action: 'harness_thread_import', input: { threadId, branchId, principalId: principal, title: session.title, binding, turns,
-        ...(organization ? { organization } : {}),
-        ...(input.rejoinDeleted ? { rejoinDeleted: true } : {}) },
-    }, signal);
-    return { ...imported, title: session.title };
+    const organization = await place();
+    return { threadId, branchId, principalId: principal, binding,
+      ...(organization ? { organization } : {}),
+      ...(input.rejoinDeleted ? { rejoinDeleted: true as const } : {}) };
+  }
+  private nativeHistoryWriter(query: NativeHistoryRead, target: (history: NativeHistoryResult) => Promise<HarnessImportTarget | undefined>,
+    signal?: AbortSignal, known?: HarnessImportAnchor) {
+    const completeHistory = !known || known.anchor === null || known.restoreImages === true;
+    let destination: Promise<HarnessImportTarget | undefined> | undefined;
+    let importId: string | undefined;
+    let reachedAnchor = false;
+    const begin = async (spec: HarnessImportTarget, title: string) => {
+      if (importId) return importId;
+      importId = randomUUID();
+      await this.command({ action: 'harness_thread_import_begin', importId, input: { ...spec, title, completeHistory } }, signal);
+      return importId;
+    };
+    const append = async (history: NativeHistoryResult) => {
+      this.validateNativeHistory(query, history);
+      const spec = await (destination ??= target(history));
+      if (!spec) return;
+      // The reader sends newest turns first. Keep the anchor for Catalog to
+      // prove the suffix and retain only missing-image candidates before it.
+      for (let i = history.turns.length - 1; i >= 0; --i) {
+        signal?.throwIfAborted();
+        const source = history.turns[i]!;
+        const isAnchor = source.nativeId === known?.anchor;
+        const contents = !reachedAnchor && !isAnchor ? 'all' : known?.restoreImages ? 'images' : 'anchor';
+        if (isAnchor) reachedAnchor = true;
+        else if (reachedAnchor && contents === 'anchor') continue;
+        const turn = prepareHarnessImportTurn(spec.binding, source, contents);
+        if (!turn || (!isAnchor && contents === 'images' && !turn.entries.length)) continue;
+        const id = await begin(spec, history.session.title);
+        await this.command({ action: 'harness_thread_import_append', importId: id, turn }, signal);
+      }
+    };
+    return {
+      append,
+      commit: async (history: NativeHistoryResult) => {
+        await append(history);
+        const spec = await destination;
+        if (!spec || (!importId && !completeHistory)) return;
+        const id = await begin(spec, history.session.title);
+        const receipt = await this.command<HarnessImportReceipt>({ action: 'harness_thread_import_commit', importId: id }, signal);
+        importId = undefined;
+        return { ...receipt, title: history.session.title };
+      },
+      abort: async () => {
+        if (!importId) return;
+        const id = importId;
+        importId = undefined;
+        await this.command({ action: 'harness_thread_import_abort', importId: id })
+          .catch(error => this.deps.onError?.('harness-import-abort', error));
+      },
+    };
   }
   private async forkNativeSnapshot(input: ExternalNativeHistorySelection & { key: string; reference: string; checkpoint?: string }, principal: string | null, signal?: AbortSignal) {
-    const selected = this.resolveNativeReference(input.reference, input.configurationId, principal);
+    const { projectId: _project, ...selected } = this.resolveNativeReference(input.reference, input.configurationId, principal);
     const config = await this.configuration(input.configurationId, input.resourceOwner);
     const harness = requireNativeSessionReader(config);
     if (harness === 'pi')
@@ -599,8 +827,8 @@ export class ExternalAgentsService {
       case 'begin': {
         try {
           // Once owned by the Catalog, finish recording the native response even if the dialog closes.
-          const result = await this.queryNativeSessions(input, query);
-          if (result.action !== 'fork' || result.namespace !== selected.namespace) throw new Error('The native fork returned a different binding');
+          const result = await this.queryNativeSessions(input, query, undefined, config);
+          if (result.action !== 'fork') throw new Error('Invalid native fork result');
           nativeId = result.session.nativeId;
           await update({ state: 'confirmed', nativeId });
         } catch (error) {
@@ -614,16 +842,11 @@ export class ExternalAgentsService {
         break;
       }
     }
-    const history = await this.queryNativeSessions(input, { action: 'read', namespace: selected.namespace, nativeId, ...(
-      selected.cwd ? { cwd: selected.cwd } : {}
-    ) }, signal);
-    if (history.action !== 'read' || history.namespace !== selected.namespace || history.session.nativeId !== nativeId)
-      throw new Error('The copied history belongs to another binding');
-    return { history, key: `fork:${key}` };
+    return { ...selected, nativeId, key: `fork:${key}` };
   }
   async forkNativeThread(input: ExternalNativeHistorySelection & { key: string; reference: string; checkpoint?: string }, principal: string | null, signal?: AbortSignal) {
-    const { history, key } = await this.forkNativeSnapshot(input, principal, signal);
-    const reference = this.nativeReference(history.namespace, input.configurationId, principal, history.session.nativeId, history.session.cwd);
+    const { namespace, nativeId, cwd, key } = await this.forkNativeSnapshot(input, principal, signal);
+    const reference = this.nativeReference(namespace, input.configurationId, principal, nativeId, cwd);
     return this.importNativeThread({ ...input, key, reference }, principal, signal);
   }
   async nativeTerminalLaunch(session: NativeTerminalSession, hostId: string) {
@@ -805,7 +1028,9 @@ export class ExternalAgentsService {
     const opening = Promise.resolve()
       .then(async () => {
         const live = this.connections.get(id);
-        if (live && !authMethodId && !live.closing && !live.failure && !live.peer.disconnected && !live.connection.failure && (!launch || live.launchKey === launchKey(launch))) return live;
+        if (live && !authMethodId && !live.closing && !live.failure && !live.peer.disconnected && !live.connection.failure
+          && (!launch || live.launchKey === launchKey(launch))
+          && (thread.promptSuggestions === undefined || live.promptSuggestions === thread.promptSuggestions)) return live;
         this.connectionStates.set(id, { status: 'preparing' });
         this.notify(id);
         if (live) {
@@ -951,14 +1176,16 @@ export class ExternalAgentsService {
           : config.harness === 'pi'
             ? await connectPi(peer, c.sessionId, version === undefined ? {} : { version })
             : config.harness === 'claude'
-              ? await connectClaude(peer, { command: launch.command, args: launch.args }, executionCwd, c.sessionId)
+              ? await connectClaude(peer, { command: launch.command, args: launch.args }, executionCwd, c.sessionId,
+                thread.promptSuggestions === true && claudeReportsSuggestions(version))
               : await connectAcp(peer, executionCwd, c.sessionId, { profile: getExternalAgentProfile(config.profileId ?? config.id), authMethodId, files: prepared.files });
       const agentVersion = version ?? connection.capabilities.protocol?.agentVersion;
       signal.throwIfAborted();
       if (!namespace) throw new Error('The native session store could not be identified');
       await thread.bind(connection.sessionId, namespace, connection.capabilities, executionCwd);
       if (this.stopping) throw new Error('External Agent service stopped during connection');
-      const live: Live = { cwd: executionCwd,
+      const live: Live = { cwd: executionCwd, namespace, optionsOnly: thread.optionsOnly ?? false,
+        ...(config.harness === 'claude' ? { promptSuggestions: thread.promptSuggestions ?? false } : {}),
         ...(prepared.remoteAttachments ? { remoteAttachments: prepared.remoteAttachments } : {}), configuration: config, capabilityGeneration, ...(agentVersion ? { agentVersion } : {}),
         dispose: [], connection, events: createHarnessSessionEvents(connection), peer, launchKey: launchKey(config) };
       await this.cacheCapabilities(live);
@@ -1270,18 +1497,8 @@ export class ExternalAgentsService {
     ]);
     if (!binding?.session || !target || binding.session.namespace !== target.session.namespace ||
         binding.session.sessionId !== target.session.sessionId) return false;
-    const conversation = boundConversation(threadId, binding);
-    let cursor: string | undefined;
-    let matched: ExternalNativeHistoryTurn | undefined;
-    const visited = new Set<string>();
-    do {
-      const page = await this.readOriginalHistory(conversation, target.session.namespace, target.session.sessionId, cursor, signal);
-      matched = page.turns.find(turn => turn.nativeId === target.nativeId);
-      cursor = page.nextCursor;
-      if (matched || !cursor) break;
-      if (visited.has(cursor)) return false;
-      visited.add(cursor);
-    } while (cursor);
+    const history = await this.readBoundHistory(binding, binding.session, target.nativeId, signal);
+    const matched = history.turns.find(turn => turn.nativeId === target.nativeId);
     if (!matched || matched.status === 'running' || matched.status === 'recorded') return false;
     return this.command<boolean>({
       action: 'harness_thread_reconcile', runId, target,
@@ -1290,11 +1507,139 @@ export class ExternalAgentsService {
     }, signal);
   }
 
+  private openBoundSession(id: string, binding: HarnessThreadBinding) {
+    return this.connection(id, binding.preparedLaunch ?? binding.delegation?.launch, undefined, {
+      conversation: boundConversation(id, binding),
+      optionsOnly: true,
+      bind: async (sessionId, namespace) => {
+        if (binding.session?.sessionId !== sessionId || binding.session.namespace !== namespace)
+          throw new ExternalAgentError('native_store_changed', 'The original Agent session changed', 409);
+      },
+    });
+  }
+
+  async editThreadMessage(input: import('@varin/application-client').ThreadMessageEdit,
+    principal: string | null, signal?: AbortSignal): Promise<import('../kernel/protocol.generated.js').NavigationReceipt> {
+    const { runtime: _, ...request } = input;
+    const { threadId: id, branchId } = request;
+    if (this.messageEdits.has(id))
+      throw new ExternalAgentError('conversation_busy', 'An edit is already in progress', 409);
+    this.messageEdits.add(id);
+    try {
+      return await this.withLiveUse(id, async () => {
+        const binding = await this.command<HarnessThreadBinding>({ action: 'harness_thread_binding', threadId: id }, signal);
+        type Receipt = import('../kernel/protocol.generated.js').NavigationReceipt;
+        const begun = await this.command<{ receipt: Receipt } | { edit: HarnessMessageEdit; resuming?: boolean }>({
+          action: 'harness_thread_edit_begin', input: request,
+        });
+        if ('receipt' in begun) return begun.receipt;
+        const edit = begun.edit, { session } = edit;
+        const address = { threadId: id, branchId, key: edit.navigation.key };
+        let inPlace = Boolean(begun.resuming && binding.harness === 'codex');
+        try {
+          let replacement: { session: HarnessThreadBinding['session']; turns: Record<string, string> } | undefined;
+          if (binding.harness === 'codex' || binding.harness === 'pi') {
+            const live = await this.openBoundSession(id, binding);
+            const editHistory = live.connection.editHistory;
+            if (!editHistory) throw new ExternalAgentError('native_edit_unsupported', 'This Agent cannot edit sent messages', 409);
+            try {
+              const copy = await editHistory(edit, () => { inPlace = true; });
+              if (copy !== undefined) replacement = { session: copy === null ? null : { ...session, sessionId: copy }, turns: {} };
+            } catch (error) {
+              if (error instanceof ExternalAgentError && error.code === 'native_edit_rejected') inPlace = false;
+              if (!(error instanceof ExternalAgentError) || error.code !== 'native_revert_unsupported') throw error;
+              inPlace = false;
+              replacement = await this.copyThreadHistory(binding, edit, principal);
+            }
+          } else {
+            replacement = await this.copyThreadHistory(binding, edit, principal);
+          }
+          if (replacement !== undefined) await this.closeDelegatedWorkspace(id, new AbortController().signal);
+          return await this.command<Receipt>({ action: 'harness_thread_edit_finish', ...address, replacement });
+        } catch (error) {
+          if (inPlace) {
+            if (error instanceof ExternalAgentError) throw error;
+            this.deps.onError?.(id, error);
+            throw new ExternalAgentError('native_edit_unconfirmed', 'Codex did not confirm the history edit. Retry this same message to check the original conversation.', 409);
+          }
+          await this.command({ action: 'harness_thread_edit_release', ...address });
+          throw error;
+        }
+      });
+    } finally {
+      this.messageEdits.delete(id);
+    }
+  }
+
+  private async copyThreadHistory(binding: HarnessThreadBinding, edit: HarnessMessageEdit, principal: string | null) {
+    const { session, beforeTurnId, latestTurnId, keptTurnId } = edit;
+    const history = await this.readBoundHistory(binding, session);
+    const before = history.turns.findIndex(turn => turn.nativeId === beforeTurnId);
+    if (history.session.state === 'active' || history.turns.at(-1)?.status === 'running')
+      throw new ExternalAgentError('native_session_busy', 'Wait for the original Agent to finish before editing', 409);
+    if (history.turns.at(-1)?.nativeId !== latestTurnId || before < 0 ||
+        (before > 0 ? history.turns[before - 1]?.nativeId : null) !== keptTurnId)
+      throw new ExternalAgentError('native_history_changed', 'The original Agent conversation changed. Refresh it before editing.', 409);
+    if (binding.harness === 'acp' && !history.session.forkAtTurn)
+      throw new ExternalAgentError('native_edit_unsupported', 'This ACP Agent does not offer a checkpoint for editing', 409);
+    if (!keptTurnId) return { session: null, turns: {} };
+    const checkpoint = history.turns[before - 1]?.forkCheckpoint;
+    if (!checkpoint) throw new ExternalAgentError('native_checkpoint_unavailable', 'The Agent cannot resume at this message', 409);
+    const owner = binding.source?.resource_owner;
+    const copy = await this.forkNativeSnapshot({
+      configurationId: binding.configurationId, ...(owner ? { resourceOwner: owner } : {}),
+      key: `edit:${edit.navigation.key}`, checkpoint,
+      reference: this.nativeReference(session.namespace, binding.configurationId, principal, session.sessionId, binding.cwd),
+    }, principal);
+    const replacement = { namespace: copy.namespace, sessionId: copy.nativeId };
+    const kept = await this.readBoundHistory(binding, replacement);
+    const prefix = history.turns.slice(0, before);
+    const conversation = (turn: typeof prefix[number]) => JSON.stringify(turn.items
+      .filter(item => item.kind === 'user' || item.kind === 'assistant')
+      .map(item => [item.kind, item.text, item.images]));
+    if (kept.turns.length !== prefix.length || prefix.some((turn, index) => conversation(turn) !== conversation(kept.turns[index]!)))
+      throw new ExternalAgentError('native_checkpoint_unavailable', 'The copied Agent session did not confirm the selected history boundary', 409);
+    return { session: replacement, turns: Object.fromEntries(prefix.flatMap((turn, index) => {
+      const next = kept.turns[index]!.nativeId;
+      return next === turn.nativeId ? [] : [[turn.nativeId, next]];
+    })) };
+  }
+
+  async readThreadOptions(id: string, refresh: boolean, signal?: AbortSignal, canResume = true): ReturnType<import('@varin/application-client').ThreadsAPI['harnessOptions']> {
+    return this.withLiveUse(id, async () => {
+      const binding = await this.command<HarnessThreadBinding | null>({ action: 'harness_thread_binding', threadId: id }, signal);
+      if (!binding) throw new ExternalAgentError('harness-session-unavailable', 'The original Agent session is unavailable', 404);
+      const existing = this.connections.get(id);
+      if ((!refresh || !canResume) && existing && !existing.closing && !existing.failure && !existing.peer.disconnected && !existing.connection.failure)
+        return { capabilities: existing.connection.capabilities, source: 'session' };
+      if ((!refresh || !canResume || !binding.session || this.messageEdits.has(id)) && binding.capabilities) return { capabilities: binding.capabilities, source: 'session' };
+      if (!refresh || !canResume) {
+        const cached = (await this.settings(signal, binding.source?.resource_owner)).capabilityCache?.[binding.configurationId]?.capabilities;
+        if (cached) {
+          // The shared catalogue belongs to the launch configuration. Current values belong to a session.
+          const { current: _current, configOptions, models, ...catalogue } = cached;
+          const withoutValues = (options: NonNullable<typeof configOptions>) =>
+            options.map(({ currentValue: _value, ...option }) => option);
+          return { source: 'cache', capabilities: { ...catalogue, ...(configOptions ? { configOptions: withoutValues(configOptions) } : {}),
+            models: models.map(model => model.configOptions ? { ...model, configOptions: withoutValues(model.configOptions) } : model) } };
+        }
+      }
+      if (binding.terminalSessionId) throw new ExternalAgentError('harness-terminal-active', 'Close the original terminal before reconnecting', 409);
+      if (!canResume) throw new ExternalAgentError('conversation_busy', 'The external Agent session is already in use', 409);
+      signal?.throwIfAborted();
+      if (!binding.session || this.messageEdits.has(id))
+        throw new ExternalAgentError('conversation_busy', 'Agent settings will be available after the conversation reconnects', 409);
+      const live = await this.openBoundSession(id, binding);
+      if (refresh && live.connection.capabilities.modelsError) await live.connection.refreshCapabilities?.();
+      return { capabilities: live.connection.capabilities, source: 'session' };
+    });
+  }
+
   async refreshThreadHistory(identity: import('@varin/application-client').ThreadIdentity, principalId: string | null, signal?: AbortSignal) {
     const { threadId, branchId } = identity;
     const [binding, known] = await Promise.all([
       this.command<HarnessThreadBinding | null>({ action: 'harness_thread_binding', threadId }, signal),
-      this.command<{ anchor: string | null } | null>({ action: 'harness_thread_refresh_anchor', threadId }, signal),
+      this.command<{ anchor: string | null; restoreImages?: boolean } | null>({ action: 'harness_thread_refresh_anchor', threadId }, signal),
     ]);
     if (!binding?.session) return;
     const conversation = { ...boundConversation(threadId, binding), principalId };
@@ -1308,15 +1653,13 @@ export class ExternalAgentsService {
       return;
     }
     if (!known) return;
-    const { namespace, sessionId } = binding.session;
-    const first = await this.readOriginalHistory(conversation, namespace, sessionId, undefined, signal);
-    if (first.session.state === 'active') return;
-    const turns = await prepareHarnessImport(binding, first,
-      cursor => this.readOriginalHistory(conversation, namespace, sessionId, cursor, signal), signal, known.anchor);
-    if (!turns.length) return;
-    await this.command({
-      action: 'harness_thread_import', input: { threadId, branchId, principalId, binding, title: first.session.title, turns },
-    }, signal);
+    const resourceOwner = binding.source?.resource_owner ?? undefined;
+    const config = await this.configuration(binding.configurationId, resourceOwner);
+    const through = known.restoreImages ? undefined : known.anchor ?? undefined;
+    await this.importOneNativeHistory(config, resourceOwner, {
+      ...this.fullNativeRead({ namespace: binding.session.namespace, nativeId: binding.session.sessionId, cwd: binding.cwd }),
+      ...(through ? { through } : {}),
+    }, async history => history.session.state === 'active' ? undefined : { threadId, branchId, principalId, binding }, signal, known);
   }
 
   private async runThreadInput(input: HarnessRunInput, instanceId: string, signal: AbortSignal,
@@ -1348,13 +1691,21 @@ export class ExternalAgentsService {
     };
     try {
       signal.throwIfAborted();
+      await this.nextSteps?.cancelNative(id);
+      const nativeSuggestions = (binding.harness === 'codex' || binding.harness === 'claude')
+        && await this.nextSteps?.nativeEnabled(identity, signal).catch(() => false) === true;
       live = await this.connection(id, binding.preparedLaunch ?? binding.delegation?.launch, undefined, {
         conversation,
+        ...(binding.harness === 'claude' ? { promptSuggestions: nativeSuggestions } : {}),
         bind: (sessionId, namespace, capabilities, cwd) => progress<void>('bind', { session: { sessionId, namespace }, capabilities, cwd }),
       });
       signal.throwIfAborted();
       const connection = live.connection;
       const cwd = live.cwd;
+      if (live.optionsOnly) {
+        await progress<void>('bind', { session: { sessionId: connection.sessionId, namespace: live.namespace }, capabilities: connection.capabilities, cwd });
+        live.optionsOnly = false;
+      }
       const permissions = {
         readExternal: (_conversation, ref, requestSignal) => attachments.read(identity, ref, requestSignal),
         externalPath: (_conversation, ref, requestSignal) => attachments.path(identity, ref, runId, requestSignal, binding.source),
@@ -1537,6 +1888,16 @@ export class ExternalAgentsService {
         } });
       }
       if (signal.aborted) await closing;
+      if (!signal.aborted && dispatched && result.status === 'completed' && nativeSuggestions && result.nativeId && connection.suggestNextInput) {
+        const nativeId = result.nativeId;
+        const suggest = connection.suggestNextInput.bind(connection);
+        const tracked = await this.nextSteps?.trackNative(identity, runId, until => this.withLiveUse(id, () => suggest(nativeId, until)), signal)
+          .catch(error => {
+            this.deps.onError?.('harness-next-step', error instanceof Error ? error : new Error(String(error)));
+            return false;
+          });
+        if (!tracked && binding.harness === 'claude') await suggest(nativeId, AbortSignal.abort());
+      }
       if (signal.aborted || result.status === 'completed') return { kind: 'complete' };
       return { kind: 'fail', error: { code: 'harness_turn_failed', message: result.error ?? 'The harness did not complete the turn' } };
     } catch (error) {

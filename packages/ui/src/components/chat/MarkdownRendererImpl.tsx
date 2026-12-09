@@ -48,6 +48,7 @@ import { findTextPosition } from './markdown/textPosition';
 import { createMermaidViewerRegistry, MERMAID_BLOCK_SELECTOR, shouldRefreshMermaidViewers } from './markdown/mermaidViewer';
 import {
   BLOCK_PATH_TOKEN_RE,
+  HISTORY_FILE_LINK,
   isAbsoluteReferencePath,
   isLikelyFilePathValue,
   normalizeReferencePath,
@@ -169,7 +170,6 @@ interface MarkdownRendererProps {
 }
 
 const FILE_LINK_SELECTOR = '[data-varin-file-link="true"]';
-const HISTORY_FILE_LINK = 'data-varin-history-file';
 
 function decorateHistoryFileLinks(root: HTMLElement) {
   for (const anchor of root.querySelectorAll<HTMLAnchorElement>('a[data-md-file-href]')) {
@@ -874,7 +874,6 @@ const useMorphdomMarkdown = ({
   const { labels: imageLabels, refresh: refreshImages } = images;
   onContentChangeRef.current = onContentChange;
   // Message identity owns this mutable cache, even when two messages share a prefix.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const blockStream = React.useMemo(() => new MarkdownBlockStream(), [cacheKey]);
 
   const mermaidViewerRef = React.useRef<ReturnType<typeof createMermaidViewerRegistry> | null>(null);

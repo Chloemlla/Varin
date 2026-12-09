@@ -2,9 +2,9 @@ type DesktopBridgeGlobal = {
   openExternal?: (url: string) => Promise<unknown>;
 };
 
-const parseUrlSafely = (value: string): URL | null => {
+export const parseUrlSafely = (value: string, base?: string): URL | null => {
   try {
-    return new URL(value);
+    return new URL(value, base);
   } catch {
     return null;
   }
@@ -46,7 +46,6 @@ export const isLoopbackHttpUrl = (url: string): boolean => {
 };
 
 const LOOPBACK_URL_PATTERN
-  // eslint-disable-next-line no-control-regex
   = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d{2,5})?(?:\/[^\s<>"'`\u0000-\u001f]*)?/gi;
 
 /**

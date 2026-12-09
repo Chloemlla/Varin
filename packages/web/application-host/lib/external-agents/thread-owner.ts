@@ -3,6 +3,7 @@ import { harnessHistoryEntry } from '@varin/application-client';
 import type { HistoryItem, LaunchSource, QuestionAnswer } from '@varin/protocol';
 import type { DriverRunOutcome } from '../kernel/protocol.generated.js';
 import type { KernelClient } from '../kernel/kernel-client.js';
+import type { HarnessHistoryCut } from './adapter.js';
 
 export interface HarnessThreadBinding {
   configurationId: string;
@@ -19,6 +20,11 @@ export interface HarnessThreadBinding {
   privateWorkspaceId?: string;
   delegation?: { resource_owner?: import('@varin/protocol').SourceResourceOwner; launch: { command: string; args: string[] } };
   preparedLaunch?: import('../kernel/protocol.generated.js').HarnessLaunch;
+}
+
+export interface HarnessMessageEdit extends HarnessHistoryCut {
+  navigation: { key: string; threadId: string; branchId: string; targetHeadId: string | null };
+  session: NonNullable<HarnessThreadBinding['session']>;
 }
 
 export type HarnessTurnConfiguration = Pick<ExternalInput, 'model' | 'thinking' | 'mode' | 'permissionProfile' | 'config'>;
@@ -101,38 +107,15 @@ export async function askHarnessQuestion(
   return optionId === undefined ? { text: first?.text ?? '' } : { optionId };
 }
 
-/** Registry pages contain chronological turns, with a cursor to the page before
- * them. The caller commits the returned chain and binding in one transaction. */
-export async function prepareHarnessImport(
-  binding: HarnessThreadBinding,
-  first: { turns: ExternalNativeHistoryTurn[]; nextCursor?: string | undefined },
-  readEarlier: (cursor: string) => Promise<typeof first>,
-  signal?: AbortSignal,
-  knownTurn?: string | null,
-) {
-  const pages = [first.turns];
-  let cursor = first.nextCursor;
-  const readCursors = new Set<string>();
-  while (cursor !== undefined && (!knownTurn || !pages.at(-1)?.some(turn => turn.nativeId === knownTurn))) {
-    signal?.throwIfAborted();
-    if (readCursors.has(cursor)) throw new Error('The native history returned the same page cursor twice');
-    readCursors.add(cursor);
-    const page = await readEarlier(cursor);
-    pages.push(page.turns);
-    cursor = page.nextCursor;
-  }
-  signal?.throwIfAborted();
-  const turnIds = new Set<string>();
-  return pages.reverse().flatMap(turns => turns.flatMap(turn => {
-    if (turnIds.has(turn.nativeId)) return [];
-    turnIds.add(turn.nativeId);
-    // A native conversation may currently be in use in the original application.
-    // Observe the open turn on the next synchronization, after its original owner settles it.
-    if (turn.status === 'running') return [];
-    const state = turn.status === 'recorded' ? 'completed' : turn.status;
-    return [{
-      nativeId: turn.nativeId, state, configuration: {},
-      entries: turn.items.map(item => harnessHistoryEntry(binding.harness, item, binding.cwd)),
-    }];
-  }));
+export function prepareHarnessImportTurn(binding: HarnessThreadBinding, turn: ExternalNativeHistoryTurn,
+  contents: 'all' | 'images' | 'anchor') {
+  // The original owner may still settle an open turn on a later synchronization.
+  if (turn.status === 'running') return;
+  const items = contents === 'all' ? turn.items
+    : contents === 'images' ? turn.items.filter(item => item.kind === 'user' && item.images?.length) : [];
+  const state = turn.status === 'recorded' ? 'completed' : turn.status;
+  return {
+    nativeId: turn.nativeId, state, configuration: {},
+    entries: items.map(item => harnessHistoryEntry(binding.harness, item, binding.cwd)),
+  };
 }

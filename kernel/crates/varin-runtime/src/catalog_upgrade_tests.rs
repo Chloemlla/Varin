@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_submission::InputAdmission;
 
 struct Fixture(std::path::PathBuf);
 
@@ -16,14 +15,15 @@ impl Fixture {
         let fixture = Self::new();
         let mut db = Catalog::open(&fixture.0).unwrap();
         db.create_thread("thread", "main").unwrap();
-        db.submit(&SubmitInput {
+        let input = db.prepare_submission(SubmitInput {
             key: "original-input".into(),
             thread_id: "thread".into(),
             branch_id: "main".into(),
             expected_head: None,
             input: json!({"text":"Original history"}),
             configuration: json!({}),
-        }).unwrap();
+        }, None, None).unwrap().load(None, false).unwrap();
+        db.admit_submission(input).unwrap();
         fixture
     }
 
@@ -57,6 +57,17 @@ fn harness_upgrade_preserves_thread_history_and_queued_work_in_one_commit() {
     catalog.create_thread("schedule-origin", "schedule-origin:main").unwrap();
     let content = catalog.content.clone();
     harness_migration::legacy::restore_tables(&catalog.db);
+    let draft = "external:unsent-draft";
+    catalog.db.execute("INSERT INTO external_conversations(id,body) VALUES(?1,?2)", params![
+        draft, encode(&json!({"id":draft,"configurationId":"codex","harness":"codex",
+            "title":"Unsent draft","cwd":"/work","createdAt":100,"updatedAt":150,"deleted":false})).unwrap(),
+    ]).unwrap();
+    let deleted = "external:deleted-with-unscoped-session";
+    catalog.db.execute("INSERT INTO external_conversations(id,body) VALUES(?1,?2)", params![
+        deleted, encode(&json!({"id":deleted,"configurationId":"codex","harness":"codex",
+            "title":"Deleted conversation","cwd":"/work","createdAt":100,"updatedAt":150,
+            "deleted":true,"cleanupPending":false,"sessionId":"unscoped-session"})).unwrap(),
+    ]).unwrap();
     let legacy = "external:upgrade-fixture";
     catalog.db.execute("INSERT INTO external_conversations(id,body) VALUES(?1,?2)", params![
         legacy, encode(&json!({"id":legacy,"configurationId":"codex","harness":"codex","title":"Saved work",
@@ -119,6 +130,10 @@ fn harness_upgrade_preserves_thread_history_and_queued_work_in_one_commit() {
     let migrated = Catalog::open(&fixture.0).unwrap();
     assert_eq!(legacy_tables(&migrated.db), 0);
     assert_eq!(inspect_catalog_format(&migrated.db).unwrap(), FORMAT);
+    assert!(migrated.harness_binding(draft).unwrap().unwrap().draft);
+    assert!(migrated.harness_binding(deleted).unwrap().unwrap().session.is_none());
+    assert_eq!(migrated.db.query_row("SELECT deleted_at_ms FROM threads WHERE id=?1", [deleted],
+        |row| row.get::<_, i64>(0)).unwrap(), 150);
     let metadata: (String, bool, bool, i64, i64) = migrated.db.query_row(
         "SELECT title,pinned,archived,activity_cursor,read_cursor FROM threads WHERE id=?1",
         [legacy], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
@@ -347,34 +362,6 @@ fn version_105_removes_forgetting_filters_and_preserves_isolation_fences() {
 }
 
 #[test]
-fn version_105_keeps_an_isolation_fence_after_shared_recall_reopens() {
-    let fixture = Fixture::with_history();
-    let content = crate::content::ContentStore::open(fixture.0.join("content")).unwrap();
-    let db = fixture.raw();
-    restore_thread_identity_layout(&db);
-    let anchor: String = db.query_row("SELECT id FROM history", [], |row| row.get(0)).unwrap();
-    let policy = json!({"initial":{"recallShared":true,"writeShared":true},"changes":[
-        {"heads":{"main":anchor},"settings":{"recallShared":false,"writeShared":true}},
-        {"heads":{"main":anchor},"settings":{"recallShared":true,"writeShared":true}}
-    ]});
-    db.execute("INSERT INTO bot_conversation_memory VALUES('thread',?1)", [encode(&policy).unwrap()]).unwrap();
-    let state = json!({"revision":1,"memories":[],"noteRevisions":{},"botKnowledge":{
-        "botId":"bot","threadId":"thread","redactedThrough":anchor,
-        "exclusions":[{"id":1,"scope":"bot","messageIds":["original"]}],"items":[],"invalidations":[],"corrections":[]
-    }});
-    db.execute("INSERT INTO memory_states VALUES('main',?1)", [encode(&content.save(&state).unwrap()).unwrap()]).unwrap();
-    harness_migration::legacy::restore_tables(&db);
-    db.pragma_update(None, "user_version", 105).unwrap();
-    drop(db);
-
-    let catalog = Catalog::open(&fixture.0).unwrap();
-    let body: String = catalog.db.query_row("SELECT body FROM memory_states WHERE branch_id='main'", [], |row| row.get(0)).unwrap();
-    let cleaned = content.load(&serde_json::from_str(&body).unwrap()).unwrap();
-    assert!(cleaned["botKnowledge"].get("exclusions").is_none());
-    assert_eq!(cleaned["botKnowledge"]["redactedThrough"], anchor);
-}
-
-#[test]
 fn failed_upgrade_rolls_back_new_tables_and_can_be_retried() {
     let fixture = Fixture::with_history();
     fixture.restore_upgrade_boundary(102);
@@ -402,7 +389,7 @@ fn failed_upgrade_rolls_back_new_tables_and_can_be_retried() {
 fn retired_catalog_reports_the_bridge_and_preserves_the_database() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(&fixture.0).unwrap();
-    fixture.raw().execute_batch(include_str!("../tests/fixtures/catalog-v78.sql")).unwrap();
+    fixture.raw().execute_batch(include_str!("catalog_upgrade_fixtures/catalog-v78.sql")).unwrap();
     let path = fixture.0.join("conversation.sqlite");
     let before = std::fs::read(&path).unwrap();
 

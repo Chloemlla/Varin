@@ -20,11 +20,10 @@ and live operations before releasing the Catalog.
 ## Composer, Capabilities & Context Display
 
 - **Lazy preparation**: Selecting an external backend and interacting with the composer prepares the connection from a Thread draft. The draft binds the harness configuration and the working directory on the selected execution Host. Pure chat uses a private working directory. The first accepted input publishes the same Thread in the conversation directory. Explicitly adopted native sessions and delegated work appear when created.
-- **Capability cache**: Host caches real model/thinking/mode catalogs per launch config + version for display during preparation, then validates once live; stale cached choices are cleared rather than assumed sendable. Codex/Pi support metadata refresh without restart; Claude requires reconnect.
+- **Capability cache**: An opened Thread uses its session settings and the selected Host's configuration catalogue. An imported Thread can show cached options immediately and fills in session-specific values in the background. Without a cache it loads options from the original Agent on open. Reading options resumes the existing session without sending a turn.
 - **Per-turn overrides**: The model menu groups models by provider and shows each model's thinking levels and reported parameters. A separate button opens each available work mode or permission selector. Changes apply to the next turn. The model menu can restore the current session choices together. Slash commands from the backend insert into the draft.
 - **Context & usage**: Context window occupancy (`usage_update`, Codex window usage, Claude/Pi reports) displays when reported, marked as last-recorded on history reopen. Billing usage stays separate from window occupancy.
-- **Manual compaction**: A Codex conversation can start compaction from the composer command menu. The control has its own receipt and progress comes from the native compaction item and its final turn.
-- **Goals**: The Codex goal command reads the native objective, status, and token budget. Setting and clearing use separate operation receipts.
+- **Next-step suggestions**: The Varin next-step switch also controls native Codex and Claude Code suggestions. Pi, ACP and Codex versions without the prediction method use the configured Varin suggestion model. Suggestions follow Varin turns and expire when a new input is queued or the conversation advances.
 - **Sign-in**: The settings detail shows a verified live connection or an observed authentication requirement for that executable on the selected execution Host. Without either observation, it shows an unverified state and the program's sign-in instructions. The settings panel leaves the program's session lifecycle independent.
 
 ## Reading and Working in an External Conversation
@@ -32,6 +31,7 @@ and live operations before releasing the Catalog.
 - **Attention**. A completed turn with a visible reply, an unexpected failure or interruption, and a pending approval or question can send notifications through the Host's normal channels. The notification uses the conversation title and opens that conversation. A user stop preserves the interrupted outcome for review and leaves the attention cursor alone. Moving to the latest visible output acknowledges sidebar activity.
 - **Tools and approvals**. Adapters retain protocol facts and original tool arguments and results. The conversation uses the shared timeline, work rail and tool cards. Harness observations are translated into the timeline's history format, and approval previews use the same tool cards. File summaries use the available diff evidence. An overwrite with an unknown before-image carries partial line counts.
 - **Long conversations**. The timeline fetches earlier messages as you scroll toward the top and keeps your reading position. If a page cannot load, retry from the timeline. The turn navigator is available on wide layouts. A reply can be copied, quoted into the draft, or brought into a new conversation with a reference to its source. Native forks depend on the original Agent's capabilities.
+- **Edit a sent message**. The message menu opens an editable draft with its attachments. Saving and resending replaces that part of the conversation in the same Varin Thread and keeps the current workspace files. Codex can revert a supported native thread. Claude Code and Pi use their native history-copy operations, and ACP needs a confirmed fork checkpoint. An interrupted Codex edit can be retried on the same message to reconcile the original conversation.
 - **Commands**. `/export` streams Markdown or JSON with optional tools and attachments. `/contact` opens a separate draft for a recipient selected in the shared searchable picker. `/handoff` uses the shared form for history, attachments and drafting assistance. A new task starts from the original working directory and keeps its project placement by default. A different project can be selected explicitly. Varin tasks use the selected model and work mode, and external executors use shared workspace access. `/bot` carries a readable reference to the original external conversation and quotes any selected passage. `/remember` saves to personalization, shared memory, or an available Bot's memory. `/schedule` sets up a follow-up or event arrangement under a selected Bot.
 
 Starting a conversation from the composer or joining a native session from the browser creates a bound Thread. Its queue, Run supervisor, Operation and Wait records drive the same controls as other conversations. Approvals expose the harness's exact choices and structured questions retain their field values. Steering a queued message uses the harness capability and records delivery on the active Run. The Host writes normalized tool calls and results to Thread history and attributes reported usage to the Run.
@@ -47,13 +47,15 @@ When a handoff shares the original conversation's private working directory, tha
 Open **Scan external conversations** in the sidebar's new-conversation menu or in
 External Agents settings. **Continue an existing session** in the composer and
 the action on an individual Agent's settings page open the same view with that
-Agent selected. Choose an execution device, then filter by Agent, date, or search.
-Scanning reports progress for each Agent and can be cancelled. Results are
-grouped by working directory and show the matching Varin project where one exists.
+Agent selected. Choose an execution device and an Agent, or choose **All Agents**,
+then press **Scan**. The Agent picker shows scan status and controls which results are visible.
+Scanning all Agents runs them in parallel. A rescan keeps the previous results visible until
+replacement results arrive. Use the search, date, and current project filters to narrow the list.
+Results are grouped by working directory and show the matching Varin project where one exists.
 
 Codex reads through App Server, Claude Code uses the Agent SDK history API, and
 Pi reads its configured JSONL session directory. Pi indexes the recorded active
-branch with entry IDs and byte offsets. It loads bodies for the requested page
+branch with entry IDs and byte offsets. It loads bodies for the requested range
 and verifies that the file stayed unchanged during the read. OpenCode and other
 ACP Agents publish listing, preview and continuation capabilities independently.
 Discovery runs on the selected device and applies the directories granted on
@@ -62,34 +64,25 @@ continuation support are counted per Agent.
 
 Continuing a session retains the original native thread ID and work directory.
 Select several rows and choose **Add selected** to place them in their projects
-using their native titles. Each row has its own result and retry key. Import reads
-settled pages in order and leaves the Thread idle.
-Selecting a joined session opens its existing Varin conversation. Selecting an
-unjoined session opens a preview, where **Continue** adds and opens it.
+using their native titles. Progress combines the history reading and writing stages, weighted by
+record size where available. Each session commits its settled history and binding together and
+appears as an idle Thread. **Stop** finishes the current session and leaves the remaining rows selected.
+Clicking a row selects it. Use **Continue** to add and open a session, **Open** to open a joined
+session, or **Retry** after a failed join. The row actions are in the overflow menu on touch screens.
 Previously deleted sessions require confirmation before creating a new Varin
 conversation. Deleting a Varin entry leaves the original native session with
 its Agent. History on another execution Host has a separate identity even when
-the native ID and directory strings match. Older pages are available from the
-conversation's history control.
+the native ID and directory strings match.
 
-Scanning is manual. When an idle Codex or Claude Code conversation is reopened, Varin reads
-forward from the last known native turn without keeping a prompt connection
-open. **Check original session** reconciles a dispatched Run when the original
+When a saved conversation is reopened, the history reader synchronizes settled
+turns from the original session. **Check original session** reconciles a dispatched Run when the original
 session exposes the matching settled turn and its saved observations match the
 Thread's recorded prefix. Varin appends the missing result and releases the queue
 once it has that evidence. An unresolved dispatch stays in review.
 
-Version-compatible Codex and Claude Code sessions can be copied through their
-native APIs. The copy uses the original work location and gets its own native
-session identity. When the native history supplies a checkpoint, a copy can
-start from that reply. Retrying the same copy request reuses its saved receipt.
-An ACP Agent that advertises listing, native fork, and continuation can also
-copy a whole session through the same operation receipt. Forking from a reply
-requires the Agent to announce that reply's fork cursor during history replay.
-Varin verifies the same transcript boundary and cursor capability before
-requesting the copy.
-The browser can also rename the original Codex or Claude Code session. Varin
-reads the native title back after changing it. Product conversation titles
+**Copy as new conversation** uses the Agent's native fork support. The copy
+uses the original work location and gets its own native session identity.
+Retrying the same copy request reuses its saved receipt. Conversation titles
 remain editable in Varin.
 The composer can continue a Codex or Claude Code session in the terminal or
 open a copy there. The session runs locally or in the original live directory

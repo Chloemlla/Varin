@@ -21,6 +21,10 @@ pub(super) fn execute(
         .harness_configuration(command).map_err(domain)
 }
 
+fn history_import_missing() -> KernelError {
+    KernelError::Operation("Harness import is unavailable. Retry reading the original session.".into())
+}
+
 fn execute_harness_thread(
     runtime: &RunSupervisor,
     bridge: &crate::driver_bridge::DriverBridge,
@@ -28,7 +32,8 @@ fn execute_harness_thread(
     cancelled: &AtomicBool,
 ) -> Result<Value, KernelError> {
     use varin_runtime::catalog::harness_threads::{
-        HarnessAppend, HarnessDraft, HarnessEntry, HarnessRecoveryTarget, HarnessSession, HarnessThreadImport, HarnessTurnMetrics,
+        HarnessAppend, HarnessDraft, HarnessEntry, HarnessImportedTurn, HarnessRecoveryTarget, HarnessSession,
+        HarnessThreadImport, HarnessTurnMetrics,
     };
     use varin_runtime::catalog::inputs::HarnessSteerResult;
     #[derive(serde::Deserialize)]
@@ -42,9 +47,17 @@ fn execute_harness_thread(
         HarnessThreadBinding {
             thread_id: String,
         },
-        HarnessThreadImport {
+        HarnessThreadEditBegin { input: varin_runtime::catalog::navigation::MessageEdit },
+        HarnessThreadEditFinish { thread_id: String, branch_id: String, key: String,
+            replacement: Option<varin_runtime::catalog::navigation::HarnessEditReplacement> },
+        HarnessThreadEditRelease { thread_id: String, branch_id: String, key: String },
+        HarnessThreadImportBegin {
+            import_id: String,
             input: HarnessThreadImport,
         },
+        HarnessThreadImportAppend { import_id: String, turn: HarnessImportedTurn },
+        HarnessThreadImportCommit { import_id: String },
+        HarnessThreadImportAbort { import_id: String },
         HarnessThreadDraftCreate { input: HarnessDraft },
         HarnessThreadDraftRead { thread_id: String, principal_id: Option<String> },
         HarnessThreadDraftBind {
@@ -156,13 +169,49 @@ fn execute_harness_thread(
         Command::HarnessThreadBinding { thread_id } => Ok(serde_json::to_value(
             lock()?.harness_binding(&thread_id).map_err(domain)?,
         )?),
-        Command::HarnessThreadImport { input } => {
-            let preparation = lock()?.prepare_harness_import(input);
+        Command::HarnessThreadEditBegin { input } => lock()?.begin_harness_edit(input).map_err(domain),
+        Command::HarnessThreadEditFinish { thread_id, branch_id, key, replacement } => {
+            let (edit, preparation) = {
+                let catalog = lock()?;
+                let edit = catalog.harness_edit(&thread_id, &branch_id, &key).map_err(domain)?;
+                let preparation = catalog.prepare_navigation(edit.navigation.clone()).map_err(domain)?;
+                (edit, preparation)
+            };
             let prepared = preparation.load().map_err(domain)?;
+            Ok(json!(lock()?.commit_harness_edit(prepared, edit, replacement).map_err(domain)?))
+        }
+        Command::HarnessThreadEditRelease { thread_id, branch_id, key } => {
+            lock()?.release_harness_edit(&thread_id, &branch_id, &key).map_err(domain)?;
+            Ok(Value::Null)
+        }
+        Command::HarnessThreadImportBegin { import_id, input } => {
+            let preparation = lock()?.prepare_harness_import(input).map_err(domain)?;
+            bridge.start_import(import_id, || {
+                check()?;
+                Ok(preparation)
+            })?;
+            Ok(Value::Null)
+        }
+        Command::HarnessThreadImportAppend { import_id, turn } => {
+            let preparation = bridge.history_import(&import_id, false).ok_or_else(history_import_missing)?;
+            let mut preparation = preparation.lock().map_err(|_| history_import_missing())?;
+            check()?;
+            preparation.append(turn).map_err(domain)?;
+            Ok(Value::Null)
+        }
+        Command::HarnessThreadImportCommit { import_id } => {
+            let preparation = bridge.history_import(&import_id, true).ok_or_else(history_import_missing)?;
+            let prepared = Arc::try_unwrap(preparation).map_err(|_| history_import_missing())?
+                .into_inner().map_err(|_| history_import_missing())?.finish();
+            let mut catalog = lock()?;
             check()?;
             Ok(serde_json::to_value(
-                lock()?.import_harness_thread(prepared).map_err(domain)?,
+                catalog.import_harness_thread(prepared).map_err(domain)?,
             )?)
+        }
+        Command::HarnessThreadImportAbort { import_id } => {
+            bridge.history_import(&import_id, true);
+            Ok(Value::Null)
         }
         Command::HarnessThreadDraftCreate { input } =>
             Ok(json!(lock()?.create_harness_draft(input).map_err(domain)?)),

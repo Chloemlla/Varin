@@ -3774,6 +3774,8 @@ export const dict = {
   'chat.textSelection.title.addToCurrentChat': 'Add to current chat',
   'chat.textSelection.title.newSessionWithSelection': 'Create new session with selection',
   'chat.textSelection.title.saveInsightToNotes': 'Save selected text to notes',
+  'chat.messageEdit.action': 'Edit message',
+  'chat.messageEdit.unavailable': 'This message is unavailable for editing.',
   'chat.messageBody.actions.revertAria': 'Revert to this message',
   'chat.messageBody.actions.revert': 'Revert from here',
   'chat.messageBody.actions.forkAria': 'Fork from this message',

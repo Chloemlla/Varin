@@ -1,5 +1,7 @@
 import {
   CODEX_PERMISSION_PROFILE_OPTION,
+  CODEX_SERVICE_TIER_OPTION,
+  ExternalAgentError,
   type ExternalAgentCapabilities,
   type ExternalAgentConfigOption,
   type ExternalItem,
@@ -16,7 +18,8 @@ import { dedicatedOptions } from './dedicated-options.js';
 import { HarnessProtocolError, HarnessTransport, record, text, type RecordValue } from './transport.js';
 import { codexChildActivity, codexObservedItem, initializeCodex } from './codex-history.js';
 import { observedPlan } from './plan-content.js';
-const SERVICE_TIER = 'codex:service-tier';
+import { requestCodexPrediction } from './codex-prediction.js';
+import { nativePages } from './native-sessions.js';
 
 function serviceTierOption(model: RecordValue, current: string): ExternalAgentConfigOption | undefined {
   if (!Array.isArray(model.serviceTiers)) return;
@@ -24,7 +27,7 @@ function serviceTierOption(model: RecordValue, current: string): ExternalAgentCo
     ? [{ value: text(tier.id), name: text(tier.name) || text(tier.id) }] : []);
   if (!tiers.length) return;
   const fast = tiers.length === 1 && tiers[0]!.value === 'fast';
-  return { id: SERVICE_TIER, name: fast ? tiers[0]!.name : 'Service tier', category: 'model_config',
+  return { id: CODEX_SERVICE_TIER_OPTION, name: fast ? tiers[0]!.name : 'Service tier', category: 'model_config',
     type: fast ? 'boolean' : 'select', currentValue: fast ? current === 'fast' : current,
     options: [{ value: 'default', name: 'Standard' }, ...tiers] };
 }
@@ -157,11 +160,13 @@ export async function connectCodex(
     current: {
       ...(text(opened.model) ? { model: text(opened.model) } : {}),
       ...(text(opened.reasoningEffort) ? { thinking: text(opened.reasoningEffort) } : {}),
+      ...(text(record(opened.collaborationMode).mode) ? { mode: text(record(opened.collaborationMode).mode) } : {}),
     },
     models: models(),
     modes: modes.map(preset => ({ id: text(preset.mode), name: text(preset.name) })),
     ...(permissionOption ? { configOptions: [permissionOption] } : {}),
   };
+  let predictionsSupported = true;
   let sink: HarnessSink | undefined;
   let turnId: string | undefined;
   let dispatched = false;
@@ -560,6 +565,54 @@ export async function connectCodex(
   return {
     sessionId,
     capabilities,
+    async editHistory(cut, committing) {
+      const { thread } = await peer.request('thread/read', { threadId: sessionId, includeTurns: false });
+      if (record(record(thread).status).type === 'active' || sink || tasks.size)
+        throw new ExternalAgentError('native_session_busy', 'Wait for Codex to finish before editing a message', 409);
+      const readTurns = async (cursor?: string, limit?: number) => {
+        const { data, nextCursor } = await peer.request('thread/turns/list', { threadId: sessionId, cursor, limit,
+          sortDirection: 'desc', itemsView: 'notLoaded' });
+        if (!Array.isArray(data)) throw new Error('Codex did not return its current history');
+        return { ids: data.map(turn => text(record(turn).id)), nextCursor: text(nextCursor) || undefined };
+      };
+      const newest = async () => (await readTurns(undefined, 1)).ids[0] ?? null;
+      const latest = await newest();
+      if (latest === cut.keptTurnId) { committing(); return; }
+      if (latest !== cut.latestTurnId)
+        throw new ExternalAgentError('native_history_changed', 'The original Codex conversation changed. Refresh it before editing.', 409);
+      let found = false, retained: string | null = null;
+      history: for await (const page of nativePages(undefined, readTurns)) {
+        for (const id of page.ids) {
+          if (found) { retained = id; break history; }
+          found = id === cut.beforeTurnId;
+        }
+      }
+      if (!found || retained !== cut.keptTurnId)
+        throw new ExternalAgentError('native_history_changed', 'The original Codex history no longer matches this message. Refresh it before editing.', 409);
+      committing();
+      try {
+        const result = await peer.request('thread/revert', { threadId: sessionId, beforeTurnId: cut.beforeTurnId });
+        if (record(result.thread).id !== sessionId) throw new Error('Codex returned a different thread');
+      } catch (error) {
+        if (error instanceof HarnessProtocolError && (error.code === -32601 || error.message === 'thread/revert only supports paginated threads'))
+          throw new ExternalAgentError('native_revert_unsupported', 'This Codex conversation does not support in-place editing', 409);
+        // After a lost response, read evidence before allowing another input.
+        const observed = await newest().catch(() => undefined);
+        if (observed !== cut.keptTurnId) {
+          if (observed === latest && error instanceof HarnessProtocolError && error.code !== 'request_timeout')
+            throw new ExternalAgentError('native_edit_rejected', error.message, 409);
+          throw error;
+        }
+      }
+      if (await newest() !== cut.keptTurnId) throw new Error('Codex did not confirm the requested history boundary');
+      context.update();
+    },
+    async suggestNextInput(nativeTurnId, signal) {
+      if (!predictionsSupported) return { kind: 'unsupported' };
+      const result = await requestCodexPrediction(peer, sessionId, nativeTurnId, signal);
+      if (result.kind === 'unsupported') predictionsSupported = false;
+      return result;
+    },
     get contextUsage() { return context.value; },
     onContextUsage: context.subscribe,
     get backgroundTasks() { return tasks.size; },
@@ -593,7 +646,7 @@ export async function connectCodex(
       if (sink) throw new Error('Codex turn already active');
       if (input.control === 'compact' && tasks.size)
         throw new Error('Wait for Codex background tasks to finish before compacting');
-      const { [SERVICE_TIER]: requestedTier, ...config } = input.config ?? {};
+      const { [CODEX_SERVICE_TIER_OPTION]: requestedTier, ...config } = input.config ?? {};
       const selected = dedicatedOptions({ ...input, config }, 'Codex', capabilities.modes);
       compaction = input.control === 'compact';
       const permission = input.permissionProfile;
@@ -603,7 +656,7 @@ export async function connectCodex(
       const modeModel = selected.model ?? (text(preset?.model) || capabilities.current?.model || lastAcceptedModel);
       let turnTier: string | undefined;
       if (requestedTier !== undefined) {
-        const tier = capabilities.models.find(model => model.id === modeModel)?.configOptions?.find(option => option.id === SERVICE_TIER);
+        const tier = capabilities.models.find(model => model.id === modeModel)?.configOptions?.find(option => option.id === CODEX_SERVICE_TIER_OPTION);
         turnTier = tier?.type === 'boolean' ? ({ true: 'fast', false: 'default' } as Record<string, string>)[requestedTier] : requestedTier;
         if (!tier?.options.some(option => option.value === turnTier)) throw new Error('This Codex model does not offer the selected service tier');
       }

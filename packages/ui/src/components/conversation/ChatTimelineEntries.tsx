@@ -15,6 +15,8 @@ import { computerResultSummary } from './computerToolPresentation';
 import { toolSubject } from './toolSubject';
 import React from 'react';
 import { MessageHandoffContext } from './messageHandoff';
+import { MessageEditMotion } from './MessageEditMotion';
+import { MessageEditTarget } from './MessageEditTarget';
 import { ConversationImage } from '@/components/images/ConversationImage';
 import { InteractiveUiCard } from '@/components/interactive-ui/InteractiveUiCard';
 import type { JsonValue } from '@varin/protocol';
@@ -82,7 +84,7 @@ import { ChatThinkingBlock } from './ChatThinkingBlock';
 import { ToolTargetScope } from './ToolTargetScope';
 import { ChatCollapsibleUserContent } from './ChatCollapsibleUserContent';
 import { bindRenderedMarkdownSource } from '@/components/chat/markdown/sourceBlocks';
-import { ChatUserReferences } from './ChatUserReferences';
+import { ChatUserImages, ChatUserReferences } from './ChatUserReferences';
 import { ChatTurnChangeSummary } from './ChatTurnChangeSummary';
 import { ChatToolResultPreview } from './ChatToolResultPreview';
 import { ChatScriptCard } from './ChatScriptCard';
@@ -139,6 +141,7 @@ export interface ChatTimelineProps {
   onApplyCompaction?(): void;
   onOpenThread?(entry: ChatSessionMessageEntry, options: { carryBlocks: boolean }): void;
   onRecover?(entry: ChatSessionMessageEntry): void;
+  onEdit?(entry: ChatSessionMessageEntry): void;
   onScrollContainerChange?(element: HTMLElement | null): void;
   recoveryBusyEntryId?: string | null;
   sessionId: string;
@@ -914,6 +917,7 @@ export const ChatTurnUserMessage: React.FC<{
   onFork?(entry: ChatSessionMessageEntry): void;
   onOpenThread?(entry: ChatSessionMessageEntry, options: { carryBlocks: boolean }): void;
   onRecover?(entry: ChatSessionMessageEntry): void;
+  onEdit?(entry: ChatSessionMessageEntry): void;
   recoveryBusyEntryId?: string | null;
   status?: ChatSessionSubmissionStatus;
   threadBusyEntryId?: string | null;
@@ -924,6 +928,7 @@ export const ChatTurnUserMessage: React.FC<{
   onFork,
   onOpenThread,
   onRecover,
+  onEdit,
   recoveryBusyEntryId,
   status,
   threadBusyEntryId,
@@ -933,6 +938,9 @@ export const ChatTurnUserMessage: React.FC<{
   const readAttachment = useTimelinePresentation()?.readAttachment;
   const messageId = entry?.id ?? `live-user:${message.timestamp}`;
   const transfer = React.useContext(MessageHandoffContext);
+  const editTarget = React.useContext(MessageEditTarget);
+  const editing = editTarget !== null && entry?.id === editTarget.entryId;
+  const editorReady = editing && editTarget.ready;
   const submissionKey = message.submissionKey ?? (entry && transfer?.previewEntryId === entry.id ? transfer.previewKey : undefined);
   const handoff = transfer?.handoff;
   const userMessage = React.useRef<HTMLElement>(null);
@@ -941,8 +949,8 @@ export const ChatTurnUserMessage: React.FC<{
     if (bubble) handoff?.arrive(bubble, submissionKey, entry?.id);
   }, [handoff, submissionKey, entry?.id]);
   const messageText = chatContentText(message.content).trim();
-  const bubble = 'rounded-xl bg-[var(--chat-user-message-bg)] px-4 py-3 text-[var(--chat-user-message)]';
   const pendingFiles = message.pendingFiles?.map((file, index) => <p key={index} className="mt-2 break-words typography-meta">{file.filename} · {attachmentSize(file.byteLength)}</p>);
+  const textContent = typeof message.content === 'string' ? message.content : message.content.filter(part => part.type === 'text');
   const copyMessage = React.useCallback(() => {
     if (!messageText) return;
     void copyTextToClipboard(messageText).then((result) => {
@@ -951,10 +959,17 @@ export const ChatTurnUserMessage: React.FC<{
     });
   }, [messageText, t]);
   return (
-    <article ref={userMessage} id={entry ? `conversation-entry-${entry.id}` : undefined} data-conversation-user-message data-conversation-message-role="user" data-conversation-entry-id={entry?.id} className="group/message ml-auto max-w-[85%]">
+    <article ref={userMessage} id={entry ? `conversation-entry-${entry.id}` : undefined} data-conversation-user-message data-conversation-message-role="user" data-conversation-entry-id={entry?.id} className="group/message conversation-user-message-frame">
+      <MessageEditMotion editing={editorReady}>
+      {editing && <div ref={editTarget.mount} />}
+      {!editorReady && <>
+      <ChatUserImages message={message} messageId={messageId} itemId={entry?.id} />
       {message.contentReferences?.length || message.contentReferenceOccurrences?.length
-        ? <ChatUserReferences message={message} messageId={messageId} plain={plain} bubbleClassName={bubble} readAttachment={readAttachment}>{pendingFiles}</ChatUserReferences>
-        : <div className={bubble} data-conversation-user-bubble><ChatCollapsibleUserContent><ChatUserContentView content={message.content} messageId={messageId} plain={plain} /></ChatCollapsibleUserContent>{pendingFiles}</div>}
+        ? <ChatUserReferences message={message} messageId={messageId} plain={plain} readAttachment={readAttachment}>{pendingFiles}</ChatUserReferences>
+        : (messageText || pendingFiles?.length) ? <div className="conversation-user-bubble" data-conversation-user-bubble>
+          <ChatCollapsibleUserContent><ChatUserContentView content={textContent} messageId={messageId} plain={plain} /></ChatCollapsibleUserContent>
+          {pendingFiles}
+        </div> : null}
       {status ? (
         <div
           className={cn(
@@ -978,7 +993,7 @@ export const ChatTurnUserMessage: React.FC<{
           {t(`chat.submission.${status}`)}
         </div>
       ) : null}
-      {messageText || (entry && (onFork || onOpenThread || onRecover)) ? (
+      {messageText || (entry && (onFork || onOpenThread || onRecover || onEdit)) ? (
         <div className={cn(
           'mt-1 flex h-6 items-center justify-end transition-opacity',
           'opacity-100',
@@ -1025,6 +1040,19 @@ export const ChatTurnUserMessage: React.FC<{
               <TooltipContent side="bottom">{t('chat.messageBody.actions.fork')}</TooltipContent>
             </Tooltip>
           ) : null}
+          {entry && onEdit ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button type="button" onClick={() => onEdit(entry)}
+                  className="flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-interactive-hover hover:text-foreground"
+                  data-message-edit-action
+                  aria-label={t('chat.messageEdit.action')}>
+                  <Icon name="edit" className="size-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t('chat.messageEdit.action')}</TooltipContent>
+            </Tooltip>
+          ) : null}
           {entry && onRecover ? (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1047,7 +1075,9 @@ export const ChatTurnUserMessage: React.FC<{
           <ChatMoreButton />
         </div>
       ) : null}
-      <EntryExtras itemId={entry?.id} />
+      <EntryExtras itemId={entry?.id} hideImages />
+      </>}
+      </MessageEditMotion>
     </article>
   );
 };
@@ -1076,6 +1106,7 @@ export const ChatTimelineEntryList: React.FC<Omit<
   onFork,
   onOpenThread,
   onRecover,
+  onEdit,
   liveGeneration,
   projectedResultByCallId,
   recoveryBusyEntryId,
@@ -1171,6 +1202,7 @@ export const ChatTimelineEntryList: React.FC<Omit<
                   onFork={onFork}
                   onOpenThread={onOpenThread}
                   onRecover={onRecover}
+                  onEdit={onEdit}
                   recoveryBusyEntryId={recoveryBusyEntryId}
                   threadBusyEntryId={threadBusyEntryId}
                 />

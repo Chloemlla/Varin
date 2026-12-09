@@ -1227,7 +1227,7 @@ async function startHost(
     : undefined;
   let observeEnvironmentDocumentMutation = (_event: DocumentMutationObservation): void => {};
   let observeThreadIntegrationParentChange = (_workspaceId: string, _resourceIds?: readonly string[]): void => {};
-  // eslint-disable-next-line prefer-const -- Deferred port: early document callbacks must observe undefined until wiring completes.
+  // Deferred port: early document callbacks must observe undefined until wiring completes.
   let nativeWorkspaces:NativeWorkspaceOwner|undefined;
   let requestSourceMaintenance=()=>{};
   let releaseSourcePreparations = async (_threads: readonly string[]): Promise<boolean> => false;
@@ -1283,7 +1283,7 @@ async function startHost(
   });
   kernelClient.nativeWorkspaces=nativeWorkspaces;
   registerNativeWorkspaceRoutes(app,nativeWorkspaces,uiAuthController.requireAuth);
-  // eslint-disable-next-line prefer-const -- Deferred port: early recovery callbacks must observe undefined until wiring completes.
+  // Deferred port: early recovery callbacks must observe undefined until wiring completes.
   let recoveryFileTargetResolver:((target:import('@varin/extension-contract').RecoveryFileTarget)=>Promise<import('@varin/extension-contract').RecoveryFileTarget>)|undefined;
   let threadRecoveryReady = false;
   const managedRecoveryOwner: { current?: ManagedRecoveryPort } = {};
@@ -2618,6 +2618,7 @@ async function startHost(
   const unsubscribeNextStepSettings = modelsService.settings.subscribe(scope => { if (scope === 'global') { void nextSteps.settingsChanged(); void threadTitles.settingsChanged(); } });
   resources.own("unsubscribeNextStepSettings", unsubscribeNextStepSettings);
   threads.bindNextSteps(nextSteps);
+  externalAgents.bindNextSteps(nextSteps);
   threads.bindContextPolicy((run, signal) => contextService.presentation(run, signal));
   threads.bindSourceDirectory(sourceDirectory);
   threads.bindCreationDefaults((identity, signal) => agentRuntime.organizationCreationDefaults(identity.threadId, signal));
@@ -2699,6 +2700,7 @@ async function startHost(
     externalProjectSource:createManagedExternalProjectSourceOwner({kernel:kernelClient,storage:kernelStorageAdapter,hostId}),
     externalSettings: (signal, discover) => externalAgents.settings(signal, undefined, discover),
     externalNativeSessions: externalAgents.managedNativeSessions,
+    externalNativeHistoryBatch: externalAgents.managedNativeHistoryBatch,
     externalConfigure: (value, revision, key) => externalAgents.configure(value, revision, key),
     externalInstallations: (input, signal) => externalAgents.installations(input, signal),
     externalInstallationLog: (id, signal) => externalAgents.installationLog(id, signal),
@@ -2888,8 +2890,10 @@ async function startHost(
   const conversationOrganization = new ConversationOrganizationService({ runtime: agentRuntime, threads, readSettings: readSettingsFromDisk });
   threads.bindHarnessSteering((runId, input, signal) => externalAgents.steerThreadRun(runId, input, signal));
   threads.bindHarnessRecovery((threadId, runId, signal) => externalAgents.reconcileThreadRun(threadId, runId, signal));
+  threads.bindHarnessMessageEdit((input, principal, signal) => externalAgents.editThreadMessage(input, principal, signal));
   threads.bindHarnessTerminal((identity, key, mode, principal, signal) => externalAgents.openThreadTerminal(identity, key, mode, principal, signal));
   threads.bindHarnessHistory((identity, principal, signal) => externalAgents.refreshThreadHistory(identity, principal, signal));
+  threads.bindHarnessOptions((threadId, refresh, canResume, signal) => externalAgents.readThreadOptions(threadId, refresh, signal, canResume));
   externalAgents.bindNativeSessionOrganization({
     projects: async () => sanitizeProjects((await readSettingsFromDisk()).projects) ?? [],
     placement: async (principal, projectId, signal) => {

@@ -1,6 +1,6 @@
 # Development Guide
 
-See [architecture.md](architecture.md) for process boundaries and [README.md](README.md) for the documentation index. Code, schemas, tests, and `package.json` scripts are authoritative.
+See [architecture.md](architecture.md) for process boundaries and [README.md](README.md) for the documentation index. Code, schemas and `package.json` scripts are authoritative.
 
 ## Local Startup
 
@@ -35,50 +35,29 @@ proxy_set_header Connection "upgrade";
 | Build shared runtime outputs & Host types | `bun run build:type-dependencies` |
 | Full cross-package type-check / prepared only | `bun run type-check` / `bun run type-check:prepared` |
 | Lint | `bun run lint` |
-| Source package tests / built dist tests | `bun run test:packages` / `bun run test:packages:dist` |
-| Platform-specific non-native package tests | `bun run test:packages:platform` |
 | Rust check / release kernel build | `bun run kernel:check` / `bun run kernel:build` |
-| Rust workspace tests | `bun run test:rust` |
+| Rust tests | `bun run test:rust` |
 | Regenerate / verify Rust ↔ TS protocol | `bun run kernel:protocol` / `node scripts/generate-kernel-protocol.mjs --check` |
-| Native Host + kernel tests (uses staged release binary; pass `--build` to rebuild) | `bun run test:kernel` / `bun run test:kernel -- --platform` |
-| Chromium product regressions (built web assets, Host and kernel) | `bun run test:browser:build` then `bun run test:browser` |
-| Host file/credential/lock/process tests | `bun run --cwd packages/web test:platform` |
-| Tooling, build & release script tests | `bun run test:tooling` |
 | Build frontend / Electron desktop package | `bun run build:frontend` / `bun run electron:build` |
-| Validate user + engineering doc links | `bun run docs:validate` (`test:docs` tests the validator) |
+| Validate user + engineering doc links | `bun run docs:validate` |
 
-Targeted test examples:
-- Single TS test (Node test runner): `node --import tsx --test packages/<pkg>/test/<file>.test.ts`
-- Single Vitest file in `web` or `ui`: `bun run --cwd packages/web test <path>`
-- Single native kernel test: `bun run test:kernel -- --vitest-file=application-host/lib/<file>.native.test.ts` (add one `--vitest-test-name=<pattern>` to narrow; zero executed cases fail)
-- Package suite by owner: `bun run test:packages ui`, `bun run test:packages host`, or `bun run test:packages libraries`.
-- Browser regression by title: `bun run test:browser -g "choosing a model"`. Install Chromium once with `bun run playwright install --only-shell chromium`.
-- Single Rust unit test: `cargo test --manifest-path kernel/Cargo.toml -p varin-kernel --lib <filter> --locked` (append `-- --ignored` for explicit ignored tests)
 
 ## Verification
 
-Pick tests that verify the real owner of the behavior you changed — do not duplicate the same assertion in every consumer or mock away the owner being tested:
+Type-checking catches most breakage from a change, and using Varin shows most of the rest. The committed
+tests cover what neither reveals in time: user data surviving storage and Catalog upgrades, security
+boundaries between principals and around workspaces, and effects that must not repeat after recovery. They
+run against real SQLite, the real kernel and real HTTP routes, since mocks cannot show durability or
+authorization. [CI](../.github/workflows/ci.yml) runs them with the type-check, build and lint.
 
-| Owner / Layer | Primary Verification |
-| --- | --- |
-| Rust state machines, storage, upgrades, revocation | `bun run test:rust` (real SQLite/Storage; TS mocks cannot prove Rust durability/GC) |
-| Host admission, orchestration & HTTP routes | `bun run test:packages` (doubles supply peer outputs only) |
-| Host ↔ Rust IPC, real processes, file leases, multi-Host | `bun run test:kernel` (`*.native.test.ts` on Linux & Windows) |
-| Client protocol, auth & observation bus | `packages/application-client` tests |
-| Shells, Document Registry & UI projections | `packages/ui`, `extension-surface`, `electron` behavioral tests |
-| Browser rendering, keyboard, pointer and editor interaction | `tests/browser` against the real Web product with a scripted loopback model provider |
-| Built artifacts, cloud layout & installers | `test:packages:dist`, `test:node-smoke`, cloud smoke, installer smoke |
-
-- **CI scoping**: [scripts/ci-scope.mjs](../scripts/ci-scope.mjs) selects PR checks by changed owner. Type checks, package suites and product builds can run in parallel. Chromium and native verification reuse the current workflow's build artifacts, and Linux shards run native files in separate runner environments. The portable tooling suite discovers new tests by filename. See [ci.yml](../.github/workflows/ci.yml), [container checks](../.github/workflows/container-check.yml) and [image release](../.github/workflows/docker.yml).
-- **Browser evidence**: each test starts a Host with its own data and workspace directories, an OS-assigned port, and a scripted model over HTTP/SSE. A failure leaves a trace and screenshot under `test-results/browser/`. The suite exercises the web product at desktop and mobile widths. Native installation, device pairing and OS dialogs have their own acceptance paths.
-- **Rust integration tests**: runtime integration cases are modules under `kernel/crates/varin-runtime/tests/execution` and `tests/collaboration`. Run a single domain with `cargo test --manifest-path kernel/Cargo.toml -p varin-runtime --test execution --locked <filter>`.
-- **Real-device & multi-Host evidence**: See [runtime-acceptance.md](runtime-acceptance.md). Key native multi-Host suites: [managed-transport.native.test.ts](../packages/web/application-host/lib/external-agents/managed-transport.native.test.ts) and [managed-project-management.native.test.ts](../packages/web/application-host/lib/projects/managed-project-management.native.test.ts). Computer helper checks: [computer-driver/README.md](../packages/computer-driver/README.md) and [varin-computer-windows/README.md](../kernel/crates/varin-computer-windows/README.md).
+Behavior that only real devices, mounts, accounts and desktop applications show is listed in
+[runtime-acceptance.md](runtime-acceptance.md).
 
 ## Build Outputs & Native Boundaries
 
 - **Ordered builds**: [scripts/build-products.mjs](../scripts/build-products.mjs) stages content-hashed outputs and receipts in `artifacts/build`. Browser assets are independent of platform Host/kernel/CLI so mobile, desktop, and web/cloud consume only what they need without clobbering a running dev server.
 - **Host types**: Checked in a dedicated Node TS project and consumed via `#application-host`; production builds exclude `*.test-helper.ts` / `*.fixture.ts`.
-- **Protocol & binary gate**: After changing [kernel/protocol/schema.json](../kernel/protocol/schema.json), run `bun run kernel:protocol` and rebuild the kernel (`bun run kernel:build` or `bun run test:kernel -- --build`). Never hand-edit generated protocol files.
+- **Protocol & binary gate**: After changing [kernel/protocol/schema.json](../kernel/protocol/schema.json), run `bun run kernel:protocol` and rebuild the kernel (`bun run kernel:build`). Never hand-edit generated protocol files.
 - **Lockfiles**: [bun.lock](../bun.lock) governs dev/workspace dependencies; [scripts/cloud-runtime.bun.lock](../scripts/cloud-runtime.bun.lock) governs staged cloud production deps (update with `bun run update:cloud-runtime-lock`). See [ops/dependency-updates.md](ops/dependency-updates.md).
 
 ### Private Application Host builds

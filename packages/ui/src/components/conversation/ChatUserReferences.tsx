@@ -7,7 +7,7 @@ import { ThreadAttachments } from '@/components/thread/ThreadAttachments';
 import { ThreadMedia } from '@/components/thread/ThreadMedia';
 import { useI18n } from '@/lib/i18n';
 import { flattenAnnotations, imageUrl } from '@/lib/images/annotations';
-import { ChatTextSource } from './ChatContextMenu';
+import { ChatMoreButton, ChatTextSource } from './ChatContextMenu';
 import { ChatCollapsibleUserContent } from './ChatCollapsibleUserContent';
 import { ContentReferencePreview } from './ContentReferencePreview';
 import { BoundReferenceContext, boundReferenceClassName, validReferenceOccurrences, type BoundReferenceMarker } from './chatBoundReferenceMarkers';
@@ -16,10 +16,9 @@ import type { ChatUserMessage, ChatImageContent } from './types';
 
 /** Presentation of the same frozen input used for admission. The full quote stays
  * collapsed in its preview and only explicitly bound occurrences become buttons. */
-export function ChatUserReferences({ message, messageId, plain, readAttachment, bubbleClassName, children }: {
+export function ChatUserReferences({ message, messageId, plain, readAttachment, children }: {
   message: ChatUserMessage; messageId: string; plain: boolean;
   readAttachment?(ref: string, signal: AbortSignal): Promise<Blob>;
-  bubbleClassName?: string;
   children?: React.ReactNode;
 }) {
   const { t } = useI18n();
@@ -38,7 +37,6 @@ export function ChatUserReferences({ message, messageId, plain, readAttachment, 
     const label = text.slice(occurrence.start, occurrence.end);
     return [{ occurrence, label, description: reference ? `${label} · ${reference.label || reference.title}` : label }];
   // The input is frozen; the arrays are replaced only when the original receipt changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [message, text]);
   const bound = React.useMemo(() => ({ markers, open(index: number) {
     const occurrence = markers[index]?.occurrence;
@@ -71,7 +69,7 @@ export function ChatUserReferences({ message, messageId, plain, readAttachment, 
         <span className="min-w-0 max-w-72 truncate">· {item.label || item.title}{item.text ? `: ${item.text.replace(/\s+/gu, ' ').slice(0, 100)}` : ''}</span>
       </button>)}
     </div>}
-    <div className={bubbleClassName} data-conversation-user-bubble><ChatCollapsibleUserContent><ChatTextSource entryId={messageId} text={text} offset={0} role="user">
+    <div className="conversation-user-bubble" data-conversation-user-bubble><ChatCollapsibleUserContent><ChatTextSource entryId={messageId} text={text} offset={0} role="user">
       {plain ? <div ref={element => { if (element) bindRenderedMarkdownSource(element, text, 0, 0, true); }} data-chat-source-start={0} data-chat-source-end={text.length} className="markdown-content whitespace-pre-wrap break-words">{plainContent}</div>
         : <BoundReferenceContext.Provider value={bound}><div onClickCapture={event => {
           const button = (event.target as Element).closest?.('[data-bound-reference]');
@@ -81,8 +79,6 @@ export function ChatUserReferences({ message, messageId, plain, readAttachment, 
           event.preventDefault(); event.stopPropagation(); bound.open(index);
         }}><MarkdownRenderer content={text} messageId={messageId} /></div></BoundReferenceContext.Provider>}
     </ChatTextSource></ChatCollapsibleUserContent>
-    {images.map((part, index) => <FrozenInlineImage key={index} image={part} messageId={messageId} />)}
-    {message.pendingImageFiles?.map(file => <FrozenFileImage key={file.reference} file={file} messageId={messageId} />)}
     {children}</div>
     {reference && <ContentReferencePreview key={reference.ref} reference={reference} number={number(reference.ref)} attachments={message.fileAttachments} image={image} readAttachment={readAttachment} onClose={() => setSelected(undefined)} />}
     {selected?.kind === 'image' && !reference && (inlineImage && !inlineImage.annotation ? <ConversationImageViewer sourceId={`${messageId}:image:${imageNumber}`} label={t('chat.imageReference.token', { number: imageNumber })}
@@ -93,7 +89,31 @@ export function ChatUserReferences({ message, messageId, plain, readAttachment, 
   </>;
 }
 
-function FrozenFileImage({ file, messageId }: { file: NonNullable<ChatUserMessage['pendingImageFiles']>[number]; messageId: string }) {
+export function ChatUserImages({ message, messageId, itemId }: { message: ChatUserMessage; messageId: string; itemId?: string }) {
+  const conversation = useOptionalConversationPresentation();
+  const images = typeof message.content === 'string' ? [] : message.content.filter(part => part.type === 'image');
+  const stored = itemId && conversation ? message.imageParts?.filter(part => part.media.media_type.startsWith('image/')) : undefined;
+  const files = itemId && conversation ? message.fileAttachments?.filter(attachment => attachment.mimeType.startsWith('image/')) : undefined;
+  if (!images.length && !message.pendingImageFiles?.length && !stored?.length && !files?.length) return null;
+  return <div className="chat-user-images">
+    {images.map((image, index) => <FrozenInlineImage key={index} image={image} messageId={messageId} thumbnail />)}
+    {message.pendingImageFiles?.map(file => <FrozenFileImage key={file.reference} file={file} messageId={messageId} thumbnail />)}
+    {itemId && conversation && <>
+      {stored?.map(part => <ThreadMedia key={part.partIndex} api={conversation.api} identity={conversation.identity}
+        holder={{ kind: 'history', itemId }} media={part.media} partIndex={part.partIndex} imageReference={part.reference} userImage />)}
+      <ThreadAttachments api={conversation.api} identity={conversation.identity} attachments={files} userImages />
+    </>}
+  </div>;
+}
+
+function UserImage({ src, filename, label, sourceId, reference, thumbnail }: { src: string; filename: string; label: string; sourceId: string; reference?: number; thumbnail?: boolean }) {
+  const image = <ConversationImage src={src} sourceId={sourceId} label={label} reference={reference} thumbnail={thumbnail} />;
+  return thumbnail ? <div data-chat-image data-chat-user-image data-chat-image-filename={filename} className="chat-user-image work-image">
+    {image}<div className="work-hover-actions"><ChatMoreButton /></div>
+  </div> : image;
+}
+
+function FrozenFileImage({ file, messageId, thumbnail }: { file: NonNullable<ChatUserMessage['pendingImageFiles']>[number]; messageId: string; thumbnail?: boolean }) {
   const { t } = useI18n();
   const [url, setUrl] = React.useState<string>();
   const [error, setError] = React.useState(false);
@@ -105,11 +125,11 @@ function FrozenFileImage({ file, messageId }: { file: NonNullable<ChatUserMessag
     }
     const url = URL.createObjectURL(file.data); setUrl(url); return () => URL.revokeObjectURL(url);
   }, [file.data, file.annotation]);
-  return url ? <ConversationImage sourceId={`${messageId}:file-image:${file.reference}`} src={url} label={file.filename} reference={file.reference} />
+  return url ? <UserImage sourceId={`${messageId}:file-image:${file.reference}`} src={url} label={file.filename} filename={file.filename} reference={file.reference} thumbnail={thumbnail} />
     : <p role={error ? 'alert' : 'status'}>{t(error ? 'imageEditor.failed' : 'imageEditor.saving')}</p>;
 }
 
-function FrozenInlineImage({ image, messageId }: { image: ChatImageContent; messageId: string }) {
+function FrozenInlineImage({ image, messageId, thumbnail }: { image: ChatImageContent; messageId: string; thumbnail?: boolean }) {
   const { t } = useI18n();
   const [rendered, setRendered] = React.useState<{ annotation: ChatImageContent['annotation']; src: string }>();
   const [error, setError] = React.useState(false);
@@ -119,6 +139,8 @@ function FrozenInlineImage({ image, messageId }: { image: ChatImageContent; mess
     return () => { active = false; };
   }, [image.annotation]);
   const src = image.annotation ? rendered?.annotation === image.annotation ? rendered.src : undefined : imageUrl(image);
-  return src ? <ConversationImage sourceId={`${messageId}:image:${image.reference}`} src={src} label={image.mimeType} reference={image.reference} />
+  const subtype = image.mimeType.split('/')[1] ?? 'png';
+  return src ? <UserImage sourceId={`${messageId}:image:${image.reference}`} src={src} label={image.mimeType}
+    filename={`image.${subtype === 'jpeg' ? 'jpg' : subtype}`} reference={image.reference} thumbnail={thumbnail} />
     : <p role={error ? 'alert' : 'status'}>{t(error ? 'imageEditor.failed' : 'imageEditor.saving')}</p>;
 }

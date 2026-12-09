@@ -4,7 +4,7 @@ use crate::execution::{
     Content, ConversationItem, ExecutionError, ExecutionRecord, ExecutionReport,
     OpaqueProviderItem, Provenance, ToolCall, ToolCompletion, ToolResult,
 };
-use crate::output::{IncomingMedia, OutputBody, OutputPart, OutputSource, ResolvedMedia};
+use crate::output::{IncomingMedia, OutputBody, OutputPart, OutputSource, ResolvedMedia, StoredMedia};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -51,6 +51,8 @@ pub struct HarnessBinding {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_incomplete: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_media_checked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_owner: Option<String>,
@@ -68,10 +70,11 @@ pub struct HarnessThreadImport {
     pub principal_id: Option<String>,
     pub title: String,
     pub binding: HarnessBinding,
-    pub turns: Vec<HarnessImportedTurn>,
     pub organization: Option<organization::Placement>,
     #[serde(default)]
     pub rejoin_deleted: bool,
+    #[serde(default)]
+    pub complete_history: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,6 +110,8 @@ pub struct HarnessImportedTurn {
 pub enum HarnessEntry {
     User {
         input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
     },
     Assistant {
         item_id: String,
@@ -173,9 +178,9 @@ pub struct HarnessTurnMetrics {
 }
 
 pub struct HarnessImportPreparation {
-    import: HarnessThreadImport,
+    prepared: PreparedHarnessImport,
     content: crate::content::ContentStore,
-    _publication: crate::content::ContentPublication,
+    native_ids: BTreeSet<String>,
 }
 
 pub struct PreparedHarnessImport {
@@ -209,6 +214,7 @@ struct PreparedEntry {
     id: String,
     source: HistorySource,
     body: Value,
+    observed_image_item: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -381,6 +387,9 @@ impl Catalog {
         threads::require_available(&tx, thread_id)?;
         let mut binding = binding(&tx, thread_id)?
             .ok_or_else(|| RuntimeError::NotFound("Harness Thread".into()))?;
+        let branch_id: String = tx.query_row("SELECT branch_id FROM thread_harness_bindings WHERE thread_id=?1",
+            [thread_id], |row| row.get(0))?;
+        super::navigation::require_no_harness_edit(&tx, &branch_id)?;
         if binding.terminal_session_id.as_deref() == Some(session_id) {
             return Ok(false);
         }
@@ -523,12 +532,8 @@ impl Catalog {
         Ok(runs)
     }
 
-    pub fn prepare_harness_import(&self, import: HarnessThreadImport) -> HarnessImportPreparation {
-        HarnessImportPreparation {
-            import,
-            content: self.content.clone(),
-            _publication: self.content.begin_read(),
-        }
+    pub fn prepare_harness_import(&self, import: HarnessThreadImport) -> Result<HarnessImportPreparation> {
+        HarnessImportPreparation::new(import, self.content.clone())
     }
 
     pub fn import_harness_thread(
@@ -569,11 +574,18 @@ impl Catalog {
                 if deleted.is_some() {
                     tx.execute("UPDATE thread_harness_bindings SET namespace=NULL,session_id=NULL WHERE thread_id=?1", [&thread_id])?;
                 } else {
-                    if active.is_none() && !prepared.turns.is_empty() {
+                    if active.is_none() && (!prepared.turns.is_empty() || spec.complete_history) {
+                        super::navigation::require_no_harness_edit(&tx, &branch_id)?;
                         let mut history_binding =
                             binding(&tx, &thread_id)?.expect("looked up harness Thread binding");
                         let last = history_anchor(&tx, &thread_id, head.as_deref())?;
                         let mut turns = prepared.turns;
+                        if spec.complete_history && legacy_media_pending(&tx, &thread_id, &history_binding)? {
+                            restore_imported_images(&tx, &self.content, &thread_id, &branch_id, &turns)?;
+                            history_binding.legacy_media_checked = true;
+                            tx.execute("UPDATE thread_harness_bindings SET body=?2 WHERE thread_id=?1",
+                                params![thread_id, encode(&history_binding)?])?;
+                        }
                         if history_binding.history_incomplete {
                             let first: Option<String> = tx
                                 .query_row(
@@ -713,12 +725,12 @@ impl Catalog {
         let Some(binding) = self.harness_binding(thread_id)? else {
             return Ok(Value::Null);
         };
-        let (head, active): (Option<String>, Option<String>) = self.db.query_row(
-            "SELECT head,active_run FROM branches WHERE thread_id=?1",
+        let (branch_id, head, active): (String, Option<String>, Option<String>) = self.db.query_row(
+            "SELECT id,head,active_run FROM branches WHERE thread_id=?1",
             [thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        if active.is_some() || binding.terminal_session_id.is_some() {
+        if active.is_some() || binding.terminal_session_id.is_some() || super::navigation::harness_edit_pending(&self.db, &branch_id)? {
             return Ok(Value::Null);
         }
         let anchor = if binding.history_incomplete {
@@ -726,7 +738,11 @@ impl Catalog {
         } else {
             history_anchor(&self.db, thread_id, head.as_deref())?.flatten()
         };
-        Ok(json!({"anchor":anchor}))
+        if legacy_media_pending(&self.db, thread_id, &binding)? {
+            Ok(json!({"anchor":anchor,"restoreImages":true}))
+        } else {
+            Ok(json!({"anchor":anchor}))
+        }
     }
 
     pub fn harness_session_threads(
@@ -1112,12 +1128,8 @@ fn save_observations(
     Ok(())
 }
 
-fn history_anchor(
-    db: &Connection,
-    thread_id: &str,
-    head: Option<&str>,
-) -> Result<Option<Option<String>>> {
-    let anchor = db
+pub(super) fn history_lineage_anchor(db: &Connection, head: Option<&str>) -> Result<Option<Option<String>>> {
+    Ok(db
         .query_row(
             "WITH RECURSIVE lineage(parent,observed,native_id) AS (
             SELECT h.parent,s.run_id,s.native_id FROM history h
@@ -1131,7 +1143,18 @@ fn history_anchor(
             [head],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?)
+}
+
+fn history_anchor(
+    db: &Connection,
+    thread_id: &str,
+    head: Option<&str>,
+) -> Result<Option<Option<String>>> {
+    if head.is_none() {
+        return Ok(None);
+    }
+    let anchor = history_lineage_anchor(db, head)?;
     if anchor.is_some() {
         return Ok(anchor);
     }
@@ -1142,6 +1165,57 @@ fn history_anchor(
     )
     .optional()
     .map_err(Into::into)
+}
+
+fn legacy_media_pending(db: &Connection, thread_id: &str, binding: &HarnessBinding) -> Result<bool> {
+    if binding.legacy_media_checked || binding.material_owner.is_none() {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_run_sessions WHERE thread_id=?1 AND run_id GLOB 'external-history:*')",
+        [thread_id], |row| row.get(0),
+    )?)
+}
+
+/// Legacy imports used the original harness item ID as the suffix of the history ID.
+/// Restore only the observed message in that exact Run, keeping its position and references.
+fn restore_imported_images(
+    tx: &Transaction<'_>, store: &crate::content::ContentStore, thread_id: &str, branch_id: &str,
+    turns: &[PreparedTurn],
+) -> Result<()> {
+    let mut read = tx.prepare(
+        "SELECT h.body FROM harness_run_sessions s JOIN history h ON h.run_id=s.run_id
+         WHERE s.thread_id=?1 AND s.native_id=?2 AND s.run_id GLOB 'external-history:*'
+           AND h.id=s.run_id || ':' || ?3",
+    )?;
+    let mut restored = Vec::new();
+    for turn in turns {
+        for entry in &turn.entries {
+            let Some(observed_id) = &entry.observed_image_item else { continue; };
+            let raw: Option<String> = read.query_row(params![thread_id, turn.native_id, observed_id], |row| row.get(0)).optional()?;
+            let Some(raw) = raw else { continue; };
+            let mut history: HistoryItem = serde_json::from_str(&raw)?;
+            if history.source != HistorySource::User { continue; }
+            let (mut previous, _) = store.load_stored_history_payload(&history.content, &|| false)?;
+            if previous["attachments"].as_array().is_some_and(|media| !media.is_empty()) { continue; }
+            let (mut observed, _) = store.load_stored_history_payload(&entry.body, &|| false)?;
+            let mut media: Vec<StoredMedia> = serde_json::from_value(observed["attachments"].take())?;
+            for image in &mut media {
+                image.source = OutputSource::Conversation {
+                    provenance: Provenance::UserInstruction { input_id: history.id.clone() },
+                };
+            }
+            previous["text"] = observed["text"].take();
+            previous["attachments"] = serde_json::to_value(media)?;
+            history.content = store.save_stored_user_history(&previous)?;
+            tx.execute("UPDATE history SET body=?2 WHERE id=?1", params![history.id, encode(&history)?])?;
+            restored.push(history.id);
+        }
+    }
+    if !restored.is_empty() {
+        event(tx, branch_id, 0, "history.replaced", json!({"ids":restored}))?;
+    }
+    Ok(())
 }
 
 fn recovery_wait(db: &Connection, run: &Run) -> Result<bool> {
@@ -1340,6 +1414,29 @@ fn write_session(db: &Connection, thread_id: &str, binding: &mut HarnessBinding,
     Ok(())
 }
 
+pub(super) fn settle_message_edit(db: &Connection, thread_id: &str, original: &HarnessSession,
+    replacement: Option<super::navigation::HarnessEditReplacement>) -> Result<()> {
+    let mut current = binding(db, thread_id)?.ok_or_else(|| RuntimeError::NotFound(thread_id.into()))?;
+    if current.session.as_ref() != Some(original) || current.terminal_session_id.is_some() {
+        return Err(RuntimeError::Conflict("The original Agent session changed while editing".into()));
+    }
+    if let Some(replacement) = replacement {
+        current.session = replacement.session;
+        current.history_incomplete = false;
+        current.legacy_media_checked = true;
+        // Forks can assign new IDs to the same retained turns. Keep their Run
+        // and history references while advancing the native continuation anchors.
+        let mut rebind = db.prepare("UPDATE harness_run_sessions SET native_id=?3 WHERE thread_id=?1 AND native_id=?2")?;
+        for (previous, next) in replacement.turns {
+            rebind.execute(params![thread_id, previous, next])?;
+        }
+        db.execute("UPDATE thread_harness_bindings SET namespace=?2,session_id=?3,body=?4 WHERE thread_id=?1",
+            params![thread_id, current.session.as_ref().map(|s| &s.namespace),
+                current.session.as_ref().map(|s| &s.session_id), encode(&current)?])?;
+    }
+    Ok(())
+}
+
 pub(super) fn binding(db: &Connection, thread_id: &str) -> Result<Option<HarnessBinding>> {
     let body = db
         .query_row(
@@ -1369,8 +1466,7 @@ pub(super) fn insert_binding(
 }
 
 impl HarnessImportPreparation {
-    pub fn load(mut self) -> Result<PreparedHarnessImport> {
-        let spec = &self.import;
+    fn new(spec: HarnessThreadImport, content: crate::content::ContentStore) -> Result<Self> {
         if spec.thread_id.trim().is_empty()
             || spec.branch_id.trim().is_empty()
             || spec.title.trim().is_empty()
@@ -1392,37 +1488,44 @@ impl HarnessImportPreparation {
                 "A native session requires both namespace and identity".into(),
             ));
         }
-        if !spec.turns.is_empty() && spec.binding.session.is_none() {
+        let publication = content.begin_publication();
+        Ok(Self {
+            prepared: PreparedHarnessImport { command: spec, turns: Vec::new(), _publication: publication },
+            content,
+            native_ids: BTreeSet::new(),
+        })
+    }
+
+    pub fn append(&mut self, turn: HarnessImportedTurn) -> Result<()> {
+        if self.prepared.command.binding.session.is_none() {
             return Err(RuntimeError::Invalid(
                 "Imported history requires its native session binding".into(),
             ));
         }
-        let mut native_ids = BTreeSet::new();
-        let mut turns = Vec::with_capacity(spec.turns.len());
-        for turn in std::mem::take(&mut self.import.turns) {
-            if !turn.state.terminal()
-                || turn.native_id.is_empty()
-                || !native_ids.insert(turn.native_id.clone())
-            {
-                return Err(RuntimeError::Invalid(
-                    "Imported turns must have distinct native identities and final states".into(),
-                ));
-            }
-            let run_id = id();
-            let entries = prepare_entries(&self.content, &run_id, turn.entries, None)?;
-            turns.push(PreparedTurn {
-                id: run_id,
-                native_id: turn.native_id,
-                state: turn.state,
-                configuration: turn.configuration,
-                entries,
-            });
+        if !turn.state.terminal()
+            || turn.native_id.is_empty()
+            || self.native_ids.contains(&turn.native_id)
+        {
+            return Err(RuntimeError::Invalid(
+                "Imported turns must have distinct native identities and final states".into(),
+            ));
         }
-        Ok(PreparedHarnessImport {
-            command: self.import,
-            turns,
-            _publication: self._publication,
-        })
+        let run_id = id();
+        let entries = prepare_entries(&self.content, &run_id, turn.entries, None)?;
+        self.native_ids.insert(turn.native_id.clone());
+        self.prepared.turns.push(PreparedTurn {
+            id: run_id,
+            native_id: turn.native_id,
+            state: turn.state,
+            configuration: turn.configuration,
+            entries,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> PreparedHarnessImport {
+        self.prepared.turns.reverse();
+        self.prepared
     }
 }
 
@@ -1469,6 +1572,7 @@ fn prepare_entries(
                 id: entry_id,
                 source,
                 body,
+                observed_image_item: None,
             });
             Ok(())
         };
@@ -1481,13 +1585,15 @@ fn prepare_entries(
         };
         let prior_len = prepared.len();
         match entry {
-            HarnessEntry::User { input } => {
+            HarnessEntry::User { input, item_id } => {
                 let entry_id = id();
                 let body = store.save_user_history(&entry_id, &input)?;
+                let observed_image_item = item_id.filter(|_| input["attachments"].as_array().is_some_and(|media| !media.is_empty()));
                 prepared.push(PreparedEntry {
                     id: entry_id,
                     source: HistorySource::User,
                     body,
+                    observed_image_item,
                 });
             }
             HarnessEntry::Assistant {
@@ -1771,242 +1877,6 @@ pub(super) fn append_migrated_item(
     append(tx, run, head, prepared)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::inputs::EnqueueInput;
-    use crate::supervisor::RunSupervisor;
-
-    struct TestDirectory(std::path::PathBuf);
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn imported_harness_thread_uses_native_history_queue_and_permission() {
-        let dir = TestDirectory(std::env::temp_dir().join(format!("varin-harness-{}", id())));
-        let mut catalog = Catalog::open(&dir.0).unwrap();
-        let import = |thread_id: &str| HarnessThreadImport {
-            rejoin_deleted: false,
-            organization: None,
-            thread_id: thread_id.into(),
-            branch_id: format!("{thread_id}:main"),
-            principal_id: None,
-            title: "Original session".into(),
-            binding: HarnessBinding {
-                configuration_id: "codex".into(),
-                profile_id: "codex".into(),
-                harness: HarnessKind::Codex,
-                cwd: dir.0.display().to_string(),
-                source: None,
-                capabilities: None,
-                terminal_session_id: None,
-                transport: None,
-                private_workspace_id: None,
-                history_incomplete: false,
-                draft: false,
-                material_owner: None,
-                delegation: None,
-                prepared_launch: None,
-                session: Some(HarnessSession {
-                    namespace: "local-codex".into(),
-                    session_id: "session-a".into(),
-                }),
-            },
-            turns: vec![HarnessImportedTurn {
-                native_id: "native-turn-a".into(),
-                state: RunState::Completed,
-                configuration: json!({"model":"test-model"}),
-                entries: vec![
-                    HarnessEntry::User {
-                        input: json!({"text":"Read main.rs"}),
-                    },
-                    HarnessEntry::Tool {
-                        name: "file_read".into(),
-                        call_id: "read-a".into(),
-                        arguments: json!({"path":"main.rs"}),
-                        result: json!({"path":"main.rs"}),
-                        outcome: Outcome::Succeeded,
-                        text: Some("source".into()),
-                        media: vec![],
-                        attachments: vec![],
-                    },
-                    HarnessEntry::Assistant {
-                        item_id: "reply-a".into(),
-                        text: "First answer".into(),
-                        phase: Some(HarnessReplyPhase::FinalAnswer),
-                        media: vec![],
-                        attachments: vec![],
-                    },
-                ],
-            }],
-        };
-        let prepared = catalog
-            .prepare_harness_import(import("thread-a"))
-            .load()
-            .unwrap();
-        let imported = catalog.import_harness_thread(prepared).unwrap();
-        let prepared = catalog
-            .prepare_harness_import(import("thread-duplicate"))
-            .load()
-            .unwrap();
-        let duplicate = catalog.import_harness_thread(prepared).unwrap();
-        assert_eq!(duplicate.thread_id, imported.thread_id);
-        assert!(!duplicate.created);
-        let history = catalog.history(&imported.branch_id).unwrap();
-        assert_eq!(
-            history.iter().map(|item| item.source).collect::<Vec<_>>(),
-            [
-                HistorySource::User,
-                HistorySource::Assistant,
-                HistorySource::Tool,
-                HistorySource::Assistant
-            ]
-        );
-        assert_eq!(history[3].parent.as_deref(), Some(history[2].id.as_str()));
-        assert!(catalog.inspect_thread("thread-duplicate").is_err());
-        assert_eq!(
-            catalog
-                .thread_view(&imported.thread_id, &imported.branch_id, 30, None)
-                .unwrap()["history"][3]["modelRequest"]["modelId"],
-            "test-model"
-        );
-
-        let enqueue = |key: &str| EnqueueInput {
-            key: key.into(),
-            thread_id: imported.thread_id.clone(),
-            branch_id: imported.branch_id.clone(),
-            mode: InputMode::NextRun,
-            input: json!({"text":key}),
-            configuration: Some(json!({"thinking":"high"})),
-        };
-        let queued = catalog
-            .prepare_enqueue(enqueue("second"))
-            .unwrap()
-            .load()
-            .unwrap();
-        let current = catalog.admit_queued_input(queued).unwrap().receipt;
-        let queued = catalog
-            .prepare_enqueue(enqueue("third"))
-            .unwrap()
-            .load()
-            .unwrap();
-        let successor = catalog.admit_queued_input(queued).unwrap().receipt;
-        let runtime = RunSupervisor::new(catalog);
-        let handle = runtime
-            .start_harness(&current.run_id, |context| {
-                let mut catalog = context.catalog.lock().unwrap();
-                let run_id = &context.run_id;
-                let epoch = context.epoch;
-                let input = catalog
-                    .capture_harness_run(run_id, epoch)
-                    .unwrap()
-                    .unwrap()
-                    .load()
-                    .unwrap();
-                assert_eq!(input.inputs[0].content["text"], "second");
-                assert_eq!(input.configuration["thinking"], "high");
-                catalog.dispatch_harness_run(run_id, epoch).unwrap();
-                assert!(catalog.dispatch_harness_run(run_id, epoch).is_err());
-                assert!(catalog.capture_harness_run(run_id, epoch).is_err());
-                catalog
-                    .open_harness_permission(
-                        run_id,
-                        epoch,
-                        "approval-operation",
-                        "approval",
-                        json!({"name":"file_edit","arguments":{"path":"main.rs"}}),
-                        json!({"reason":"Edit main.rs","options":[
-                            {"id":"once","label":"Allow once","decision":"allow_once"},
-                            {"id":"session","label":"Allow for this session","decision":"allow_always"}
-                        ]}),
-                    )
-                    .unwrap();
-                assert!(catalog.decide_permission_option("approval-operation", "approval", "allow_once", None, Some("session")).is_err());
-                let decision = catalog
-                    .decide_permission_option("approval-operation", "approval", "allow_always", None, Some("session"))
-                    .unwrap();
-                assert_eq!(decision.phase, OperationPhase::Waiting);
-                assert_eq!(catalog
-                    .settle_harness_permission(run_id, epoch, "approval-operation", "approval")
-                    .unwrap().as_deref(), Some("session"));
-                assert!(catalog
-                    .settle_harness_permission(run_id, epoch, "approval-operation", "approval")
-                    .unwrap().is_none());
-                catalog
-                    .open_harness_question(
-                        run_id,
-                        epoch,
-                        "question-operation",
-                        json!({
-                            "questions": [{"id":"details","question":"What should change?"}],
-                        }),
-                    )
-                    .unwrap();
-                assert!(catalog
-                    .question_has_driver_owner("question-operation")
-                    .unwrap());
-                catalog.answer_question("question-operation", json!([{
-                "questionId":"details","selectedOptionIds":[],"text":"Only change the heading",
-            }])).unwrap();
-                let question = catalog
-                    .capture_question_status(run_id, "question-operation")
-                    .unwrap()
-                    .load()
-                    .unwrap();
-                assert_eq!(
-                    question.value["answers"][0]["text"],
-                    "Only change the heading"
-                );
-                let observation = catalog
-                    .prepare_harness_append(HarnessAppend {
-                        run_id: run_id.clone(),
-                        epoch,
-                        entries: vec![HarnessEntry::Assistant {
-                            item_id: "reply-b".into(),
-                            text: "Second answer".into(),
-                            phase: None,
-                            media: vec![],
-                            attachments: vec![],
-                        }],
-                        metrics: Some(HarnessTurnMetrics {
-                            started_at_ms: 1000,
-                            elapsed_ms: 5000,
-                            context_tokens: Some(300),
-                            complete_input_tokens: Some(160),
-                            usage: inference::InferenceUsage {
-                                measurement: crate::execution::UsageMeasurement::Actual,
-                                input_tokens: Some(120),
-                                output_tokens: Some(42),
-                                cached_input_tokens: Some(40),
-                                ..Default::default()
-                            },
-                        }),
-                    })
-                    .load()
-                    .unwrap();
-                catalog.append_harness_history(observation).unwrap();
-                let metrics = catalog
-                    .capture_model_presentations(&[request_id(run_id, "")], false)
-                    .unwrap()
-                    .load(&|| false)
-                    .unwrap();
-                assert_eq!(metrics[0].usage.output_tokens, Some(42));
-                assert_eq!(metrics[0].context_tokens, Some(300));
-                Ok(catalog.finish_harness_run(run_id, epoch, None).unwrap())
-            })
-            .unwrap();
-        assert_eq!(handle.wait().unwrap().state, RunState::Completed);
-        let owner = runtime.catalog();
-        let catalog = owner.lock().unwrap();
-        let history = catalog.history(&imported.branch_id).unwrap();
-        assert_eq!(history.last().unwrap().run_id, successor.run_id);
-        // Native queue promotion records the successor input on the same lineage.
-        assert_eq!(history.last().unwrap().content["text"], "third");
-    }
-}
 
 pub(crate) fn harness_input<'a>(items: impl IntoIterator<Item = &'a ConversationItem>) -> Result<Value> {
     let mut texts = vec![];

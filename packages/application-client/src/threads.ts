@@ -208,6 +208,8 @@ export interface ThreadSubmit extends ThreadIdentity, ContentReferenceInput {
   clientTime?: import('@varin/protocol').MessageTimeObservation;
   key: string;
   expectedHead: string | null;
+  /** Replace this historical user input before submitting the new text. */
+  editEntryId?: string;
   text: string;
   images?: ImageAttachment[];
   materials?: ThreadMaterialAttachment[];
@@ -221,7 +223,13 @@ export interface ThreadSubmit extends ThreadIdentity, ContentReferenceInput {
   /** Omitted inherits the original/default source; null explicitly selects chat only. */
   source?: ThreadSource | null;
 }
-export type ThreadEnqueue = Omit<ThreadSubmit, 'expectedHead' | 'model' | 'agent' | 'source'> & { mode: InputMode };
+
+export interface ThreadMessageEdit extends ThreadIdentity {
+  entryId: string;
+  key: string;
+  expectedHeadId: string | null;
+}
+export type ThreadEnqueue = Omit<ThreadSubmit, 'expectedHead' | 'editEntryId' | 'model' | 'agent' | 'source'> & { mode: InputMode };
 export interface ThreadHistoryPage {
   head: string | null;
   previous: string | null;
@@ -744,6 +752,10 @@ export interface ThreadsAPI {
   reconcileHarnessRun(runId: string, signal?: AbortSignal): Promise<{ reconciled: boolean }>;
   openHarnessTerminal(identity: ThreadIdentity, key: string, mode: 'resume' | 'copy'): Promise<{ threadId: string; branchId: string; cwd: string; sessionId: string }>;
   refreshHarnessHistory(identity: ThreadIdentity, signal?: AbortSignal): Promise<void>;
+  harnessOptions(identity: ThreadIdentity, refresh?: boolean, signal?: AbortSignal): Promise<{
+    capabilities: import('./external-agents.js').ExternalAgentCapabilities;
+    source: 'session' | 'cache';
+  }>;
   retryPreparation(runId: string): Promise<void>;
   events(cursor: number): Promise<RuntimeEvent[]>;
   /** Reconnect from the last durable cursor; progress is presentation-only. */

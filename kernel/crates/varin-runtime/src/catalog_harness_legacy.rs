@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 pub(super) const PUBLISHED_CONVERSATION: &str = "(
     json_type(external_conversations.body,'$.nativeHistoryBefore') IS NOT NULL
-    OR json_type(external_conversations.body,'$.parent')='object'
+    OR json_type(external_conversations.body,'$.parent') IS 'object'
     OR EXISTS(SELECT 1 FROM external_turns WHERE conversation_id=external_conversations.id)
 )";
 
@@ -126,7 +126,7 @@ pub(in crate::catalog) fn check_input_format(db: &Connection) -> Result<()> {
 #[cfg(test)]
 pub(in crate::catalog) fn restore_legacy_layout(db: &Connection) {
     restore_tables(db);
-    db.execute_batch(include_str!("../tests/fixtures/catalog-pre-external-inputs.sql")).unwrap();
+    db.execute_batch(include_str!("catalog_upgrade_fixtures/catalog-pre-external-inputs.sql")).unwrap();
 }
 
 

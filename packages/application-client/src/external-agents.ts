@@ -2,6 +2,7 @@ import type { ContentReferenceInput } from './content-reference.js';
 import type { Attachment, AttachmentSelection, TodoItem } from '@varin/protocol';
 import { runtimeFetch } from './transport/runtime-fetch.js';
 import { parseSseStream } from './transport/sse-stream.js';
+import { readJsonLines } from './transport/json-lines.js';
 import {
   getRuntimeEndpointGeneration,
   subscribeRuntimeEndpointWillChange,
@@ -9,6 +10,7 @@ import {
 
 export type ExternalHarness = 'codex' | 'claude' | 'pi' | 'acp';
 export const CODEX_PERMISSION_PROFILE_OPTION = 'codex:permissions';
+export const CODEX_SERVICE_TIER_OPTION = 'codex:service-tier';
 const waitForExternalReconnect = (signal: AbortSignal) => new Promise<void>(resolve => {
   const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
   const timer = setTimeout(finish, 1500);
@@ -139,6 +141,7 @@ export interface ExternalAgentModel {
   configOptions?: ExternalAgentConfigOption[];
 }
 export interface ExternalAgentCapabilities {
+  historyFork?: boolean;
   resume: boolean;
   images: boolean;
   /** Input routes implemented by the actual local harness adapter. */
@@ -319,10 +322,10 @@ export interface ExternalNativeSession {
   title: string;
   cwd: string;
   updatedAt?: number | undefined;
+  recordBytes?: number;
   state: 'active' | 'idle' | 'unknown';
   fork?: boolean;
   forkAtTurn?: boolean;
-  rename?: boolean;
   canResume?: boolean;
   historyAvailable?: boolean;
   conversationId?: string;
@@ -345,6 +348,17 @@ export interface ExternalNativeSessionScan {
   unavailableCount: number;
 }
 export type ExternalNativeAdoption = ExternalConversation & { adoptionStatus: 'added' | 'existing' };
+export type ExternalNativeJoinInput = { configurationId: string; reference: string; key: string; rejoinDeleted?: true };
+export type ExternalNativeJoinReceipt = { key: string } & (
+  | Pick<ExternalNativeAdoption, 'id' | 'adoptionStatus'>
+  | { error: string }
+);
+export type ExternalNativeJoinStage = { step: 'launch' | 'write' } | { step: 'read'; fraction?: number };
+export type ExternalNativeJoinEvent =
+  | { kind: 'ready' }
+  | { kind: 'progress'; key: string; stage: ExternalNativeJoinStage }
+  | { kind: 'result'; receipt: ExternalNativeJoinReceipt }
+  | { kind: 'done' };
 export interface ExternalNativeHistoryPage {
   session: ExternalNativeSession;
   turns: ExternalNativeHistoryTurn[];
@@ -489,12 +503,11 @@ export interface ExternalAgentsAPI {
     resourceOwner?: import('@varin/protocol').SourceResourceOwner, unavailable?: (error: unknown) => void): Promise<void>;
   detect(id: string, signal?: AbortSignal, resourceOwner?: import('@varin/protocol').SourceResourceOwner): Promise<ExternalAgentDetection>;
   inspectExecutor(id: string, signal?: AbortSignal, resourceOwner?: import('@varin/protocol').SourceResourceOwner): Promise<ExternalExecutorInspection>;
-  nativeSessions(input: ExternalNativeHistorySelection & { cwd?: string; search?: string; cursor?: string }, signal?: AbortSignal): Promise<ExternalNativeSessionPage>;
   scanNativeSessions(input: ExternalNativeHistorySelection, signal?: AbortSignal): Promise<ExternalNativeSessionScan>;
-  nativeHistory(input: ExternalNativeHistorySelection & { reference: string; cursor?: string }, signal?: AbortSignal): Promise<ExternalNativeHistoryPage>;
-  joinNativeSession(input: ExternalNativeHistorySelection & { reference: string; key: string; rejoinDeleted?: true }, signal?: AbortSignal): Promise<Pick<ExternalNativeAdoption, 'id' | 'adoptionStatus'>>;
-  copyNativeSession(input: ExternalNativeHistorySelection & { reference: string; key: string; checkpoint?: string }, signal?: AbortSignal): Promise<{ id: string }>;
-  renameNativeSession(input: ExternalNativeHistorySelection & { reference: string; title: string }, signal?: AbortSignal): Promise<ExternalNativeSession>;
+  joinNativeSessions(input: { batchId: string; sessions: ExternalNativeJoinInput[]; resourceOwner?: ExternalNativeHistorySelection['resourceOwner'] },
+    listener: (event: ExternalNativeJoinEvent) => void, signal?: AbortSignal): Promise<void>;
+  stopJoiningNativeSessions(batchId: string, signal?: AbortSignal): Promise<void>;
+  copyNativeSession(input: ExternalNativeHistorySelection & { reference: string; key: string }, signal?: AbortSignal): Promise<{ id: string }>;
   create(input: {
     key: string;
     configurationId: string;
@@ -524,15 +537,20 @@ export class ExternalAgentError extends Error {
 }
 
 export function createExternalAgentsHttpAPI(generation = getRuntimeEndpointGeneration()): ExternalAgentsAPI {
-  const request = async <T>(action: string, body: unknown, signal?: AbortSignal): Promise<T> => {
+  const current = () => {
     if (generation !== getRuntimeEndpointGeneration())
       throw new ExternalAgentError('host_changed', 'Application Host changed', 409);
-    const response = await runtimeFetch(`/api/external-agents/${action}`, {
+  };
+  const post = (action: string, body: unknown, signal?: AbortSignal, accept?: string) => {
+    current();
+    return runtimeFetch(`/api/external-agents/${action}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(accept ? { Accept: accept } : {}) },
       body: JSON.stringify(body),
       ...(signal ? { signal } : {}),
     });
+  };
+  const readResponse = async <T>(response: Response): Promise<T> => {
     const result = await response.json();
     if (!response.ok)
       throw new ExternalAgentError(
@@ -542,10 +560,11 @@ export function createExternalAgentsHttpAPI(generation = getRuntimeEndpointGener
         result.details,
         result.admission === 'not_started' ? 'not_started' : undefined,
       );
-    if (generation !== getRuntimeEndpointGeneration())
-      throw new ExternalAgentError('host_changed', 'Application Host changed', 409);
+    current();
     return result as T;
   };
+  const request = async <T>(action: string, body: unknown, signal?: AbortSignal): Promise<T> =>
+    readResponse(await post(action, body, signal));
   return {
     settings: (signal, resourceOwner, discover) => request('settings', {
       ...(resourceOwner ? { resourceOwner } : {}), ...(discover ? { discover } : {}),
@@ -575,12 +594,21 @@ export function createExternalAgentsHttpAPI(generation = getRuntimeEndpointGener
     },
     detect: (id, signal, resourceOwner) => request('detect', { id, ...(resourceOwner ? { resourceOwner } : {}) }, signal),
     inspectExecutor: (id, signal, resourceOwner) => request('inspect-executor', { id, ...(resourceOwner ? { resourceOwner } : {}) }, signal),
-    nativeSessions: (input, signal) => request('native-sessions', input, signal),
     scanNativeSessions: (input, signal) => request('scan-native-sessions', input, signal),
-    nativeHistory: (input, signal) => request('native-history', input, signal),
-    joinNativeSession: (input, signal) => request('join-session', input, signal),
+    async joinNativeSessions(input, listener, signal) {
+      const response = await post('join-sessions', input, signal, 'application/x-ndjson');
+      if (!response.ok) await readResponse(response);
+      if (!response.body || response.headers.get('content-type')?.split(';')[0] !== 'application/x-ndjson')
+        throw new Error('External session import results are unavailable');
+      for await (const event of readJsonLines<ExternalNativeJoinEvent>(response.body, signal)) {
+        current();
+        listener(event);
+        if (event.kind === 'done') return;
+      }
+      throw new Error('The external session import response ended before all results. Refresh the scan before retrying.');
+    },
+    stopJoiningNativeSessions: (batchId, signal) => request('stop-joining-sessions', { batchId }, signal),
     copyNativeSession: (input, signal) => request('copy-session', input, signal),
-    renameNativeSession: (input, signal) => request('rename-native-session', input, signal),
     create: (input) => request('create', input),
     read: (id, before, signal) => request('read', { id, before }, signal),
     connect: (id, signal) => request('connect', { id }, signal),
