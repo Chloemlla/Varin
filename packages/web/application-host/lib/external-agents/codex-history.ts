@@ -4,6 +4,7 @@ import { ExternalAgentError, type ExternalContentBlock, type ExternalItem, type 
 import { HarnessProtocolError, clientInfo, record, text, type HarnessTransport, type RecordValue } from './transport.js';
 import { nativePages, selectNativeHistory, type NativeHistoryPage, type NativeSessionMetadata, type NativeSessionQuery, type NativeSessionResult } from './native-sessions.js';
 import { observedDataImage, readObservedImage } from './observed-images.js';
+import { readCodexConfigurationOptions } from './codex-options.js';
 
 type HistoryItem = Omit<ExternalItem, 'turnId'>;
 
@@ -24,7 +25,8 @@ export async function queryCodexSessions(
   const session = await readCodexSession(peer, query.nativeId, signal);
   if (!await canRead(session.cwd))
     throw new ExternalAgentError('native_session_missing', 'The original Codex session is unavailable', 404);
-  if (query.action === 'describe') return { action: 'describe', namespace, session };
+  if (query.action === 'describe') return { action: 'describe', namespace, session,
+    ...(query.includeOptions ? { capabilities: await readCodexConfigurationOptions(peer, session.cwd, signal) } : {}) };
   if (query.action === 'fork') {
     if (session.state === 'active') throw new ExternalAgentError('native_session_busy', 'Stop the original Codex execution before copying it', 409);
     let observed: NativeSessionMetadata | undefined;
@@ -50,6 +52,9 @@ export async function queryCodexSessions(
     } finally { stop(); }
   }
   const metadata = { action: 'read' as const, namespace, session };
+  if (query.editBoundary !== undefined)
+    return { ...metadata, turns: await readCodexEditHistory(peer, query.nativeId, query.editBoundary, signal,
+      filename => readObservedImage(filename, canRead, signal)) };
   if (publishPage && session.state === 'active') return { ...metadata, turns: [] };
   // App Server returns complete turns. Keep the full-history response small
   // enough to release each batch before requesting the next one.
@@ -235,41 +240,82 @@ async function historyUserItem(raw: RecordValue, complete: boolean, readLocalIma
   return { id, kind: 'user', complete, text: paragraphs.join('\n'), ...(images.length ? { images } : {}) };
 }
 
-async function historyTurn(raw: RecordValue, readLocalImage?: ReadLocalImage): Promise<ExternalNativeHistoryTurn | undefined> {
+function turnSummary(raw: RecordValue): ExternalNativeHistoryTurn | undefined {
   const nativeId = text(raw.id);
   if (!nativeId) return undefined;
   const status = raw.status === 'completed' ? 'completed' :
     raw.status === 'failed' ? 'failed' : raw.status === 'interrupted' ? 'cancelled' : 'running';
-  const items: HistoryItem[] = [];
-  for (const value of Array.isArray(raw.items) ? raw.items : []) {
-    const rawItem = record(value), complete = status !== 'running';
-    const item = rawItem.type === 'userMessage'
-      ? await historyUserItem(rawItem, complete, readLocalImage)
-      : codexObservedItem(rawItem, complete);
-    if (item) items.push(item);
-  }
   return {
     nativeId, status, createdAt: milliseconds(raw.startedAt),
     ...(status !== 'running' ? { forkCheckpoint: nativeId } : {}),
-    items,
+    items: [],
   };
 }
 
-async function readCodexHistory(peer: HarnessTransport, nativeId: string, cursor: string | undefined, signal: AbortSignal | undefined,
-  readLocalImage: ReadLocalImage, limit?: number) {
+async function historyTurn(raw: RecordValue, readLocalImage?: ReadLocalImage): Promise<ExternalNativeHistoryTurn | undefined> {
+  const turn = turnSummary(raw);
+  if (!turn) return undefined;
+  const complete = turn.status !== 'running';
+  for (const value of Array.isArray(raw.items) ? raw.items : []) {
+    const rawItem = record(value);
+    const item = rawItem.type === 'userMessage'
+      ? await historyUserItem(rawItem, complete, readLocalImage)
+      : codexObservedItem(rawItem, complete);
+    if (item) turn.items.push(item);
+  }
+  return turn;
+}
+
+export async function readCodexTurnPage(peer: HarnessTransport, nativeId: string, itemsView: 'full' | 'notLoaded',
+  limit: number, cursor?: string, signal?: AbortSignal) {
   const page = await peer.request('thread/turns/list', {
-    threadId: nativeId, limit, sortDirection: 'desc', itemsView: 'full', cursor,
+    threadId: nativeId, limit, sortDirection: 'desc', itemsView, cursor,
   }, { signal }).catch(error => {
     if (error instanceof HarnessProtocolError && error.code === -32601)
       throw new ExternalAgentError('native_history_unsupported', 'Update Codex to a version that supports reading session history');
     throw error;
   });
   if (!Array.isArray(page.data)) throw new Error('Codex returned an invalid history page');
+  return { data: page.data.map(record), nextCursor: text(page.nextCursor) || undefined };
+}
+
+async function readCodexHistory(peer: HarnessTransport, nativeId: string, cursor: string | undefined, signal: AbortSignal | undefined,
+  readLocalImage: ReadLocalImage, limit: number) {
+  const page = await readCodexTurnPage(peer, nativeId, 'full', limit, cursor, signal);
   const turns: ExternalNativeHistoryTurn[] = [];
   for (const value of page.data) {
     signal?.throwIfAborted();
-    const turn = await historyTurn(record(value), readLocalImage);
+    const turn = await historyTurn(value, readLocalImage);
     if (turn) turns.push(turn);
   }
-  return { turns: turns.reverse(), nextCursor: text(page.nextCursor) || undefined };
+  return { turns: turns.reverse(), nextCursor: page.nextCursor };
+}
+
+async function readCodexEditHistory(peer: HarnessTransport, nativeId: string, boundary: string | true,
+  signal: AbortSignal | undefined, readLocalImage: ReadLocalImage) {
+  const turns: ExternalNativeHistoryTurn[] = [];
+  const query = (cursor?: string, count = 100) => readCodexTurnPage(peer, nativeId, 'notLoaded', count, cursor, signal);
+  let cursor: string | undefined, position: { index: number; offset: number; cursor?: string | undefined } | undefined;
+  for await (const page of nativePages(undefined, query, signal)) {
+    for (const [offset, raw] of page.data.entries()) {
+      const turn = turnSummary(raw);
+      if (!turn) continue;
+      if (boundary === true ? turns.length === 0 : turn.nativeId === boundary)
+        position = { index: turns.length, offset, cursor };
+      turns.push(turn);
+    }
+    cursor = page.nextCursor;
+  }
+  if (position) {
+    // Keep cursors opaque. A metadata-only read advances within the page when
+    // the boundary was not its first turn.
+    const start = position.offset ? (await query(position.cursor, position.offset)).nextCursor : position.cursor;
+    const expected = turns[position.index]!;
+    const changed = () => new ExternalAgentError('native_history_changed', 'The original Agent conversation changed. Refresh it before editing.', 409);
+    if (position.offset && !start) throw changed();
+    const { data: [raw] } = await readCodexTurnPage(peer, nativeId, 'full', 1, start, signal);
+    if (raw?.id !== expected.nativeId) throw changed();
+    turns[position.index] = (await historyTurn(raw, readLocalImage))!;
+  }
+  return turns.reverse();
 }

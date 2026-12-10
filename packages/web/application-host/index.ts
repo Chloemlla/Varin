@@ -1351,7 +1351,6 @@ async function startHost(
   });
   resources.own("externalAgents.close", () => externalAgents.close());
   resources.own("externalAgentProcesses.dispose", disposeExternalAgentProcesses);
-  registerExternalAgentRoutes(app, externalAgents, uiAuthController.requireAuth, (req, res) => uiAuthController!.resolveAuthContext(req, res));
   const { tools: languageToolProcesses, servers: managedLanguageServers, supervisor: languageSupervisor } = createHostLanguage({
     kernel: kernelClient, hostId: extensionRuntime.services.hostId, dataDir: VARIN_DATA_DIR,
     documents: documentsAuthority, isTrusted: workspaceRootGuard, processes: kernelProcesses,
@@ -1664,7 +1663,12 @@ async function startHost(
       applyProfile: async bot => {
         if (bot.entry.runtime !== 'agent') return;
         const scope = await agentRuntime.botScope(bot.id);
-        await threads.refreshPersonalization(scope.threads.flatMap(thread => thread.branches.map(branch => ({ runtime: 'agent', threadId: thread.thread_id, branchId: branch.branch_id }))));
+        for (const thread of scope.threads) {
+          if (thread.harness) continue;
+          for (const branch of thread.branches) {
+            if (branch.active_run_id) await threads.refreshContext({ runtime: 'agent', threadId: thread.thread_id, branchId: branch.branch_id });
+          }
+        }
         const sessionIds = new Set(scope.sessions);
         const sessions = scope.threads.filter(thread => sessionIds.has(thread.thread_id) && !thread.model_preference
           && thread.branches.some(branch => branch.active_run_id));
@@ -1803,7 +1807,6 @@ async function startHost(
   let personalizationRuntime: AgentRuntimeClient | undefined = undefined;
   const agentPersonalization = createAgentPersonalization({ client: kernelClient, context: createPersonalizationContextResolver({ runtime: () => personalizationRuntime }), onChanged: () => {
     publishNotificationEvent({ type: 'varin:agent-personalization-changed', properties: {} });
-    void threads.refreshPersonalization().catch(() => console.error('[Thread] Personalization refresh requires attention'));
   } });
   const inspectSourceInventory = createSourceGitInventory({ spawn: kernelProcesses.spawn, gitBinary: platformEnvironmentRuntime.resolveGitBinaryForSpawn(), env: { ...process.env, PATH: platformEnvironmentRuntime.buildAugmentedPath() } });
   const harnessWorkingStates = createKernelWorkspaceWorkingStateAccess(kernelStorageAdapter, foundationalRecoveryEngine, kernelRecoveryStore, scopeDocumentWorkspace);
@@ -2704,6 +2707,7 @@ async function startHost(
     externalConfigure: (value, revision, key) => externalAgents.configure(value, revision, key),
     externalInstallations: (input, signal) => externalAgents.installations(input, signal),
     externalInstallationLog: (id, signal) => externalAgents.installationLog(id, signal),
+    externalProgramUse: externalAgents.programProcesses(),
     externalGateway: (config, launch, signal) => externalAgents.connectProgramGateway(config, launch, signal),
     externalDetect: (id,signal)=>externalAgents.detect(id,signal),
     externalInspect: (id,refresh,signal)=>externalAgents.inspectExecutor(id,refresh,signal),
@@ -2903,6 +2907,18 @@ async function startHost(
     },
   });
   registerConversationOrganizationRoutes(app, conversationOrganization, uiAuthController.requireAuth, (req, res) => uiAuthController!.resolveAuthContext(req, res));
+  registerExternalAgentRoutes(app, externalAgents, uiAuthController.requireAuth, (req, res) => uiAuthController!.resolveAuthContext(req, res),
+    (threadId, branchId, principal, write, signal) => withRequestPrincipal(principal, async () => {
+      const identity = { runtime: 'agent' as const, threadId, branchId };
+      const thread = await threads.requireIdentity(identity, signal);
+      if (!thread.harness?.hasSession || (write && principal && thread.principal_id === null && !await hostPrincipals().isOwner(principal)))
+        throw Object.assign(new Error('External Agent session access denied'), { code: 'forbidden' });
+      return async () => {
+        const current = await agentRuntime.thread(threadId);
+        const active = current.branches.flatMap(branch => branch.active_run_id ? [branch.active_run_id] : []);
+        await Promise.all(active.map(runId => agentRuntime.cancelRun(runId)));
+      };
+    }));
   registerThreadRoutes(app, threads, uiAuthController?.requireAuth ?? ((_request, _response, next) => next()), researchRuntime.user, computerExecution.user, webRuntimeOwner.current.user, userIntegrations, pluginEventSources, threadWriteAdmission);
   if (authenticateInboxReplay) {
     app.post(INBOX_RECONCILE_PATH, async (req, res) => {

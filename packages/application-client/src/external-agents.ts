@@ -67,11 +67,17 @@ export interface ExternalAgentConfigOption {
   currentValue?: string | boolean | undefined;
   options: Array<{ value: string; name: string; description?: string; provider?: string }>;
 }
+export const EXTERNAL_IDLE_MINUTES = [15, 30, 60, 120, 240, 480, 1440, 0] as const;
+export const EXTERNAL_IDLE_DEFAULT_MINUTES = 30;
+export type ExternalIdleMinutes = typeof EXTERNAL_IDLE_MINUTES[number];
 export interface ExternalAgentSettings {
   revision: number;
   profiles?: ExternalAgentProfile[];
   defaultAgent: string | null;
   agents: ExternalAgentConfiguration[];
+  idleMinutes?: ExternalIdleMinutes;
+  /** Standalone Resource Nodes take this setting from their local configuration file. */
+  idleSettingSource?: 'file';
   /** Last negotiated catalogue for the same launch configuration and program version. */
   capabilityCache?: Record<string, ExternalAgentCapabilityCache>;
   host?: { platform: string; architecture: string };
@@ -81,6 +87,7 @@ export interface ExternalAgentSettings {
   /** Harness adapters with a native session reader on this Host. */
   nativeSessionReaders?: ExternalHarness[];
 }
+export type ExternalAgentSettingsInput = Pick<ExternalAgentSettings, 'agents' | 'defaultAgent' | 'idleMinutes'>;
 export interface ExternalAgentCapabilityCache {
   capabilities: ExternalAgentCapabilities;
   agentVersion?: string;
@@ -95,28 +102,58 @@ export interface ExternalAgentDetection {
   message?: string;
   code?: string;
   managed?: { version: string; directory: string };
+  origin?: ExternalProgramOrigin;
+}
+
+export type ExternalProgramOrigin =
+  | { kind: 'npm'; packageName: string; prefix: string; onPath: boolean }
+  | { kind: 'brew'; token: string; cask: boolean; prefix: string }
+  | { kind: 'claude-native' }
+  | { kind: 'bundled'; application: 'codex-desktop' | 'claude-acp' }
+  | { kind: 'archive' | 'legacy-npm' | 'existing' };
+
+export interface ExternalAgentUpdate {
+  checkedAt: number;
+  installedVersion?: string | undefined;
+  version?: string | undefined;
+  incompatible?: string | undefined;
+  independentVersion?: string | undefined;
+  rollback?: string | undefined;
+  error?: string;
 }
 
 export interface ExternalAgentInstallation {
   configurationId: string;
-  operation: 'install' | 'check' | 'uninstall';
+  operationId?: string;
+  operation: 'install' | 'check' | 'update' | 'rollback' | 'uninstall';
   status: 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
-  stage: 'resolving' | 'downloading' | 'installing' | 'checking' | 'activating' | 'removing';
+  stage: 'resolving' | 'downloading' | 'installing' | 'checking' | 'waiting' | 'activating' | 'removing';
   version?: string;
   downloadedBytes?: number;
   totalBytes?: number;
   error?: string;
   code?: string;
+  terminalCommand?: string;
+  userPrefix?: string;
+  userPrefixOnPath?: boolean;
+  programKey?: string;
 }
 export interface ExternalAgentInstallations {
   revision: string;
   operations: ExternalAgentInstallation[];
+  updates?: Record<string, ExternalAgentUpdate>;
+  detections?: Record<string, ExternalAgentDetection>;
+  writable?: false;
 }
 export type ExternalAgentInstallationRequest =
   | { action: 'state' }
   | { action: 'watch'; after: string }
-  | { action: 'install'; id: string; version?: string }
-  | { action: 'check' | 'cancel' | 'uninstall'; id: string };
+  | { action: 'check-all'; force?: boolean }
+  | { action: 'update-all' }
+  | { action: 'install'; id: string; version?: string; location?: 'global' | 'user' }
+  | { action: 'update'; id: string; location?: 'user'; operationId?: string }
+  | { action: 'cancel'; id: string; operationId?: string }
+  | { action: 'check' | 'check-independent' | 'rollback' | 'uninstall'; id: string };
 /** Installation, configuration intent and negotiated session facts are independent. */
 export interface ExternalExecutorInspection {
   configurationId: string;
@@ -432,11 +469,33 @@ export interface ExternalInteraction {
 /** Protocol-reported context occupancy, independent from billable token usage. */
 export interface ExternalContextUsage {
   used: number;
-  size: number;
+  size?: number;
 }
 export interface ExternalConnectionState {
-  status: 'preparing' | 'connected' | 'disconnected' | 'reclaimed' | 'authentication_required' | 'failed';
+  status: 'connecting' | 'connected' | 'sleeping' | 'disconnected' | 'failed';
+  reason?: 'agent_exit' | 'agent_connection_lost' | 'device_lost' | 'resume_rejected' | 'authentication_required' | 'program_missing' | 'configuration_changed' | 'connection_error';
   error?: string;
+  exitCode?: number | null;
+  stderr?: string;
+  authentication?: ExternalAuthentication;
+  waitingForUpdate?: ExternalProgramUpdateWait;
+}
+export interface ExternalProgramUpdateWait {
+  configurationId: string;
+  operationId: string;
+  programName: string;
+  version?: string;
+  canCancel: boolean;
+}
+export interface ExternalConnectionInfo {
+  state: ExternalConnectionState;
+  name: string;
+  cwd: string;
+  sessionId?: string;
+  canResume?: boolean;
+  capabilities?: ExternalAgentCapabilities;
+  contextUsage?: ExternalContextUsage;
+  program?: { version?: string; installedVersion?: string; rollback?: string; configurationId: string; resourceOwner?: import('@varin/protocol').SourceResourceOwner };
 }
 export interface ExternalConversationSnapshot {
   observationEpoch: string;
@@ -457,6 +516,7 @@ export interface ExternalConversationSnapshot {
 }
 export type ExternalObservationChange =
   | { kind: 'refresh' }
+  | { kind: 'connection'; info: ExternalConnectionInfo }
   | { kind: 'item'; item: ExternalItem }
   | { kind: 'text_delta'; id: string; turnId: string; text: string; complete?: boolean | undefined }
   | { kind: 'tool_delta'; id: string; turnId: string; field: 'input' | 'output'; text: string }
@@ -492,7 +552,7 @@ export interface ExternalScheduleInput {
 export interface ExternalAgentsAPI {
   settings(signal?: AbortSignal, resourceOwner?: import('@varin/protocol').SourceResourceOwner, discover?: boolean): Promise<ExternalAgentSettings>;
   configure(
-    value: Pick<ExternalAgentSettings, 'agents' | 'defaultAgent'>,
+    value: ExternalAgentSettingsInput,
     expectedRevision: number,
     key: string,
     resourceOwner?: import('@varin/protocol').SourceResourceOwner,
@@ -518,10 +578,11 @@ export interface ExternalAgentsAPI {
   }): Promise<ExternalConversation>;
   read(id: string, before?: number, signal?: AbortSignal): Promise<ExternalConversationSnapshot>;
   connect(id: string, signal?: AbortSignal): Promise<ExternalAgentCapabilities>;
+  connectBound(identity: import('./threads.js').ThreadIdentity, wake: boolean, signal?: AbortSignal, methodId?: string): Promise<ExternalConnectionInfo>;
   authenticate(id: string, methodId: string): Promise<ExternalAgentCapabilities>;
   disconnect(id: string): Promise<void>;
   discardDraft(id: string): Promise<void>;
-  observe(id: string, listener: (event: ExternalObservation) => void, signal: AbortSignal): Promise<void>;
+  observe(id: string, listener: (event: ExternalObservation) => void, signal: AbortSignal, branchId?: string): Promise<void>;
 }
 
 export class ExternalAgentError extends Error {
@@ -612,10 +673,12 @@ export function createExternalAgentsHttpAPI(generation = getRuntimeEndpointGener
     create: (input) => request('create', input),
     read: (id, before, signal) => request('read', { id, before }, signal),
     connect: (id, signal) => request('connect', { id }, signal),
+    connectBound: (identity, wake, signal, methodId) => request('connect-bound',
+      { id: identity.threadId, branchId: identity.branchId, wake, ...(methodId ? { methodId } : {}) }, signal),
     authenticate: (id, methodId) => request('authenticate', { id, methodId }),
     disconnect: (id) => request('disconnect', { id }),
     discardDraft: (id) => request('discard-draft', { id }),
-    async observe(id, listener, signal) {
+    async observe(id, listener, signal, branchId) {
       const controller = new AbortController(),
         abort = () => controller.abort();
       signal.addEventListener('abort', abort, { once: true });
@@ -626,7 +689,7 @@ export function createExternalAgentsHttpAPI(generation = getRuntimeEndpointGener
           let response: Response | undefined;
           try {
             response = await runtimeFetch('/api/external-agents/observe', {
-              query: { id },
+              query: { id, ...(branchId ? { branchId } : {}) },
               signal: controller.signal,
               headers: { Accept: 'text/event-stream' },
             });

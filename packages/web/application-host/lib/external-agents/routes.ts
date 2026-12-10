@@ -8,7 +8,7 @@ import {
   parseConversationOrganizationPlacement,
   type ExternalNativeJoinEvent,
   type ExternalNativeJoinInput,
-  type ExternalAgentSettings,
+  type ExternalAgentSettingsInput,
 } from '@varin/application-client';
 import type { ExternalAgentsService } from './service.js';
 import { writeJsonLine } from '../platform/json-stream.js';
@@ -40,6 +40,7 @@ export function registerExternalAgentRoutes(
   service: ExternalAgentsService,
   requireAuth: RequestHandler,
   resolveAuthContext?: (request: Request, response: Response) => Promise<unknown>,
+  authorizeBound?: (id: string, branchId: string, principal: string | null, write: boolean, signal?: AbortSignal) => Promise<() => Promise<void>>,
 ) {
   const principal = async (req: Request, res: Response): Promise<string | null> => {
     const auth = await resolveAuthContext?.(req, res) as { principalId?: unknown } | null | undefined;
@@ -60,6 +61,7 @@ export function registerExternalAgentRoutes(
     create: ['key', 'configurationId', 'cwd', 'title', 'organization', 'source'],
     read: ['id', 'before'],
     connect: ['id'],
+    'connect-bound': ['id', 'branchId', 'wake', 'methodId'],
     authenticate: ['id', 'methodId'],
     disconnect: ['id'],
     'discard-draft': ['id'],
@@ -94,16 +96,20 @@ export function registerExternalAgentRoutes(
             break;
           case 'configure':
             result = await service.configure(
-              object(body.value) as unknown as Pick<ExternalAgentSettings, 'agents' | 'defaultAgent'>,
+              object(body.value) as unknown as ExternalAgentSettingsInput,
               number(body.expectedRevision),
               string(body.key),
               await resourceOwner(),
             );
             break;
-          case 'installations':
-            result = await service.installations(object(body.input) as unknown as import('@varin/application-client').ExternalAgentInstallationRequest, controller.signal,
-              await resourceOwner());
+          case 'installations': {
+            const input = object(body.input) as unknown as import('@varin/application-client').ExternalAgentInstallationRequest;
+            if (resolveAuthContext && ['install', 'uninstall', 'update', 'update-all', 'rollback', 'cancel'].includes(input.action) &&
+                !hasHostConnectionAccess(auth, 'configuration'))
+              throw new ExternalAgentError('forbidden', 'Changing installed programs requires Host configuration access', 403);
+            result = await service.installations(input, controller.signal, await resourceOwner());
             break;
+          }
           case 'installation-log':
             result = await service.installationLog(string(body.id), controller.signal,
               await resourceOwner());
@@ -175,6 +181,21 @@ export function registerExternalAgentRoutes(
           case 'connect':
             result = await service.connectThreadDraft(string(body.id), owner);
             break;
+          case 'connect-bound': {
+            if (!authorizeBound || typeof body.wake !== 'boolean' || (body.wake && body.methodId !== undefined))
+              throw new ExternalAgentError('invalid_request', 'Choose a bound Agent session');
+            const id = string(body.id);
+            const branchId = string(body.branchId);
+            const stop = await authorizeBound(id, branchId, owner, true, controller.signal);
+            try {
+              result = await service.connectBound({ runtime: 'agent', threadId: id, branchId }, body.wake, stop,
+                body.methodId === undefined ? undefined : string(body.methodId), controller.signal);
+            } catch (error) {
+              if (error instanceof ExternalAgentError && ['resume_unsupported', 'harness-session-unavailable'].includes(error.code)) throw error;
+              throw new ExternalAgentError('bound_connection_failed', 'Could not connect to the original Agent session', 409);
+            }
+            break;
+          }
           case 'authenticate':
             result = await service.connectThreadDraft(string(body.id), owner, string(body.methodId));
             break;
@@ -195,7 +216,7 @@ export function registerExternalAgentRoutes(
           .status(
             error instanceof ExternalAgentError
               ? error.status
-              : sourceCode === 'source_authority_denied' ? 403
+              : sourceCode === 'source_authority_denied' || (error as { code?: unknown })?.code === 'forbidden' ? 403
               : error instanceof ManagedResponseError ? error.status ?? 503
               : message.includes('conflict:')
                 ? 409
@@ -215,23 +236,45 @@ export function registerExternalAgentRoutes(
   app.get('/api/external-agents/observe', requireAuth, async (req, res) => {
     try {
       const id = string(req.query.id);
-      if (id !== '*') await service.readThreadDraft(id, await principal(req, res));
+      const branchId = req.query.branchId === undefined ? undefined : string(req.query.branchId);
+      if (branchId) {
+        if (!authorizeBound) throw new ExternalAgentError('invalid_request', 'Choose a bound Agent session');
+        await authorizeBound(id, branchId, await principal(req, res), false);
+      } else if (id !== '*') await service.readThreadDraft(id, await principal(req, res));
       if (res.destroyed) return;
       res
         .status(200)
         .set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
       res.flushHeaders();
-      const close = service.subscribe(id, (event) => {
-        const writable = res.write(`data: ${JSON.stringify(event)}\n\n`);
-        // A slow reader reconnects to a current snapshot; it does not hold the harness.
+      type Event = import('@varin/application-client').ExternalObservation;
+      const write = (event: Event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      let latest: Event | undefined;
+      const send = (event: Event) => {
+        if (res.destroyed || res.writableEnded) return false;
+        if (branchId) {
+          // Bound events are complete snapshots. A slower client only needs the latest one.
+          if (res.writableNeedDrain) latest = event;
+          else { latest = undefined; write(event); }
+          return true;
+        }
+        const writable = write(event);
         if (!writable) res.end();
         return writable;
+      };
+      if (branchId) res.on('drain', () => {
+        const event = latest;
+        latest = undefined;
+        if (event) send(event);
       });
+      const close = branchId ? await service.subscribeBoundConnection(id, send)
+        : service.subscribe(id, send);
       res.once('close', close);
       if (res.destroyed) close();
     } catch (error) {
+      if (res.headersSent) { res.end(); return; }
       if (!res.destroyed)
-        res.status(error instanceof ExternalAgentError ? error.status : 503).json({ code: error instanceof ExternalAgentError ? error.code : 'external_agent_failed', error: error instanceof Error ? error.message : String(error) });
+        res.status(error instanceof ExternalAgentError ? error.status : (error as { code?: unknown })?.code === 'forbidden' ? 403 : 503)
+          .json({ code: error instanceof ExternalAgentError ? error.code : 'external_agent_failed', error: error instanceof Error ? error.message : String(error) });
     }
   });
 }

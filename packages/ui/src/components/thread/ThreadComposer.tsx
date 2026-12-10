@@ -82,7 +82,7 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
   modelDisabled: boolean; attachmentDisabled: boolean; imageDisabled: boolean; sendDisabled: boolean;
   pending: boolean; active: boolean; stopping?: boolean; retrying: boolean;
   onFiles(files: File[]): void; onAttachImages(): void; onAttachPdfs(): void; onStop?(): void; onGoal?(): void;
-  hasInput: boolean; onWorkspace?(): void; workspaceLabel: string;
+  hasInput: boolean; onWorkspace?(): void; workspaceLabel?: string;
   goalArmed?: boolean;
   workspacePath?: string;
   permissionWorkspacePath?: string;
@@ -106,6 +106,8 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
   const motionId = React.useId();
   const isMobile = useUIStore(state => state.isMobile);
   const inline = placement === 'inline';
+  const workspaceLabelClass = 'flex max-w-full min-w-0 items-center gap-1 rounded-md px-1 py-1 typography-micro text-muted-foreground';
+  const workspaceLabelContent = workspaceLabel && <><Icon name="folder" className="size-3.5 shrink-0" /><span className="truncate">{workspaceLabel}</span></>;
   const compactToolbar = isMobile && !groupDelivery;
   const isExpandedInput = useUIStore(state => !inline && state.isExpandedInput);
   const goalEnabled = useUIStore(state => state.sessionGoalEnabled);
@@ -314,7 +316,7 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
     if (scope !== currentIdentity.current || commandContext.composer?.host !== getRuntimeEndpointGeneration() || commandPending.current) return;
     if (command.disabled) { setCommandError(command.disabled); return; }
     const action = command.source === 'varin' ? actions[command.name] : undefined;
-    if (action?.content) { if (external && ['model', 'thinking', 'mode'].includes(command.name)) external.onInteract('menu'); if (fragment) setAutocomplete(fragment); dismissed.current = undefined; setLayer(command); setCommandError(undefined); return; }
+    if (action?.content) { if (external && ['model', 'thinking', 'mode'].includes(command.name)) external.onInteract?.('menu'); if (fragment) setAutocomplete(fragment); dismissed.current = undefined; setLayer(command); setCommandError(undefined); return; }
     const registration = registrations.find(item => item.contributionId === command.id);
     if (!registration) { setCommandError(t('composer.menu.unavailable')); return; }
     const capturedScope = scope, host = getRuntimeEndpointGeneration(), originalText = value, originalReferences = references;
@@ -365,7 +367,7 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
   const openPicker = (kind: AutocompleteTrigger['kind']) => {
     const editor = inputRef.current;
     if (!editor) return;
-    external?.onInteract('menu');
+    external?.onInteract?.('menu');
     dismissed.current = undefined; setLayer(undefined); setCommandError(undefined);
     returnToEditor.current = true;
     const text = editor.getValue(), cursor = editor.getSelection().end;
@@ -526,9 +528,9 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
             onMarkerActivate={setMarkerPreview}
             autocomplete={autocomplete && !layer ? { id: menuId, activeId: activeOption } : undefined}
             interactions={interactions}
-            onFocus={() => external?.onInteract('focus')}
+            onFocus={() => external?.onInteract?.('focus')}
             onChange={(change) => {
-              external?.onInteract('input');
+              external?.onInteract?.('input');
               latestDraft.current = { value: change.value, references: change.references };
               if (pendingHistoryTextRef.current === change.value) {
                 pendingHistoryTextRef.current = null;
@@ -741,9 +743,11 @@ export function ThreadComposer({ editorRef, value, onChange, interactions, model
           </motion.div>
         </motion.div>
         </motion.div>
-        {(onWorkspace || connectionStatus || hostLink) && <motion.div layout={reducedMotion ? false : 'position'} layoutDependency={isExpandedInput} transition={COMPOSER_LAYOUT_TRANSITION} className="flex min-w-0 items-center justify-between gap-2 px-1 pt-1" data-conversation-composer-status="true">
-          <div className="min-w-0">{onWorkspace && <button type="button" onClick={onWorkspace} className="flex max-w-full min-w-0 items-center gap-1 rounded-md px-1 py-1 typography-micro text-muted-foreground hover:bg-interactive-hover" title={workspaceLabel}><Icon name="folder" className="size-3.5 shrink-0" /><span className="truncate">{workspaceLabel}</span></button>}</div>
-          <div className="flex items-center gap-1">{connectionStatus}{hostLink && <MobileHostConnectionStatus />}</div>
+        {(workspaceLabel || connectionStatus || hostLink) && <motion.div layout={reducedMotion ? false : 'position'} layoutDependency={isExpandedInput} transition={COMPOSER_LAYOUT_TRANSITION} className="flex min-w-0 items-center justify-between gap-2 px-1 pt-1" data-conversation-composer-status="true">
+          <div className="min-w-0">{workspaceLabel && (onWorkspace
+            ? <button type="button" onClick={onWorkspace} className={cn(workspaceLabelClass, 'hover:bg-interactive-hover')} title={workspaceLabel}>{workspaceLabelContent}</button>
+            : <span className={workspaceLabelClass} title={workspaceLabel}>{workspaceLabelContent}</span>)}</div>
+          <div className="flex min-w-0 items-center gap-1">{connectionStatus}{hostLink && <MobileHostConnectionStatus />}</div>
         </motion.div>}
       </div>
       {markerPreview && identityKey && <DraftMarkerPreview object={markerPreview} draftKey={identityKey} onClose={() => setMarkerPreview(undefined)} />}

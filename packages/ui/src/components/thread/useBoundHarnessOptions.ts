@@ -1,43 +1,50 @@
 import React from 'react';
-import { getRuntimeEndpointGeneration, ThreadRequestError, type ExternalAgentCapabilities, type ThreadIdentity, type ThreadsAPI } from '@varin/application-client';
+import { getRuntimeEndpointGeneration, type ExternalAgentCapabilities, type ThreadIdentity, type ThreadsAPI } from '@varin/application-client';
+import { useI18n } from '@/lib/i18n';
+
+type Result = {
+  scope: string;
+  options?: Awaited<ReturnType<ThreadsAPI['harnessOptions']>>;
+  pending?: boolean;
+  error?: boolean;
+};
 
 export function useBoundHarnessOptions(api: ThreadsAPI, identity: ThreadIdentity, host: number, enabled: boolean,
   configurationId: string | undefined, stored?: ExternalAgentCapabilities) {
   const { runtime, threadId, branchId } = identity;
+  const { t } = useI18n();
   const scope = JSON.stringify([host, threadId, branchId, configurationId]);
-  const [refresh, setRefresh] = React.useState<{ scope: string }>();
-  const [result, setResult] = React.useState<{ scope: string; options?: Awaited<ReturnType<ThreadsAPI['harnessOptions']>>; error?: string }>();
-  const request = refresh?.scope === scope ? refresh : undefined;
+  const [result, setResult] = React.useState<Result>();
+  const request = React.useRef<AbortController | undefined>(undefined);
   const hasStored = Boolean(stored);
-  React.useEffect(() => {
-    if (!enabled || hasStored && !request) return;
-    const controller = new AbortController(), { signal } = controller;
+  const load = React.useCallback((refresh: boolean) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     const current = () => !signal.aborted && host === getRuntimeEndpointGeneration();
-    const target = { runtime, threadId, branchId };
-    async function load() {
-      const initial = await api.harnessOptions(target, Boolean(request), signal);
+    setResult(previous => ({ scope, options: previous?.scope === scope ? previous.options : undefined, pending: true }));
+    void api.harnessOptions({ runtime, threadId, branchId }, refresh, signal).then(options => {
+      if (current()) setResult({ scope, options });
+    }).catch(() => {
       if (!current()) return;
-      setResult({ scope, options: initial });
-      if (initial.source === 'cache' && !request) {
-        const session = await api.harnessOptions(target, true, signal);
-        if (current()) setResult({ scope, options: session });
-      }
-    }
-    void load().catch(failure => {
-      if (current()) setResult(previous => ({ scope, ...(previous?.scope === scope ? { options: previous.options } : {}),
-        error: failure instanceof ThreadRequestError ? failure.detail ?? failure.message : String(failure) }));
+      setResult(previous => ({ scope, options: previous?.scope === scope ? previous.options : undefined,
+        error: true }));
     });
-    return () => controller.abort();
-  }, [api, runtime, threadId, branchId, host, scope, enabled, hasStored, request]);
+  }, [api, runtime, threadId, branchId, host, scope]);
+  React.useEffect(() => {
+    if (enabled && !hasStored) load(false);
+    return () => request.current?.abort();
+  }, [enabled, hasStored, load]);
   const observed = result?.scope === scope ? result : undefined;
-  const capabilities = request ? observed?.options?.capabilities ?? stored : stored ?? observed?.options?.capabilities;
+  const live = observed?.options?.source === 'session';
+  const capabilities = stored ?? observed?.options?.capabilities;
   return {
     capabilities,
-    source: capabilities && (capabilities === stored || observed?.options?.source === 'session' ? 'live' as const : 'cached' as const),
-    error: observed?.error,
-    retry: enabled ? () => setRefresh({ scope }) : undefined,
-    onInteract: (kind: 'focus' | 'input' | 'menu') => {
-      if (enabled && kind === 'menu' && stored && !stored.current && !request) setRefresh({ scope });
-    },
+    source: capabilities && (capabilities === stored || live ? 'live' as const : 'cached' as const),
+    error: !stored && observed?.error ? t('external.optionsReadFailed') : undefined,
+    read: () => load(false),
+    retry: enabled && !observed?.pending && (observed?.error || capabilities?.modelsRefresh)
+      ? () => load(Boolean(capabilities?.modelsRefresh && (live || hasStored))) : undefined,
   };
 }

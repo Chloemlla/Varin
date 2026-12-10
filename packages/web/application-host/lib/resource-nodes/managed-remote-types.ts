@@ -64,7 +64,7 @@ export interface ManagedSourceAddress {
 export interface ManagedSourceProcessAddress extends ManagedSourceAddress { processId: string }
 /** Target-owned executable/profile resolution. Environment values never leave that Host. */
 export interface ManagedExternalLaunchRequest { coordinatorHostId: string; source: LaunchSource; configurationId: string; harness: import('@varin/application-client').ExternalHarness; sessionId?: string }
-export interface ManagedExternalLaunchBinding { configurationIdentity: string; configuration: import('@varin/application-client').ExternalAgentConfiguration; command: string; args: string[]; version?: string; nativeNamespace?: string }
+export interface ManagedExternalLaunchBinding { configurationIdentity: string; configuration: import('@varin/application-client').ExternalAgentConfiguration; command: string; args: string[]; version?: string; nativeNamespace?: string; programKey?: string }
 export interface ManagedExternalSpawnRequest extends ManagedSourceProcessAddress { launch: ManagedExternalLaunchBinding; sessionId?: string }
 export interface ManagedExternalControlRequest { coordinatorHostId: string; conversationId: string; transportId: string; processId: string; source: LaunchSource; stop: boolean; releaseCaptures?:boolean; release?:boolean }
 export interface ManagedExternalControlReceipt { conversationId: string; transportId: string; processId: string; source: LaunchSource; accepted: boolean; executorStopped: boolean; notStarted?:boolean; outputReleased?:boolean; process: (import('../kernel/protocol.generated.js').KernelProcessSnapshot & {treeConfirmed?:boolean}) | null; authorities: Array<{authorityId:string;resourceEpoch:string;phase:string}> }
@@ -225,7 +225,7 @@ export interface ManagedSourceService {
   }, report: import('../external-agents/native-sessions.js').NativeHistoryReporter, signal?: AbortSignal): Promise<void>;
   externalFile(principal: ManagedSourcePrincipal, input: ManagedSourceAddress & { processId: string; input: import('../external-agents/acp-files.js').AcpFileRequest }, signal?: AbortSignal): Promise<{ content?: string }>;
   externalTerminal(principal: ManagedSourcePrincipal, input: ManagedExternalTerminalRequest, signal?: AbortSignal): Promise<ManagedExternalTerminalResult>;
-  externalConfigure(principal: ManagedSourcePrincipal, input: { coordinatorHostId: string; value: Pick<import('@varin/application-client').ExternalAgentSettings, 'agents' | 'defaultAgent'>; expectedRevision: number; key: string }, signal?: AbortSignal): Promise<import('@varin/application-client').ExternalAgentSettings>;
+  externalConfigure(principal: ManagedSourcePrincipal, input: { coordinatorHostId: string; value: import('@varin/application-client').ExternalAgentSettingsInput; expectedRevision: number; key: string }, signal?: AbortSignal): Promise<import('@varin/application-client').ExternalAgentSettings>;
   externalInstallations(principal: ManagedSourcePrincipal, input: { coordinatorHostId: string; input: import('@varin/application-client').ExternalAgentInstallationRequest }, signal?: AbortSignal): Promise<import('@varin/application-client').ExternalAgentInstallations>;
   externalInstallationLog(principal: ManagedSourcePrincipal, input: { coordinatorHostId: string; id: string }, signal?: AbortSignal): Promise<string>;
   externalPrepare(principal: ManagedSourcePrincipal, input: {coordinatorHostId:string;conversationId:string;resourceOwner:ManagedHostSourceOwner} &

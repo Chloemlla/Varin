@@ -29,7 +29,7 @@ export interface ExternalComposerOptions {
   /** Only provided while an existing external turn is active. */
   delivery?: { mode: 'steer' | 'next_turn'; canSteer: boolean };
   onChange(choice: ExternalSessionChoice): void;
-  onInteract(kind: 'focus' | 'input' | 'menu'): void;
+  onInteract?(kind: 'focus' | 'input' | 'menu'): void;
   onRetryModels?(): void;
 }
 export type ExternalSelectorKind = 'model' | 'thinking' | 'mode' | { config: string };
@@ -177,9 +177,9 @@ function ModelSection({ options, onComplete }: { options: ExternalComposerOption
         }} />
     </label>}
     {error && <div role="alert" className="space-y-1 px-2 py-1 text-destructive">
-      <p>{t('external.modelsError')}: {error}</p>
+      <p>{options.loadError ?? `${t('external.modelsError')}: ${error}`}</p>
       {options.onRetryModels && <button type="button" disabled={options.disabled || options.retryDisabled || Boolean(options.retryDisabledReason)}
-        className="rounded border px-2 py-1 text-foreground" onClick={options.onRetryModels}>{t(capabilities?.modelsRefresh ? 'external.retryModels' : 'external.reconnect')}</button>}
+        className="rounded border px-2 py-1 text-foreground" onClick={options.onRetryModels}>{t('external.retryModels')}</button>}
       {options.retryDisabledReason && <p className="text-muted-foreground">{options.retryDisabledReason}</p>}
     </div>}
     {!capabilities && !error && <p className="external-composer-section-label">{t('external.capabilitiesPending')}</p>}
@@ -215,9 +215,9 @@ function ModeControls({ options, compact, permission }: { options: ExternalCompo
   const label = permission ? t('external.composerPermission') : t('external.mode');
   const icon = permission ? 'shield-check' : 'list-check-2';
   const names = sections.map(section => section.values.find(value => value.id === section.value)?.name ?? section.value).filter(Boolean);
-  const name = names.join(' · ') || t('external.notReported');
+  const name = names.join(' · ') || (options.source === 'cached' ? label : t('external.notReported'));
   const tint = !permission && sections.some(({ value, values }) => value && value !== (values.find(item => item.id === 'default') ?? values[0])?.id);
-  const changeOpen = (next: boolean) => { setOpen(next); if (next) options.onInteract('menu'); };
+  const changeOpen = (next: boolean) => { setOpen(next); if (next) options.onInteract?.('menu'); };
   const chooseMode = (kind: ExternalSelectorKind, id: string) => { choose(options, kind, id); setOpen(false); };
   const trigger = <><Icon name={icon} className={cn(compact ? 'size-4' : 'size-3.5', 'shrink-0')} />
     {!compact && <span className="max-w-36 truncate"><SwapText text={name} hold={0} resize /></span>}</>;
@@ -333,7 +333,7 @@ export function ExternalModelControls({ options, compact }: { options: ExternalC
   const flags = externalGenericOptions(options.choice, options.capabilities).filter(config =>
     config.category === 'model_config' && config.type === 'boolean' && configValue(options, config) === 'true');
   const label = t('external.composerModelAndThinking');
-  const changeOpen = (next: boolean) => { setOpen(next); if (next) options.onInteract('menu'); };
+  const changeOpen = (next: boolean) => { setOpen(next); if (next) options.onInteract?.('menu'); };
   const trigger = <>
     <ModelLogo modelId={value} displayName={modelName} className="size-3.5 shrink-0" />
     <span className="external-composer-model-name"><SwapText text={modelName} hold={0} resize /></span>
